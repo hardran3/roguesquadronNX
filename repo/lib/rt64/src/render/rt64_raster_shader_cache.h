@@ -43,6 +43,10 @@ namespace RT64 {
         std::queue<ShaderDescription> warmupQueue;
         std::unordered_set<uint64_t> warmupPending;
         bool warmupBusy = false;
+        std::condition_variable warmupDoneCondition;
+        std::atomic<uint32_t> warmupDone = 0;
+        std::atomic<uint32_t> warmupTotal = 0;
+        std::atomic<int64_t> warmupStartUs = 0;
         std::mutex descQueueMutex;
         int32_t descQueueActiveCount = 0;
         std::condition_variable descQueueChanged;

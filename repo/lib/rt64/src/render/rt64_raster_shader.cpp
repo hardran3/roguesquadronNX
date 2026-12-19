@@ -825,6 +825,29 @@ namespace RT64 {
         return rs64PrecompiledComboHashes().find(desc.hash()) != rs64PrecompiledComboHashes().end();
     }
 
+    size_t rs64EmbeddedRasterComboCount() {
+        return sizeof(rs64RasterVariantCombos) / sizeof(rs64RasterVariantCombos[0]);
+    }
+
+    bool rs64EmbeddedRasterCombo(size_t index, ShaderDescription &desc) {
+        if (index >= rs64EmbeddedRasterComboCount()) {
+            return false;
+        }
+
+        desc = ShaderDescription{};
+        desc.otherMode.L = rs64RasterVariantCombos[index][0];
+        desc.otherMode.H = rs64RasterVariantCombos[index][1];
+        desc.colorCombiner.L = rs64RasterVariantCombos[index][2];
+        desc.colorCombiner.H = rs64RasterVariantCombos[index][3];
+        desc.flags.value = rs64RasterVariantCombos[index][4];
+        return true;
+    }
+
+    void rs64GetVariantCacheStats(uint64_t &hits, uint64_t &misses) {
+        hits = g_rs64VariantCacheHits.load(std::memory_order_relaxed);
+        misses = g_rs64VariantCacheMisses.load(std::memory_order_relaxed);
+    }
+
     void rs64RecordMissingRasterCombo(const ShaderDescription &desc) {
         static std::mutex mutex;
         static std::unordered_set<uint64_t> seen;
