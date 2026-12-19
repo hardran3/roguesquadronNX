@@ -4,11 +4,15 @@
 
 #include "rt64_rdp.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 
 #include "../include/rt64_extended_gbi.h"
 
@@ -426,11 +430,99 @@ namespace RT64 {
         }
     }
 
+#if defined(__ARM_NEON)
+    // Run 66: copy a whole block load in runs where the TMEM address does not wrap and no DXT row swap happens.
+    // The byte swap is done with NEON for 2 words at a time when the RDRAM address is 4-byte aligned.
+    __forceinline void loadBlockRunNEON(uint8_t *TMEM, const uint8_t *RDRAM, uint32_t textureAddress, uint32_t wordCount,
+        uint32_t tmemAddress, uint32_t tmemStride, uint32_t dxtIncrement, uint32_t *wordTags, uint32_t tag) {
+        const uint32_t DXTSwap = 0x800;
+        uint32_t dxtCounter = 0;
+        uint32_t tmemXorMask = 0;
+        tmemAddress &= RDP_TMEM_MASK8;
+        while (wordCount > 0) {
+            uint32_t run = wordCount;
+            const uint32_t untilWrap = (RDP_TMEM_BYTES - tmemAddress) >> 3;
+            if (run > untilWrap) {
+                run = untilWrap;
+            }
+            if (dxtIncrement > 0) {
+                uint32_t trigger = (DXTSwap - dxtCounter + dxtIncrement - 1) / dxtIncrement;
+                if (trigger == 0) {
+                    trigger = 1;
+                }
+                if (run > trigger) {
+                    run = trigger;
+                }
+            }
+
+            std::fill_n(wordTags + (tmemAddress >> 3), run, tag);
+            uint8_t *dst = &TMEM[tmemAddress];
+            const bool swapHalves = (tmemXorMask != 0);
+            if ((textureAddress & 3) == 0) {
+                uint32_t i = 0;
+                for (; i + 1 < run; i += 2) {
+                    uint8x16_t v = vrev32q_u8(vld1q_u8(&RDRAM[textureAddress + (i << 3)]));
+                    if (swapHalves) {
+                        v = vreinterpretq_u8_u32(vrev64q_u32(vreinterpretq_u32_u8(v)));
+                    }
+                    vst1q_u8(&dst[i << 3], v);
+                }
+                if (i < run) {
+                    uint32_t w[2];
+                    std::memcpy(w, &RDRAM[textureAddress + (i << 3)], sizeof(w));
+                    w[0] = _byteswap_ulong(w[0]);
+                    w[1] = _byteswap_ulong(w[1]);
+                    if (swapHalves) {
+                        std::swap(w[0], w[1]);
+                    }
+                    std::memcpy(&dst[i << 3], w, sizeof(w));
+                }
+            }
+            else {
+                const uint32_t shift = textureAddress & 3;
+                for (uint32_t i = 0; i < run; i++) {
+                    const uint32_t ta = textureAddress + (i << 3);
+                    const uint8_t *base = &RDRAM[ta & ~3u];
+                    uint32_t w0, w1, w2;
+                    std::memcpy(&w0, base, 4);
+                    std::memcpy(&w1, base + 4, 4);
+                    std::memcpy(&w2, base + 8, 4);
+                    w0 = _byteswap_ulong(w0);
+                    w1 = _byteswap_ulong(w1);
+                    w2 = _byteswap_ulong(w2);
+                    const uint64_t lo = (static_cast<uint64_t>(w1) << 32) | w0;
+                    uint64_t out = (lo >> (shift * 8)) | (static_cast<uint64_t>(w2) << (64 - shift * 8));
+                    if (swapHalves) {
+                        out = (out >> 32) | (out << 32);
+                    }
+                    std::memcpy(&dst[i << 3], &out, 8);
+                }
+            }
+
+            textureAddress += run << 3;
+            tmemAddress = (tmemAddress + (run << 3)) & RDP_TMEM_MASK8;
+            dxtCounter += run * dxtIncrement;
+            while (dxtCounter >= DXTSwap) {
+                dxtCounter -= DXTSwap;
+                tmemAddress = (tmemAddress + tmemStride) & RDP_TMEM_MASK8;
+                tmemXorMask ^= 4;
+            }
+            wordCount -= run;
+        }
+    }
+#endif
+
     template<bool RGBA32 = false, bool BLOCK = false, bool TLUT = false>
     __forceinline void loadToTMEMCommon(uint8_t *TMEM, const uint8_t *RDRAM, uint32_t textureStart, uint32_t textureStride, uint32_t tmemStart,
         uint32_t tmemStride, uint32_t wordsPerRow, uint32_t rowCount, uint32_t dxtIncrement, uint32_t *wordTags, uint32_t tag)
     {
         assert((!BLOCK || (rowCount == 1)) && "Load block must behave as if it only loads one row of data.");
+#if defined(__ARM_NEON)
+        if constexpr (BLOCK && !RGBA32 && !TLUT) {
+            loadBlockRunNEON(TMEM, RDRAM, textureStart, wordsPerRow, tmemStart, tmemStride, dxtIncrement, wordTags, tag);
+            return;
+        }
+#endif
         
         const uint32_t DXTSwap = 0x800;
         uint32_t textureAddress, tmemAddress, wordCount, tmemMask, tmemAdvance;
