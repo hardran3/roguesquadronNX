@@ -328,10 +328,10 @@ index 704b355..b999d77 100644
          capabilities.maxTextureSize = physicalDeviceProperties.limits.maxImageDimension2D;
 diff --git a/plume_deko3d.cpp b/plume_deko3d.cpp
 new file mode 100644
-index 0000000..bc2a086
+index 0000000..bcc2624
 --- /dev/null
 +++ b/plume_deko3d.cpp
-@@ -0,0 +1,3826 @@
+@@ -0,0 +1,3838 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): device, memory, resources, shaders and pipelines. The command lists,
 +// the queue and the swapchain are in plume_deko3d_commands.cpp. docs/deko3d-renderer.md is the design; the facts about
@@ -1793,8 +1793,8 @@ index 0000000..bc2a086
 +            pthread_attr_destroy(&attr);
 +            return false;
 +        }
++        compilePthread = thread;
 +        pthread_attr_destroy(&attr);
-+        pthread_detach(thread);
 +        logf("device ready: queue with zcull %s, depth targets %scompressed, vertex shader outputs %s, 1 MB of queue "
 +             "command memory; uam compile thread started", g_deko3dOptions.zcull ? "on" : "off",
 +             g_deko3dOptions.depthCompression ? "" : "not ", g_deko3dOptions.vsOutputs ? "pruned per pipeline" : "all written");
@@ -1808,12 +1808,18 @@ index 0000000..bc2a086
 +    static uint64_t g_boostSince = 0;
 +
 +    Deko3DDevice::~Deko3DDevice() {
++        pthread_t spareJoin = 0;
 +        {  // blur-nx (2026-11-18): the spare-chunk thread stopped first (it makes blocks and adds chunks)
 +            std::unique_lock<std::mutex> lock(spareMutex);
 +            spareStop = true;
 +            spareWake.notify_all();
-+            spareDone.wait_for(lock, std::chrono::seconds(2), [this] { return !spareRunning; });
++            if (spareDone.wait_for(lock, std::chrono::seconds(2), [this] { return !spareRunning; })) {
++                spareJoin = sparePthread;
++                sparePthread = 0;
++            }
 +        }
++        if (spareJoin)
++            pthread_join(spareJoin, nullptr);
 +        {
 +            std::lock_guard<std::mutex> lock(g_boostMutex);  // banjo-nx (2026-10-23): never left in boost mode
 +            if (g_boostActive)
@@ -1827,9 +1833,15 @@ index 0000000..bc2a086
 +            compileStop = true;
 +        }
 +        compileWake.notify_all();
++        bool compileExited = false;
 +        {
 +            std::unique_lock<std::mutex> lock(compileMutex);
 +            compileDone.wait_for(lock, std::chrono::seconds(2), [this] { return !compilerReady; });
++            compileExited = !compilerReady;
++        }
++        if (compileExited && compilePthread) {
++            pthread_join(compilePthread, nullptr);
++            compilePthread = 0;
 +        }
 +        collectRetired();
 +        for (Retired &r : retired) {
@@ -2173,7 +2185,7 @@ index 0000000..bc2a086
 +            spareRunning = pthread_create(&thread, &attr, spareThreadEntry, this) == 0;
 +            pthread_attr_destroy(&attr);
 +            if (spareRunning)
-+                pthread_detach(thread);
++                sparePthread = thread;
 +            else
 +                logf("image heap: the spare-chunk thread did not start");
 +        }
@@ -4160,10 +4172,10 @@ index 0000000..bc2a086
 +}
 diff --git a/plume_deko3d.h b/plume_deko3d.h
 new file mode 100644
-index 0000000..7c153a8
+index 0000000..885f06e
 --- /dev/null
 +++ b/plume_deko3d.h
-@@ -0,0 +1,1458 @@
+@@ -0,0 +1,1460 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): plume's render interface on deko3d, the Switch's own GPU API, for
 +// Renut's renderer (docs/deko3d-renderer.md). MIT, as plume. deko3d is zlib (fincs, devkitPro); the shaders are compiled
@@ -4179,6 +4191,7 @@ index 0000000..7c153a8
 +#include "plume_render_interface.h"
 +
 +#include <deko3d.h>
++#include <pthread.h>
 +
 +#include <array>
 +#include <atomic>
@@ -4983,6 +4996,7 @@ index 0000000..7c153a8
 +        // held). wantSpareLocked (heapMutex held) asks for one when no shared chunk is empty; heapMutex, then spareMutex.
 +        std::mutex spareMutex;
 +        std::condition_variable spareWake, spareDone;
++        pthread_t sparePthread = 0;
 +        bool spareWanted = false, spareMaking = false, spareStop = false, spareStarted = false, spareRunning = false;
 +        void wantSpareLocked();
 +        void spareWorker();
@@ -4998,7 +5012,7 @@ index 0000000..7c153a8
 +        std::mutex variantMutex;
 +
 +        // The uam worker: one thread (uam is not reentrant), 8 MB of stack.
-+        std::thread compileThread;
++        pthread_t compilePthread = 0;
 +        std::mutex compileMutex;
 +        std::condition_variable compileWake, compileDone;
 +        struct CompileJob {

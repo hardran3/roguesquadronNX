@@ -299,7 +299,7 @@ index 8ca779e..f415d72 100644
  #else
      std::quick_exit(exit_status);
 diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
-index be0c2e7..f7444c0 100644
+index 6ae8d46..9f79179 100644
 --- a/ultramodern/src/events.cpp
 +++ b/ultramodern/src/events.cpp
 @@ -61,9 +61,22 @@ extern "C" int rs64_gfx_parse_inflight_wait(int ms) {
@@ -325,8 +325,8 @@ index be0c2e7..f7444c0 100644
  void ultramodern::events::set_callbacks(const ultramodern::events::callbacks_t& callbacks) {
      events_callbacks = callbacks;
  }
-@@ -303,6 +316,9 @@ static struct {
-     std::mutex message_mutex;
+@@ -304,6 +317,9 @@ static struct {
+     std::thread ai_thread;
      uint8_t* rdram;
      moodycamel::BlockingConcurrentQueue<Action> action_queue{};
 +    // Graphics tasks, taken before action_queue: with presents slower than a VI (GLideN64 waiting on vsync), moodycamel
@@ -335,7 +335,7 @@ index be0c2e7..f7444c0 100644
      moodycamel::BlockingConcurrentQueue<OSTask*> sp_task_queue{};
      moodycamel::ConcurrentQueue<OSThread*> deleted_threads{};
  } events_context{};
-@@ -484,11 +500,18 @@ void vi_thread_func() {
+@@ -485,11 +501,18 @@ void vi_thread_func() {
              if (std::chrono::floor<std::chrono::seconds>(next - std::chrono::high_resolution_clock::now()) > 1s) {
                  next = std::chrono::high_resolution_clock::now();
              }
@@ -354,7 +354,7 @@ index be0c2e7..f7444c0 100644
  
          // If the game hasn't started yet, set a dummy VI mode and origin.
          if (!ultramodern::is_game_started()) {
-@@ -496,13 +519,30 @@ void vi_thread_func() {
+@@ -497,13 +520,30 @@ void vi_thread_func() {
              set_dummy_vi(odd);
              odd = !odd;
          }
@@ -385,7 +385,7 @@ index be0c2e7..f7444c0 100644
  
          // DIAG-3: read first 4 bytes at VI ORIGIN to distinguish black/white/content
          // framebuffers. If fb_first == 0x00010001, the VI is pointing at a
-@@ -668,7 +708,9 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
+@@ -669,7 +709,9 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
              sp_complete();
          }
  
@@ -396,7 +396,7 @@ index be0c2e7..f7444c0 100644
              fprintf(stderr, "Failed to execute task type: %" PRIu32 "\n", task->t.type);
              ULTRAMODERN_QUICK_EXIT();
          }
-@@ -753,7 +795,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -754,7 +796,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
      while (!exited) {
          // Try to pull an action from the queue
          Action action;
@@ -405,7 +405,7 @@ index be0c2e7..f7444c0 100644
              // Determine the action type and act on it
              if (const auto* task_action = std::get_if<SpTaskAction>(&action)) {
                  // Turn on instant present if the game has been started and it hasn't been turned on yet.
-@@ -818,6 +860,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -819,6 +861,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                      dp_complete();
                  }
                  t_gfx_completed_early = false;
@@ -413,7 +413,7 @@ index be0c2e7..f7444c0 100644
                  { std::lock_guard<std::mutex> plock{ g_gfx_parse_mutex }; if (g_gfx_parse_inflight.load(std::memory_order_acquire) > 0) g_gfx_parse_inflight.fetch_sub(1, std::memory_order_acq_rel); }
                  g_gfx_parse_cv.notify_all();
                  if (s_log_task) { fprintf(stderr, "[gfx-task #%u] done sp+dp signaled parse=%lld us pdl=%lld us hops=%u faces=%u req=%u inflight=%d\n", s_task_n, (long long)std::chrono::duration_cast<std::chrono::microseconds>(renderer_end - renderer_start).count(), g_rs64_pdl_us, g_f5_task_hops, g_f5_task_faces, g_rs64_gfx_requests, g_gfx_parse_inflight.load(std::memory_order_acquire)); fflush(stderr); }
-@@ -830,6 +873,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -831,6 +874,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                  events_context.vi.update_screen_regs = screen_update_action->regs;
                  g_screen_vsync.store(screen_update_action->vsync, std::memory_order_relaxed);
                  renderer_context->update_screen();
@@ -421,7 +421,7 @@ index be0c2e7..f7444c0 100644
                  display_refresh_rate = renderer_context->get_display_framerate();
                  resolution_scale = renderer_context->get_resolution_scale();
              }
-@@ -1045,7 +1089,8 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+@@ -1046,7 +1090,8 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
      // processDisplayLists(isHLE=true). Non-GFX tasks (audio, etc.) still go
      // to sp_task_queue → task_thread_func → rsp::run_task (LLE).
      if (task->t.type == M_GFXTASK) {
@@ -431,7 +431,7 @@ index be0c2e7..f7444c0 100644
      }
      else {
          // Track in-flight async audio synth tasks so osAiSetNextBuffer can wait
-@@ -1053,6 +1098,7 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+@@ -1054,6 +1099,7 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
          if (audio_async_enabled() && task->t.type == M_AUDTASK) {
              g_pending_audio_synth.fetch_add(1, std::memory_order_acq_rel);
          }

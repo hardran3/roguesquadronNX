@@ -622,10 +622,18 @@ std::vector<std::pair<std::string, std::string>> menu_files()
     return files;
 }
 
+#ifdef __SWITCH__
+extern "C" const char* rs64_switch_menu_json(void);
+#endif
+
 MenuConfig build_config(const std::vector<std::pair<std::string, std::string>>& files, int lang)
 {
 
     MenuConfig m = default_config(lang);
+
+#ifdef __SWITCH__
+    apply_json_text(m, rs64_switch_menu_json(), "switch", lang);
+#endif
 
     for (const auto& [text, mod_id] : files) apply_json_text(m, text, mod_id, lang);
 
@@ -1017,6 +1025,22 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
                                     [] { rs64::video::set_terrain_tessellation(kTessellationSteps[(tessellation_step() + 1) % kTessellationStepCount]); },
                                     [](int i) { return tessellation_step_text(i); } } },
         { "resolution", display_cycle(rs64::video::Display::Resolution) },
+#ifdef __SWITCH__
+        { "switch_resolution", { [] {
+                                      const int v = rs64::video::display_value(rs64::video::Display::Resolution);
+                                      return (v >= 1 && v <= 4) ? v - 1 : -1;
+                                  },
+                                  [] {
+                                      for (int i = 0; i < 2; ++i) {
+                                          rs64::video::step_display(rs64::video::Display::Resolution);
+                                          if (rs64::video::display_value(rs64::video::Display::Resolution) != 0) break;
+                                      }
+                                  },
+                                  [](int i) {
+                                      static const char* const kText[4] = { "1X", "2X", "3X", "4X" };
+                                      return (i >= 0 && i < 4) ? std::string(kText[i]) : std::string("CUSTOM");
+                                  } } },
+#endif
         { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
         { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
         { "texture_filter", display_cycle(rs64::video::Display::TextureFilter) },
@@ -2088,10 +2112,16 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
         return false;
     }
 
-#ifdef __ANDROID__
+#if defined(__SWITCH__) || defined(__ANDROID__)
     if (c == "desktop") return false;
 #else
     if (c == "desktop") return true;
+#endif
+
+#ifdef __SWITCH__
+    if (c == "switch") return true;
+#else
+    if (c == "switch") return false;
 #endif
 
 #ifdef _WIN32

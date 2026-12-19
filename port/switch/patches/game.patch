@@ -1,3 +1,70 @@
+diff --git a/src/game/menus/menu_config.cpp b/src/game/menus/menu_config.cpp
+index c313da1..5a23222 100644
+--- a/src/game/menus/menu_config.cpp
++++ b/src/game/menus/menu_config.cpp
+@@ -622,11 +622,19 @@ std::vector<std::pair<std::string, std::string>> menu_files()
+     return files;
+ }
+ 
++#ifdef __SWITCH__
++extern "C" const char* rs64_switch_menu_json(void);
++#endif
++
+ MenuConfig build_config(const std::vector<std::pair<std::string, std::string>>& files, int lang)
+ {
+ 
+     MenuConfig m = default_config(lang);
+ 
++#ifdef __SWITCH__
++    apply_json_text(m, rs64_switch_menu_json(), "switch", lang);
++#endif
++
+     for (const auto& [text, mod_id] : files) apply_json_text(m, text, mod_id, lang);
+ 
+     // A later button with the same id replaces the earlier one in place; id-less buttons are always kept.
+@@ -1017,6 +1025,22 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
+                                     [] { rs64::video::set_terrain_tessellation(kTessellationSteps[(tessellation_step() + 1) % kTessellationStepCount]); },
+                                     [](int i) { return tessellation_step_text(i); } } },
+         { "resolution", display_cycle(rs64::video::Display::Resolution) },
++#ifdef __SWITCH__
++        { "switch_resolution", { [] {
++                                      const int v = rs64::video::display_value(rs64::video::Display::Resolution);
++                                      return (v >= 1 && v <= 4) ? v - 1 : -1;
++                                  },
++                                  [] {
++                                      for (int i = 0; i < 2; ++i) {
++                                          rs64::video::step_display(rs64::video::Display::Resolution);
++                                          if (rs64::video::display_value(rs64::video::Display::Resolution) != 0) break;
++                                      }
++                                  },
++                                  [](int i) {
++                                      static const char* const kText[4] = { "1X", "2X", "3X", "4X" };
++                                      return (i >= 0 && i < 4) ? std::string(kText[i]) : std::string("CUSTOM");
++                                  } } },
++#endif
+         { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
+         { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
+         { "texture_filter", display_cycle(rs64::video::Display::TextureFilter) },
+@@ -2088,12 +2112,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+         return false;
+     }
+ 
+-#ifdef __ANDROID__
++#if defined(__SWITCH__) || defined(__ANDROID__)
+     if (c == "desktop") return false;
+ #else
+     if (c == "desktop") return true;
+ #endif
+ 
++#ifdef __SWITCH__
++    if (c == "switch") return true;
++#else
++    if (c == "switch") return false;
++#endif
++
+ #ifdef _WIN32
+     if (c == "windows") return true;
+ #else
 diff --git a/src/util/settings_file.h b/src/util/settings_file.h
 index 032d007..f163b72 100644
 --- a/src/util/settings_file.h
@@ -16,7 +83,7 @@ index 032d007..f163b72 100644
  
      return !ec;
 diff --git a/src/video/render_diag.cpp b/src/video/render_diag.cpp
-index c5860ec..a133c82 100644
+index c5860ec..f4a0760 100644
 --- a/src/video/render_diag.cpp
 +++ b/src/video/render_diag.cpp
 @@ -74,6 +74,13 @@ extern "C" volatile long long g_rs64_pdl_task_total;
@@ -54,6 +121,19 @@ index c5860ec..a133c82 100644
          s_period_min = s_period_max = s_period_sum = 0;
          s_frames = 0;
          s_pres_sum = s_pres_max = 0;
+@@ -152,11 +166,11 @@ void RenderDiag::frame_profile(std::chrono::high_resolution_clock::time_point pr
+ 
+     if (period_us > kHitchUs)
+     {
++        // Buffered: the Switch heartbeat flushes once a second. A per-hitch flush writes the SD card every frame at low fps.
+         fprintf(stderr,
+             "[frameprof HITCH] period=%.1fms walk_last=%.1fms snap=%.1fms present=%.2fms\n",
+             period_us / 1000.0, g_rs64_pdl_us / 1000.0, g_rs64_snap_us / 1000.0,
+             pres_us / 1000.0);
+-        fflush(stderr);
+     }
+ 
+     if (s_frames == 0 || period_us < s_period_min) s_period_min = period_us;
 @@ -187,10 +201,55 @@ void RenderDiag::frame_profile(std::chrono::high_resolution_clock::time_point pr
              dl_us / (double)s_frames, dl_tasks / (double)s_frames,
              s_pres_sum / (double)s_frames, s_pres_max,
@@ -111,7 +191,7 @@ index c5860ec..a133c82 100644
          s_frames = 0;
          s_pres_sum = s_pres_max = 0;
 diff --git a/src/video/rt64_render_context.cpp b/src/video/rt64_render_context.cpp
-index 4a8ed05..cf2df36 100644
+index 4a8ed05..0e89beb 100644
 --- a/src/video/rt64_render_context.cpp
 +++ b/src/video/rt64_render_context.cpp
 @@ -50,6 +50,12 @@ extern SDL_Window* g_sdl_window;
@@ -158,9 +238,29 @@ index 4a8ed05..cf2df36 100644
          app = std::make_unique<RT64::Application>(appCore, appConfig);
  
          // F1 inspector: default on in Debug, off in Release. ROGUESQ_HLE_DEV_MODE=0/1 overrides.
-@@ -1330,7 +1346,11 @@ public:
+@@ -1329,8 +1345,31 @@ public:
+ 
  #endif
  
++#ifdef __SWITCH__
++        // Switch baseline for the settings the GUI owns; saved values in roguesq_video.json override them.
++        app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
++        app->userConfig.aspectRatio = UC::AspectRatio::Expand;
++        app->userConfig.resolution = UC::Resolution::Manual;
++        app->userConfig.resolutionMultiplier = 2.0;
++        app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
++        app->userConfig.filtering = UC::Filtering::Linear;
++        app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
++        app->userConfig.antialiasing = UC::Antialiasing::None;
++        app->userConfig.refreshRate = UC::RefreshRate::Original;
++        app->userConfig.refreshRateTarget = 60;
++        app->userConfig.developerMode = false;
++        app->userConfig.idleWorkActive = false;
++        app->userConfig.vsync = true;
++        rs64::video::set_framebuffer_writeback(false);
++        rs64::video::set_legacy_terrain(true);
++#endif
++
          // roguesq_video.json in the working directory overrides the baseline above (a default is written on first run); the ROGUESQ_* env vars below override the file.
 +#ifdef __SWITCH__
 +        std::string cfgPath = "sdmc:/switch/rs64recomp/roguesq_video.json";
@@ -170,23 +270,20 @@ index 4a8ed05..cf2df36 100644
          video_cfg_path_ = cfgPath;                           // enables F1-menu save-back
          rs64::video::LoadResult lr = rs64::video::load(app->userConfig, cfgPath);
  
-@@ -1361,6 +1381,37 @@ public:
+@@ -1361,6 +1400,36 @@ public:
          apply_replay_display();
          rs64::video::apply_env_overrides(app->userConfig);
  
 +#ifdef __SWITCH__
 +
-+        // NX Options controls the display settings; RT64 reads them at startup.
++        // Fixed Switch renderer values. Widescreen, resolution and HUD placement come from roguesq_video.json.
 +        app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
-+        app->userConfig.resolution = UC::Resolution::Manual;
-+        app->userConfig.resolutionMultiplier = nx::resolution_factor();
-+        // Test hook: ROGUESQ_RES_SCALE=<mult> overrides the NX Options resolution factor on Switch too.
-+        if (const char* resv = env_str("ROGUESQ_RES_SCALE")) {
-+            double m = std::atof(resv);
-+            if (m > 0.0) app->userConfig.resolutionMultiplier = m;
++        // AUTO is not offered on Switch; use 2X if a copied config asks for it.
++        if (app->userConfig.resolution == UC::Resolution::WindowIntegerScale) {
++            app->userConfig.resolution = UC::Resolution::Manual;
++            app->userConfig.resolutionMultiplier = 2.0;
 +        }
 +        app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
-+        app->userConfig.aspectRatio = nx::widescreen() ? UC::AspectRatio::Expand : UC::AspectRatio::Original;
 +        app->userConfig.filtering = UC::Filtering::Linear;
 +        app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
 +        app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
@@ -200,15 +297,17 @@ index 4a8ed05..cf2df36 100644
 +        // The whole-map terrain pass causes a GPU page fault on deko3d. Keep the game's own terrain until that pass is fixed.
 +        rs64::video::set_legacy_terrain(true);
 +
-+        fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, threePoint=%d\n", app->userConfig.resolutionMultiplier,
-+                nx::widescreen() ? "16:9" : "4:3", app->userConfig.threePointFiltering ? 1 : 0);
++        const double res_scale = app->userConfig.resolution == UC::Resolution::Manual ? app->userConfig.resolutionMultiplier : 1.0;
++        fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, hud=%g, threePoint=%d\n", res_scale,
++                app->userConfig.aspectRatio == UC::AspectRatio::Expand ? "16:9" : "4:3", rs64::video::hud_placement(),
++                app->userConfig.threePointFiltering ? 1 : 0);
 +
 +#endif
 +
          // Keys a replay or ROGUESQ_* var changed: a save writes the player's value back unless the player changes the key in game.
          try {
              const json live = rs64::video::to_friendly(app->userConfig);
-@@ -1999,7 +2050,12 @@ private:
+@@ -1999,7 +2068,12 @@ private:
          static const bool s_fb_copy_gpu = env_on("ROGUESQ_FB_COPY_GPU", true);
  
          app->emulatorConfig.framebuffer.copyWithGPU = s_fb_copy_gpu;
@@ -240,14 +339,17 @@ index eb974ab..fd220bc 100644
  #if defined(__ANDROID__)
  std::atomic<int> g_terrain_tessellation{2};
 diff --git a/tools/d3d11/shader_combos.txt b/tools/d3d11/shader_combos.txt
-index b2c2844..2fec1dc 100644
+index b2c2844..d5563ba 100644
 --- a/tools/d3d11/shader_combos.txt
 +++ b/tools/d3d11/shader_combos.txt
-@@ -314,3 +314,4 @@ CB024000 00180CFF FC127FFF FFFFFC3F 288A001C
+@@ -314,3 +314,7 @@ CB024000 00180CFF FC127FFF FFFFFC3F 288A001C
  CB024000 00180CFF FCFFFFFF FFFE793C 2800001C
  CB024001 00180CFF FC127FFF FFFFF238 2CCB541C
  00504240 00080CFF FC121824 FF33FFFF 2CCB541C
 +00504240 00080CFF FCFFFFFF FFFE793C 08000010
++0F0A4000 00088CFF FC127E24 FFFFFDFF 088A001C
++C8104240 00188CFF FCFFFFFF FFFE7638 08000014
++CB024000 00188CFF FCFFFFFF FFFE793C 0800001C
 diff --git a/tools/deko3d/build_raster_variants.py b/tools/deko3d/build_raster_variants.py
 new file mode 100644
 index 0000000..db96218

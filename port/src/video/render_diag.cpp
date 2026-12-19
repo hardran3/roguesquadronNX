@@ -166,11 +166,11 @@ void RenderDiag::frame_profile(std::chrono::high_resolution_clock::time_point pr
 
     if (period_us > kHitchUs)
     {
+        // Buffered: the Switch heartbeat flushes once a second. A per-hitch flush writes the SD card every frame at low fps.
         fprintf(stderr,
             "[frameprof HITCH] period=%.1fms walk_last=%.1fms snap=%.1fms present=%.2fms\n",
             period_us / 1000.0, g_rs64_pdl_us / 1000.0, g_rs64_snap_us / 1000.0,
             pres_us / 1000.0);
-        fflush(stderr);
     }
 
     if (s_frames == 0 || period_us < s_period_min) s_period_min = period_us;

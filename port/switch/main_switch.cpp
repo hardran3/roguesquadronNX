@@ -81,6 +81,7 @@ extern "C" void rs64_camera_shots_init();
 extern "C" void rs64_mod_levels_init();
 extern "C" void rs64_ships_init();
 extern "C" void rs64_menu_config_init(void);
+extern "C" void rs64_switch_prepare_settings(void);
 void rs64_queue_light_presets();
 
 // As src/main/main.cpp: the game's hooks find RDRAM through this global, and the asset tables load first.
@@ -100,6 +101,9 @@ namespace {
     const std::filesystem::path DATA_DIR = "sdmc:/switch/rs64recomp";
     std::u8string GAME_ID = u8"rs64.n64.us.1.0";
     const std::string VERSION_STRING = "1.0.5";
+    bool socket_active = false;
+    std::atomic<bool> heartbeat_stop{false};
+    std::thread heartbeat_thread;
 
     // With the time since the console booted, to see where the start of the game goes.
     void step(const char* what) {
@@ -123,6 +127,7 @@ namespace {
     void init_logging() {
         std::filesystem::create_directories(DATA_DIR);
         socketInitializeDefault();
+        socket_active = true;
         if (nxlinkStdio() >= 0) {
             setvbuf(stdout, nullptr, _IONBF, 0);
             setvbuf(stderr, nullptr, _IONBF, 0);
@@ -130,6 +135,7 @@ namespace {
         }
 #ifndef CVNX_REMOTE
         socketExit();
+        socket_active = false;
 #endif
         // Launched from hbmenu: keep a log on the SD card instead.
         const std::string log_path = (DATA_DIR / "rs64recomp.log").string();
@@ -155,9 +161,13 @@ namespace {
     // Flushes the buffered logs once a second. A heartbeat line every 3 s for the first 90 s, then every 30 s:
     // runtime progress counters, to tell where a hang sits.
     void start_heartbeat() {
-        std::thread([] {
-            for (int i = 0;; i++) {
-                svcSleepThread(1000000000ULL);
+        heartbeat_stop.store(false);
+        heartbeat_thread = std::thread([] {
+            for (int i = 0; !heartbeat_stop.load(); i++) {
+                for (int slice = 0; slice < 10 && !heartbeat_stop.load(); ++slice) {
+                    svcSleepThread(100000000ULL);
+                }
+                if (heartbeat_stop.load()) break;
                 fflush(stdout);
                 fflush(stderr);
                 if ((i < 90 && (i % 3) == 2) || ((i >= 90) && (i % 30) == 29)) {
@@ -167,7 +177,14 @@ namespace {
                     fflush(stdout);
                 }
             }
-        }).detach();
+        });
+    }
+
+    void stop_heartbeat() {
+        heartbeat_stop.store(true);
+        if (heartbeat_thread.joinable()) {
+            heartbeat_thread.join();
+        }
     }
 
     bool is_rom_extension(std::string ext) {
@@ -199,7 +216,7 @@ namespace {
         return false;
     }
 
-    // Original framerate. In 16:9, Expand + Full HUD, as on PC; GLideN64's adjust mode lays it out like RT64.
+    // Original framerate. RT64 reads aspect ratio and HUD placement from roguesq_video.json; these values keep the legacy renderer config at the Switch default.
     void set_switch_graphics_config() {
         ultramodern::renderer::GraphicsConfig config{};
         config.developer_mode = false;
@@ -207,8 +224,7 @@ namespace {
         config.wm_option = ultramodern::renderer::WindowMode::Fullscreen;
         config.hr_option = ultramodern::renderer::HUDRatioMode::Full;
         config.api_option = ultramodern::renderer::GraphicsApi::Auto;
-        config.ar_option = nx::widescreen() ? ultramodern::renderer::AspectRatio::Expand
-                                            : ultramodern::renderer::AspectRatio::Original;
+        config.ar_option = ultramodern::renderer::AspectRatio::Expand;
         config.msaa_option = ultramodern::renderer::Antialiasing::None;
         config.rr_option = ultramodern::renderer::RefreshRate::Original;
         config.hpfb_option = ultramodern::renderer::HighPrecisionFramebuffer::Off;
@@ -288,14 +304,14 @@ int main(int argc, char** argv) {
     // ROGUESQ_LOG_GPU_WAIT, ROGUESQ_LOG_RT_TIMING, ROGUESQ_LOG_SWAPCHAIN, ROGUESQ_LOG_WALK_PROFILE,
     // ROGUESQ_LOG_RIPROF, ROGUESQ_LOG_TPROF, ROGUESQ_LOG_F5_PROFILE.
     setenv("ROGUESQ_LOG_FRAME_PROFILE", "1", 1);
-    // Run 26: 1x render scale and skip the native-resolution render pass (write-back is off).
-    setenv("ROGUESQ_RES_SCALE", "1", 1);
+    // Run 26: skip the native-resolution render pass (write-back is off).
     setenv("ROGUESQ_SKIP_NATIVE_RENDER", "1", 1);
     cvnx_crash_log_open("/switch/rs64recomp/rs64recomp.crash.log");
     cvnx_track_thread("Main");
     printf("[CVNX] Rogue Squadron 64 Recompiled %s for Switch, applet type %d (%llu ms)\n", VERSION_STRING.c_str(),
            static_cast<int>(appletGetAppletType()), cvnx_ms_since_boot());
     nx::load();
+    rs64_switch_prepare_settings();
     nx::cheats::load();
     cvnx_perf_start();
     start_heartbeat();
@@ -330,6 +346,7 @@ int main(int argc, char** argv) {
     step("rom check");
 
     if (!ensure_rom()) {
+        stop_heartbeat();
         return EXIT_FAILURE;
     }
     rs64::menucfg::apply_pending_mods();
@@ -384,6 +401,7 @@ int main(int argc, char** argv) {
         .message_queue_control = {},
     });
     step("recomp::start returned");
+    stop_heartbeat();
 #ifdef CVNX_REMOTE
     cvnx_remote_stop();
 #endif
@@ -395,7 +413,10 @@ int main(int argc, char** argv) {
     cvnx_perf_stop();
     step("SDL_Quit");
     SDL_Quit();
-    socketExit();
+    if (socket_active) {
+        socketExit();
+        socket_active = false;
+    }
     step("back to the loader");
     // Everything that has to stop is stopped above; the loader reclaims the rest. _exit skips the global C++
     // destructors, which may wait on threads that are gone, and still runs libnx's cleanup before returning to the

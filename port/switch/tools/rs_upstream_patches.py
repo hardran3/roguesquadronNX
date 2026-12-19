@@ -36,6 +36,7 @@ GAME_GIT = ROOT / "repo" / ".git-upstream"
 
 # Shared game/tool files changed from upstream. New files under tools/deko3d are added too.
 GAME_PATHS = [
+    "src/game/menus/menu_config.cpp",
     "src/util/settings_file.h",
     "src/video/render_diag.cpp",
     "src/video/rt64_render_context.cpp",

@@ -1459,8 +1459,8 @@ namespace plume {
             pthread_attr_destroy(&attr);
             return false;
         }
+        compilePthread = thread;
         pthread_attr_destroy(&attr);
-        pthread_detach(thread);
         logf("device ready: queue with zcull %s, depth targets %scompressed, vertex shader outputs %s, 1 MB of queue "
              "command memory; uam compile thread started", g_deko3dOptions.zcull ? "on" : "off",
              g_deko3dOptions.depthCompression ? "" : "not ", g_deko3dOptions.vsOutputs ? "pruned per pipeline" : "all written");
@@ -1474,12 +1474,18 @@ namespace plume {
     static uint64_t g_boostSince = 0;
 
     Deko3DDevice::~Deko3DDevice() {
+        pthread_t spareJoin = 0;
         {  // blur-nx (2026-11-18): the spare-chunk thread stopped first (it makes blocks and adds chunks)
             std::unique_lock<std::mutex> lock(spareMutex);
             spareStop = true;
             spareWake.notify_all();
-            spareDone.wait_for(lock, std::chrono::seconds(2), [this] { return !spareRunning; });
+            if (spareDone.wait_for(lock, std::chrono::seconds(2), [this] { return !spareRunning; })) {
+                spareJoin = sparePthread;
+                sparePthread = 0;
+            }
         }
+        if (spareJoin)
+            pthread_join(spareJoin, nullptr);
         {
             std::lock_guard<std::mutex> lock(g_boostMutex);  // banjo-nx (2026-10-23): never left in boost mode
             if (g_boostActive)
@@ -1493,9 +1499,15 @@ namespace plume {
             compileStop = true;
         }
         compileWake.notify_all();
+        bool compileExited = false;
         {
             std::unique_lock<std::mutex> lock(compileMutex);
             compileDone.wait_for(lock, std::chrono::seconds(2), [this] { return !compilerReady; });
+            compileExited = !compilerReady;
+        }
+        if (compileExited && compilePthread) {
+            pthread_join(compilePthread, nullptr);
+            compilePthread = 0;
         }
         collectRetired();
         for (Retired &r : retired) {
@@ -1839,7 +1851,7 @@ namespace plume {
             spareRunning = pthread_create(&thread, &attr, spareThreadEntry, this) == 0;
             pthread_attr_destroy(&attr);
             if (spareRunning)
-                pthread_detach(thread);
+                sparePthread = thread;
             else
                 logf("image heap: the spare-chunk thread did not start");
         }

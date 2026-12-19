@@ -131,6 +131,8 @@ add_executable(rs64recomp
     ${ROOT}/src/input/touch_menu.cpp
     ${UCODE_SOURCES}
     rs64_stubs.cpp
+    switch_menus.cpp
+    switch_settings.cpp
     frontend_switch.cpp
     input_switch.cpp
     main_switch.cpp

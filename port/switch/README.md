@@ -22,10 +22,11 @@ The first mission holds the game's full 30 fps in handheld at the stock 1020 MHz
 played with the CPU overclocked and not yet measured at stock.
 
 Known issues:
-- The NX Options menu (ImGui/OpenGL) is disabled while the renderer moves to deko3d. Graphics settings use the
-  defaults set in `rt64_render_context.cpp` and `nx_settings`; the pad stays with the game.
-- 4:3 is the default. Widescreen (Aspect Ratio 16:9) shows glitches at the edges of the terrain, because the
-  game only draws the terrain a 4:3 view can see.
+- The old NX Options menu (ImGui/OpenGL) is not built on the deko3d path. The game's GAME SETTINGS menu now has
+  DISPLAY SETTINGS, EXTRA and FLIGHT SETTINGS pages. Display settings save to `roguesq_video.json`; button
+  mapping, right stick, clock profile and texture filter still come from `nx_options.txt`.
+- 16:9 at 2X resolution with HUD to edges (FULL) is the default. Widescreen shows glitches at the edges of the
+  terrain, because the game only draws the terrain a 4:3 view can see. You can choose 4:3 in DISPLAY SETTINGS.
 - Title takeover only: launch through a game, not the Album applet.
 
 ## Download
@@ -40,7 +41,9 @@ included and is needed to play.
    SHA-1 `ed42eed1ee2db646ff7ef94ba8c5421d164a4f0d`.
 3. Launch from the Homebrew Menu through title takeover (hold R while opening a game), not the Album applet.
 
-The NX Options menu is not available in this build; the game starts with the default display settings.
+The old NX Options menu is not available in this build. Change Display, Extra and Flight options from GAME SETTINGS
+in the game. The first run of this build clears old display values from `roguesq_video.json` once and starts at
+16:9, 2X and HUD to edges.
 
 ## Reporting problems
 

@@ -13,6 +13,7 @@
 #include "plume_render_interface.h"
 
 #include <deko3d.h>
+#include <pthread.h>
 
 #include <array>
 #include <atomic>
@@ -817,6 +818,7 @@ namespace plume {
         // held). wantSpareLocked (heapMutex held) asks for one when no shared chunk is empty; heapMutex, then spareMutex.
         std::mutex spareMutex;
         std::condition_variable spareWake, spareDone;
+        pthread_t sparePthread = 0;
         bool spareWanted = false, spareMaking = false, spareStop = false, spareStarted = false, spareRunning = false;
         void wantSpareLocked();
         void spareWorker();
@@ -832,7 +834,7 @@ namespace plume {
         std::mutex variantMutex;
 
         // The uam worker: one thread (uam is not reentrant), 8 MB of stack.
-        std::thread compileThread;
+        pthread_t compilePthread = 0;
         std::mutex compileMutex;
         std::condition_variable compileWake, compileDone;
         struct CompileJob {

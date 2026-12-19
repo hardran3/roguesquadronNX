@@ -1345,6 +1345,25 @@ public:
 
 #endif
 
+#ifdef __SWITCH__
+        // Switch baseline for the settings the GUI owns; saved values in roguesq_video.json override them.
+        app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
+        app->userConfig.aspectRatio = UC::AspectRatio::Expand;
+        app->userConfig.resolution = UC::Resolution::Manual;
+        app->userConfig.resolutionMultiplier = 2.0;
+        app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
+        app->userConfig.filtering = UC::Filtering::Linear;
+        app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
+        app->userConfig.antialiasing = UC::Antialiasing::None;
+        app->userConfig.refreshRate = UC::RefreshRate::Original;
+        app->userConfig.refreshRateTarget = 60;
+        app->userConfig.developerMode = false;
+        app->userConfig.idleWorkActive = false;
+        app->userConfig.vsync = true;
+        rs64::video::set_framebuffer_writeback(false);
+        rs64::video::set_legacy_terrain(true);
+#endif
+
         // roguesq_video.json in the working directory overrides the baseline above (a default is written on first run); the ROGUESQ_* env vars below override the file.
 #ifdef __SWITCH__
         std::string cfgPath = "sdmc:/switch/rs64recomp/roguesq_video.json";
@@ -1383,17 +1402,14 @@ public:
 
 #ifdef __SWITCH__
 
-        // NX Options controls the display settings; RT64 reads them at startup.
+        // Fixed Switch renderer values. Widescreen, resolution and HUD placement come from roguesq_video.json.
         app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
-        app->userConfig.resolution = UC::Resolution::Manual;
-        app->userConfig.resolutionMultiplier = nx::resolution_factor();
-        // Test hook: ROGUESQ_RES_SCALE=<mult> overrides the NX Options resolution factor on Switch too.
-        if (const char* resv = env_str("ROGUESQ_RES_SCALE")) {
-            double m = std::atof(resv);
-            if (m > 0.0) app->userConfig.resolutionMultiplier = m;
+        // AUTO is not offered on Switch; use 2X if a copied config asks for it.
+        if (app->userConfig.resolution == UC::Resolution::WindowIntegerScale) {
+            app->userConfig.resolution = UC::Resolution::Manual;
+            app->userConfig.resolutionMultiplier = 2.0;
         }
         app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
-        app->userConfig.aspectRatio = nx::widescreen() ? UC::AspectRatio::Expand : UC::AspectRatio::Original;
         app->userConfig.filtering = UC::Filtering::Linear;
         app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
         app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
@@ -1407,8 +1423,10 @@ public:
         // The whole-map terrain pass causes a GPU page fault on deko3d. Keep the game's own terrain until that pass is fixed.
         rs64::video::set_legacy_terrain(true);
 
-        fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, threePoint=%d\n", app->userConfig.resolutionMultiplier,
-                nx::widescreen() ? "16:9" : "4:3", app->userConfig.threePointFiltering ? 1 : 0);
+        const double res_scale = app->userConfig.resolution == UC::Resolution::Manual ? app->userConfig.resolutionMultiplier : 1.0;
+        fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, hud=%g, threePoint=%d\n", res_scale,
+                app->userConfig.aspectRatio == UC::AspectRatio::Expand ? "16:9" : "4:3", rs64::video::hud_placement(),
+                app->userConfig.threePointFiltering ? 1 : 0);
 
 #endif
 
