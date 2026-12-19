@@ -1245,12 +1245,20 @@ namespace RT64 {
                     (unsigned long long)s_ldCalls[0], s_ldCalls[0] ? double(s_ldNs[0]) / s_ldCalls[0] / 1000.0 : 0.0,
                     (unsigned long long)s_ldCalls[1], s_ldCalls[1] ? double(s_ldNs[1]) / s_ldCalls[1] / 1000.0 : 0.0,
                     (unsigned long long)s_ldCalls[2], s_ldCalls[2] ? double(s_ldNs[2]) / s_ldCalls[2] / 1000.0 : 0.0);
+                extern volatile long long g_ld_block_calls, g_ld_block_words, g_ld_block_bytes, g_ld_block_fast, g_ld_block_slow;
+                std::fprintf(stderr, "[loadprof2] block calls=%llu words/call=%.1f bytes/call=%.0f fast=%llu (%.0f%%) slow=%llu (%.0f%%)\n",
+                    (unsigned long long)g_ld_block_calls,
+                    g_ld_block_calls ? double(g_ld_block_words) / g_ld_block_calls : 0.0,
+                    g_ld_block_calls ? double(g_ld_block_bytes) / g_ld_block_calls : 0.0,
+                    (unsigned long long)g_ld_block_fast, g_ld_block_calls ? 100.0 * g_ld_block_fast / g_ld_block_calls : 0.0,
+                    (unsigned long long)g_ld_block_slow, g_ld_block_calls ? 100.0 * g_ld_block_slow / g_ld_block_calls : 0.0);
                 extern void rs64TextureHashProfilePrint();
                 rs64TextureHashProfilePrint();
                 std::fflush(stderr);
                 s_n = s_load = s_tile = s_tot = 0;
                 s_ldCalls[0] = s_ldCalls[1] = s_ldCalls[2] = 0;
                 s_ldNs[0] = s_ldNs[1] = s_ldNs[2] = 0;
+                g_ld_block_calls = g_ld_block_words = g_ld_block_bytes = g_ld_block_fast = g_ld_block_slow = 0;
                 d_calls = calls; d_memo = memo; d_hash = hashNs; d_q = q; d_tc = tc; d_tns = tNs; d_tq = tq; d_copy = copyNs; d_hasher = hasherNs;
             }
         }

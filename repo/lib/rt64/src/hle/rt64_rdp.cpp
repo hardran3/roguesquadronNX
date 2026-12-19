@@ -14,6 +14,9 @@
 
 #include "common/rt64_math.h"
 #include "gbi/rt64_f3d.h"
+#ifdef __SWITCH__
+#include "common/rt64_rs64_env.h"
+#endif
 
 #include "rt64_color_converter.h"
 #include "rt64_interpreter.h"
@@ -567,6 +570,22 @@ namespace RT64 {
         }
         else {
             // Load into TMEM.
+#ifdef __SWITCH__
+            static const bool ldProfOn = rs64env::on("ROGUESQ_LOG_TPROF");
+            if (ldProfOn) {
+                extern volatile long long g_ld_block_calls, g_ld_block_words, g_ld_block_bytes, g_ld_block_fast, g_ld_block_slow;
+                g_ld_block_calls += 1;
+                g_ld_block_words += wordCount;
+                g_ld_block_bytes += (long long)wordCount * 8;
+                // loadWord takes the aligned 32-bit swap path when RDRAM is 4-byte aligned and TMEM is 8-byte aligned.
+                if (!RGBA32 && ((textureStart & 3) == 0) && ((tmemStart & 7) == 0)) {
+                    g_ld_block_fast += 1;
+                }
+                else {
+                    g_ld_block_slow += 1;
+                }
+            }
+#endif
             uint8_t *TMEM8 = reinterpret_cast<uint8_t *>(TMEM);
             const uint8_t *RDRAM = state->RDRAM;
             if (RGBA32) {

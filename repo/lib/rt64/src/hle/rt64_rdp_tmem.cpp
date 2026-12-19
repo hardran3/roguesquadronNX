@@ -22,6 +22,8 @@ namespace RT64 {
     // Upload diagnostics (printed with [tprof]): where the per-pair upload time goes.
     volatile long long g_tex_calls = 0, g_tex_memo = 0, g_tex_hash_ns = 0, g_tex_queued = 0, g_tex_copy_ns = 0, g_tex_hasher_ns = 0;
     volatile long long g_tex_tmem_calls = 0, g_tex_tmem_ns = 0, g_tex_tmem_queued = 0;
+    // Run 65: block load composition for [loadprof2].
+    volatile long long g_ld_block_calls = 0, g_ld_block_words = 0, g_ld_block_bytes = 0, g_ld_block_fast = 0, g_ld_block_slow = 0;
     // Run 60: texture hash time per format bucket (index = siz | (fmt ? 4 : 0) | (tlut ? 8 : 0)).
     volatile long long g_th_total_ns[16] = {}, g_th_copy_ns[16] = {}, g_th_hasher_ns[16] = {}, g_th_calls[16] = {}, g_th_bytes[16] = {}, g_th_rows[16] = {}, g_th_rowwise[16] = {};
     // ROGUESQ_LOG_TPROF=1: per-tile timing for [tprof]. Off by default; the clock reads cost CPU time.
