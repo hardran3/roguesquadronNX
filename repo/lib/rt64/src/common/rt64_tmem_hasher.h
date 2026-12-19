@@ -107,20 +107,31 @@ namespace RT64 {
                             a = vorr_u8(a, vext_u8(a, a, 1));
                             return vget_lane_u8(a, 0);
                         };
+                        // Run 67: keep the OR results in vectors and reduce every 4 steps (128 bytes).
+                        uint8x16_t accLo = vdupq_n_u8(0), accHi = vdupq_n_u8(0);
+                        uint32_t steps = 0;
                         for (; i + 32 <= byteCount; i += 32) {
                             const uint8x16_t v0 = vld1q_u8(tmemBytes + i);
                             const uint8x16_t v1 = vld1q_u8(tmemBytes + i + 16);
                             const uint8x16_t lo0 = vandq_u8(v0, nibbleMask), hi0 = vshrq_n_u8(v0, 4);
                             const uint8x16_t lo1 = vandq_u8(v1, nibbleMask), hi1 = vshrq_n_u8(v1, 4);
-                            uint8x16_t bitsLo = vorrq_u8(vqtbl1q_u8(tabLo, lo0), vqtbl1q_u8(tabLo, hi0));
-                            bitsLo = vorrq_u8(bitsLo, vorrq_u8(vqtbl1q_u8(tabLo, lo1), vqtbl1q_u8(tabLo, hi1)));
-                            uint8x16_t bitsHi = vorrq_u8(vqtbl1q_u8(tabHi, lo0), vqtbl1q_u8(tabHi, hi0));
-                            bitsHi = vorrq_u8(bitsHi, vorrq_u8(vqtbl1q_u8(tabHi, lo1), vqtbl1q_u8(tabHi, hi1)));
-                            mask |= orReduce(bitsLo) | (orReduce(bitsHi) << 8);
-                            if (mask == 0xFFFF) {
-                                tlutBitset[0] = UINT16_MAX;
-                                return;
+                            accLo = vorrq_u8(accLo, vorrq_u8(vqtbl1q_u8(tabLo, lo0), vqtbl1q_u8(tabLo, hi0)));
+                            accLo = vorrq_u8(accLo, vorrq_u8(vqtbl1q_u8(tabLo, lo1), vqtbl1q_u8(tabLo, hi1)));
+                            accHi = vorrq_u8(accHi, vorrq_u8(vqtbl1q_u8(tabHi, lo0), vqtbl1q_u8(tabHi, hi0)));
+                            accHi = vorrq_u8(accHi, vorrq_u8(vqtbl1q_u8(tabHi, lo1), vqtbl1q_u8(tabHi, hi1)));
+                            if (++steps == 4) {
+                                steps = 0;
+                                mask |= orReduce(accLo) | (orReduce(accHi) << 8);
+                                accLo = vdupq_n_u8(0);
+                                accHi = vdupq_n_u8(0);
+                                if (mask == 0xFFFF) {
+                                    tlutBitset[0] = UINT16_MAX;
+                                    return;
+                                }
                             }
+                        }
+                        if (steps != 0) {
+                            mask |= orReduce(accLo) | (orReduce(accHi) << 8);
                         }
                         for (; i < byteCount; i++) {
                             mask |= uint32_t(nibbleTable.v[tmemBytes[i]]);
@@ -236,6 +247,23 @@ namespace RT64 {
                 }
             }
 
+            // Encode more parameters into the hash that affect the final RGBA32 output.
+            static_assert(sizeof(width) == 2, "Hash must use 16-bit width.");
+            static_assert(sizeof(height) == 2, "Hash must use 16-bit height.");
+            static_assert(sizeof(tlut) == 4, "Hash must use 32-bit TLUT.");
+            static_assert(sizeof(loadTile.line) == 2, "Hash must use 16-bit line.");
+            static_assert(sizeof(loadTile.siz) == 1, "Hash must use 8-bit siz.");
+            static_assert(sizeof(loadTile.fmt) == 1, "Hash must use 8-bit fmt.");
+            // Run 67: one update with the same 12 bytes in the same order instead of 6 small updates.
+            uint8_t metaBytes[12];
+            std::memcpy(metaBytes + 0, &width, 2);
+            std::memcpy(metaBytes + 2, &height, 2);
+            std::memcpy(metaBytes + 4, &tlut, 4);
+            std::memcpy(metaBytes + 8, &loadTile.line, 2);
+            metaBytes[10] = loadTile.siz;
+            metaBytes[11] = loadTile.fmt;
+            bool metaHashed = false;
+
             // If TLUT is active, we also hash the corresponding palette bytes.
             if (usesTLUT) {
                 const bool CI4 = (loadTile.siz == G_IM_SIZ_4b);
@@ -246,7 +274,7 @@ namespace RT64 {
                 if (version >= 5) {
                     // Gather the used palette entries in index order and hash them in one update.
                     // The bytes fed to XXH3 are the same as updating one 8-byte entry at a time.
-                    uint8_t paletteBytes[0x800];
+                    uint8_t paletteBytes[0x800 + 16];
                     uint32_t paletteByteCount = 0;
                     const uint32_t bitsetCount = CI4 ? 1 : 4;
                     if (CI4 && (tlutBitset[0] == UINT16_MAX)) {
@@ -270,29 +298,20 @@ namespace RT64 {
                             }
                         }
                     }
-                    if (paletteByteCount > 0) {
-                        XXH3_64bits_update(&xxh3, paletteBytes, paletteByteCount);
-                    }
+                    std::memcpy(paletteBytes + paletteByteCount, metaBytes, sizeof(metaBytes));
+                    paletteByteCount += sizeof(metaBytes);
+                    XXH3_64bits_update(&xxh3, paletteBytes, paletteByteCount);
+                    metaHashed = true;
                 }
                 else {
                     const int32_t bytesToHash = CI4 ? 0x80 : 0x800;
                     XXH3_64bits_update(&xxh3, &TMEM[paletteAddress], bytesToHash);
                 }
             }
-            
-            // Encode more parameters into the hash that affect the final RGBA32 output.
-            static_assert(sizeof(width) == 2, "Hash must use 16-bit width.");
-            static_assert(sizeof(height) == 2, "Hash must use 16-bit height.");
-            static_assert(sizeof(tlut) == 4, "Hash must use 32-bit TLUT.");
-            static_assert(sizeof(loadTile.line) == 2, "Hash must use 16-bit line.");
-            static_assert(sizeof(loadTile.siz) == 1, "Hash must use 8-bit siz.");
-            static_assert(sizeof(loadTile.fmt) == 1, "Hash must use 8-bit fmt.");
-            XXH3_64bits_update(&xxh3, &width, sizeof(width));
-            XXH3_64bits_update(&xxh3, &height, sizeof(height));
-            XXH3_64bits_update(&xxh3, &tlut, sizeof(tlut));
-            XXH3_64bits_update(&xxh3, &loadTile.line, sizeof(loadTile.line));
-            XXH3_64bits_update(&xxh3, &loadTile.siz, sizeof(loadTile.siz));
-            XXH3_64bits_update(&xxh3, &loadTile.fmt, sizeof(loadTile.fmt));
+
+            if (!metaHashed) {
+                XXH3_64bits_update(&xxh3, metaBytes, sizeof(metaBytes));
+            }
 
             return XXH3_64bits_digest(&xxh3);
         }
