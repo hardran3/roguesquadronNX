@@ -263,13 +263,18 @@ namespace RT64 {
         if (walkProf) {
             const uint64_t total_us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::high_resolution_clock::now() - prof_t0).count();
+            // Sum of the per-opcode times, so the rest (between commands, checkRDRAM, spInterrupt) is visible.
+            uint64_t prof_in_us = 0;
+            for (int o = 0; o < 256; ++o) prof_in_us += prof_us[o];
+            const uint64_t prof_out_us = (total_us > prof_in_us) ? (total_us - prof_in_us) : 0;
             // Every 300 walks: cumulative per-opcode share, for comparing configurations.
             {
-                static uint64_t s_us[256] = {}, s_n[256] = {}, s_total = 0, s_walks = 0;
+                static uint64_t s_us[256] = {}, s_n[256] = {}, s_total = 0, s_walks = 0, s_in = 0, s_out = 0, s_cmds = 0;
                 for (int o = 0; o < 256; ++o) { s_us[o] += prof_us[o]; s_n[o] += prof_n[o]; }
-                s_total += total_us;
+                s_total += total_us; s_in += prof_in_us; s_out += prof_out_us; s_cmds += prof_cmds;
                 if (++s_walks % 300 == 0) {
-                    char buf[512]; int off = snprintf(buf, sizeof buf, "[walksum] walks=%llu avg=%.2fms top:", (unsigned long long)s_walks, s_total / 1000.0 / s_walks);
+                    char buf[512]; int off = snprintf(buf, sizeof buf, "[walksum] walks=%llu avg=%.2fms in=%.2fms out=%.2fms cmds=%.0f top:",
+                        (unsigned long long)s_walks, s_total / 1000.0 / s_walks, s_in / 1000.0 / s_walks, s_out / 1000.0 / s_walks, double(s_cmds) / s_walks);
                     uint64_t tmp[256]; std::memcpy(tmp, s_us, sizeof tmp);
                     for (int k = 0; k < 5; ++k) {
                         int best = -1; uint64_t bestv = 0;
@@ -283,8 +288,8 @@ namespace RT64 {
             }
             if (total_us > 20000) {
                 char buf[512]; int off = snprintf(buf, sizeof buf,
-                    "[walkprof] %.1fms cmds=%llu top:", total_us / 1000.0, (unsigned long long)prof_cmds);
-                for (int k = 0; k < 4; ++k) {
+                    "[walkprof] %.1fms in=%.1fms out=%.1fms cmds=%llu top:", total_us / 1000.0, prof_in_us / 1000.0, prof_out_us / 1000.0, (unsigned long long)prof_cmds);
+                for (int k = 0; k < 6; ++k) {
                     int best = -1; uint64_t bestv = 0;
                     for (int o = 0; o < 256; ++o) if (prof_us[o] > bestv) { bestv = prof_us[o]; best = o; }
                     if (best < 0 || bestv == 0) break;
