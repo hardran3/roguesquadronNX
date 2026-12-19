@@ -1,0 +1,476 @@
+diff --git a/src/util/settings_file.h b/src/util/settings_file.h
+index 032d007..f163b72 100644
+--- a/src/util/settings_file.h
++++ b/src/util/settings_file.h
+@@ -148,6 +148,12 @@ inline bool write_file(const std::string& path, const std::string& text, bool ch
+ 
+     std::error_code ec;
+ 
++#ifdef __SWITCH__
++    // FAT on the SD card does not replace an existing file on rename.
++    std::filesystem::remove(path, ec);
++    ec.clear();
++#endif
++
+     std::filesystem::rename(tmp, path, ec);
+ 
+     return !ec;
+diff --git a/src/video/render_diag.cpp b/src/video/render_diag.cpp
+index c5860ec..a133c82 100644
+--- a/src/video/render_diag.cpp
++++ b/src/video/render_diag.cpp
+@@ -74,6 +74,13 @@ extern "C" volatile long long g_rs64_pdl_task_total;
+ extern "C" volatile long long g_rs64_pdl_us;
+ extern "C" volatile long long g_rs64_snap_us;
+ 
++#ifdef __SWITCH__
++#include "common/rt64_wait_prof.h"
++extern "C" void cvnx_thread_cpu_report(char* out, size_t size);
++extern "C" volatile long long g_rs64_fsync_us_total;
++extern "C" volatile long long g_rs64_fsync_count;
++#endif
++
+ namespace rs64::video {
+ 
+ uint8_t RenderDiag::rd8(uint32_t addr) const {
+@@ -122,6 +129,9 @@ void RenderDiag::frame_profile(std::chrono::high_resolution_clock::time_point pr
+     static bool s_have_prev = false;
+     static std::chrono::high_resolution_clock::time_point s_prev, s_win0;
+     static long long s_pdl_base = 0, s_task_base = 0;
++#ifdef __SWITCH__
++    static long long s_fsync_base = 0, s_fsyncn_base = 0;
++#endif
+     static long long s_period_min = 0, s_period_max = 0, s_period_sum = 0;
+     static long long s_pres_sum = 0, s_pres_max = 0;
+     static int s_frames = 0;
+@@ -132,6 +142,10 @@ void RenderDiag::frame_profile(std::chrono::high_resolution_clock::time_point pr
+         s_win0 = now;
+         s_pdl_base = g_rs64_pdl_us_total;
+         s_task_base = g_rs64_pdl_task_total;
++#ifdef __SWITCH__
++        s_fsync_base = g_rs64_fsync_us_total;
++        s_fsyncn_base = g_rs64_fsync_count;
++#endif
+         s_period_min = s_period_max = s_period_sum = 0;
+         s_frames = 0;
+         s_pres_sum = s_pres_max = 0;
+@@ -187,10 +201,55 @@ void RenderDiag::frame_profile(std::chrono::high_resolution_clock::time_point pr
+             dl_us / (double)s_frames, dl_tasks / (double)s_frames,
+             s_pres_sum / (double)s_frames, s_pres_max,
+             ((s_period_sum - dl_us - s_pres_sum) / (double)s_frames) / 1000.0);
++#ifdef __SWITCH__
++        const long long fsync_us = g_rs64_fsync_us_total - s_fsync_base;
++        const long long fsync_n = g_rs64_fsync_count - s_fsyncn_base;
++        fprintf(stderr,
++            "[syncprof] fullSync %.1f ms/s over %lld calls (avg %.1f ms/call) | %.1f ms/frame | walk %.1f ms/frame\n",
++            fsync_us / 1000.0, fsync_n, fsync_n ? (fsync_us / 1000.0) / (double)fsync_n : 0.0,
++            (fsync_us / (double)s_frames) / 1000.0,
++            (dl_us / (double)s_frames) / 1000.0);
++        // Switch: explicit waits inside the display-list walk and fullSync, and the process CPU share per thread role.
++        {
++            using WP = RT64::WaitProf;
++            static int64_t lastNs[WP::CatCount][WP::PhaseCount] = {};
++            WP::Data &wd = WP::data();
++            const double framesD = double(s_frames);
++            static const char *const catName[WP::CatCount] = { "worker", "uploader", "tex", "queue", "pipe" };
++            double walkWait = 0.0, fsyncWait = 0.0;
++            char walkCats[192], fsyncCats[192];
++            size_t wu = 0, fu = 0;
++            walkCats[0] = fsyncCats[0] = '\0';
++            for (uint32_t c = 0; c < WP::CatCount; c++) {
++                const int64_t w = wd.ns[c][1].load(std::memory_order_relaxed);
++                const int64_t f = wd.ns[c][2].load(std::memory_order_relaxed);
++                const double wms = double(w - lastNs[c][1]) / 1e6 / framesD;
++                const double fms = double(f - lastNs[c][2]) / 1e6 / framesD;
++                lastNs[c][1] = w;
++                lastNs[c][2] = f;
++                walkWait += wms;
++                fsyncWait += fms;
++                if (wu < sizeof(walkCats) - 24) wu += snprintf(walkCats + wu, sizeof(walkCats) - wu, "%s%s=%.1f", c ? " " : "", catName[c], wms);
++                if (fu < sizeof(fsyncCats) - 24) fu += snprintf(fsyncCats + fu, sizeof(fsyncCats) - fu, "%s%s=%.1f", c ? " " : "", catName[c], fms);
++            }
++            const double walkTotal = dl_us / 1000.0 / framesD;
++            const double fsyncTotal = fsync_us / 1000.0 / framesD;
++            fprintf(stderr, "[waitprof] walk total=%.1f wait=%.1f compute=%.1f (%s) | fsync total=%.1f wait=%.1f compute=%.1f (%s) ms/frame\n",
++                walkTotal, walkWait, (walkTotal > walkWait) ? (walkTotal - walkWait) : 0.0, walkCats,
++                fsyncTotal, fsyncWait, (fsyncTotal > fsyncWait) ? (fsyncTotal - fsyncWait) : 0.0, fsyncCats);
++            char cpu[160];
++            cvnx_thread_cpu_report(cpu, sizeof(cpu));
++            fprintf(stderr, "[threads] %s\n", cpu);
++        }
++#endif
+         fflush(stderr);
+         s_win0 = now;
+         s_pdl_base = g_rs64_pdl_us_total;
+         s_task_base = g_rs64_pdl_task_total;
++#ifdef __SWITCH__
++        s_fsync_base = g_rs64_fsync_us_total;
++        s_fsyncn_base = g_rs64_fsync_count;
++#endif
+         s_period_min = s_period_max = s_period_sum = 0;
+         s_frames = 0;
+         s_pres_sum = s_pres_max = 0;
+diff --git a/src/video/rt64_render_context.cpp b/src/video/rt64_render_context.cpp
+index 4a8ed05..cf2df36 100644
+--- a/src/video/rt64_render_context.cpp
++++ b/src/video/rt64_render_context.cpp
+@@ -50,6 +50,12 @@ extern SDL_Window* g_sdl_window;
+ #include "lockstep/lockstep_core.h"    // load_replay: the recording's display settings
+ #include "video/rt64_render_context.h"
+ #include "video/render_diag.h"
++#ifdef __SWITCH__
++#include "nx_settings.h"
++#include "render/rt64_raster_shader.h"
++#include "common/rt64_wait_prof.h"
++extern "C" void cvnx_thread_cpu_report(char* out, size_t size);
++#endif
+ #include "video/texture_packs.h"
+ #include "game/banner.h"
+ #include "video/vr_openxr.h"
+@@ -108,6 +114,10 @@ volatile long long g_rs64_pdl_task_total = 0;
+ // Snapshot memcpy time (us), set on the game thread in events.cpp take_rdram_snapshot.
+ extern "C" volatile long long g_rs64_snap_us;
+ 
++// State::fullSync time and call count (us, calls); logged per second with the frame profile.
++extern "C" volatile long long g_rs64_fsync_us_total;
++extern "C" volatile long long g_rs64_fsync_count;
++
+ // Set on construction, cleared on shutdown; the LLE DPC bridge submits through it.
+ static std::atomic<RT64::Application*> g_rt64_app{nullptr};
+ 
+@@ -1231,6 +1241,8 @@ public:
+ 
+ #elif defined(__linux__) || defined(__EMSCRIPTEN__)
+         appCore.window = window_handle;
++#elif defined(__SWITCH__)
++        // RT64's ApplicationWindow::setup uses nwindowGetDefault() on Switch.
+ #elif defined(__APPLE__)
+ 
+         appCore.window.window = window_handle.window;
+@@ -1278,6 +1290,10 @@ public:
+ #include "rs64_shader_combos.inl"
+             ;
+ 
++#ifdef __SWITCH__
++        // Use the embedded PC-built DKSH cache for specialized raster shaders (before the device is created).
++        RT64::setupDeko3DShaderCache();
++#endif
+         app = std::make_unique<RT64::Application>(appCore, appConfig);
+ 
+         // F1 inspector: default on in Debug, off in Release. ROGUESQ_HLE_DEV_MODE=0/1 overrides.
+@@ -1330,7 +1346,11 @@ public:
+ #endif
+ 
+         // roguesq_video.json in the working directory overrides the baseline above (a default is written on first run); the ROGUESQ_* env vars below override the file.
++#ifdef __SWITCH__
++        std::string cfgPath = "sdmc:/switch/rs64recomp/roguesq_video.json";
++#else
+         std::string cfgPath = rs64::video::config_path();
++#endif
+         video_cfg_path_ = cfgPath;                           // enables F1-menu save-back
+         rs64::video::LoadResult lr = rs64::video::load(app->userConfig, cfgPath);
+ 
+@@ -1361,6 +1381,37 @@ public:
+         apply_replay_display();
+         rs64::video::apply_env_overrides(app->userConfig);
+ 
++#ifdef __SWITCH__
++
++        // NX Options controls the display settings; RT64 reads them at startup.
++        app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
++        app->userConfig.resolution = UC::Resolution::Manual;
++        app->userConfig.resolutionMultiplier = nx::resolution_factor();
++        // Test hook: ROGUESQ_RES_SCALE=<mult> overrides the NX Options resolution factor on Switch too.
++        if (const char* resv = env_str("ROGUESQ_RES_SCALE")) {
++            double m = std::atof(resv);
++            if (m > 0.0) app->userConfig.resolutionMultiplier = m;
++        }
++        app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
++        app->userConfig.aspectRatio = nx::widescreen() ? UC::AspectRatio::Expand : UC::AspectRatio::Original;
++        app->userConfig.filtering = UC::Filtering::Linear;
++        app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
++        app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
++        app->userConfig.antialiasing = UC::Antialiasing::None;
++        app->userConfig.developerMode = false;
++        app->userConfig.idleWorkActive = false;
++        app->userConfig.vsync = true;
++        app->userConfig.refreshRate = UC::RefreshRate::Original;
++        app->userConfig.refreshRateTarget = 60;
++        rs64::video::set_framebuffer_writeback(false);
++        // The whole-map terrain pass causes a GPU page fault on deko3d. Keep the game's own terrain until that pass is fixed.
++        rs64::video::set_legacy_terrain(true);
++
++        fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, threePoint=%d\n", app->userConfig.resolutionMultiplier,
++                nx::widescreen() ? "16:9" : "4:3", app->userConfig.threePointFiltering ? 1 : 0);
++
++#endif
++
+         // Keys a replay or ROGUESQ_* var changed: a save writes the player's value back unless the player changes the key in game.
+         try {
+             const json live = rs64::video::to_friendly(app->userConfig);
+@@ -1999,7 +2050,12 @@ private:
+         static const bool s_fb_copy_gpu = env_on("ROGUESQ_FB_COPY_GPU", true);
+ 
+         app->emulatorConfig.framebuffer.copyWithGPU = s_fb_copy_gpu;
+-        app->processDisplayLists(parseMem, task->t.data_ptr & 0x3FFFFFF, 0, /*isHLE*/ true);
++        {
++#ifdef __SWITCH__
++            RT64::WaitProf::PhaseScope waitPhase(RT64::WaitProf::Phase::Walk);
++#endif
++            app->processDisplayLists(parseMem, task->t.data_ptr & 0x3FFFFFF, 0, /*isHLE*/ true);
++        }
+         app->state->RDRAM = app->core.RDRAM;
+         app->state->writeBackRDRAM = nullptr;
+ 
+diff --git a/src/video/video_config.cpp b/src/video/video_config.cpp
+index eb974ab..fd220bc 100644
+--- a/src/video/video_config.cpp
++++ b/src/video/video_config.cpp
+@@ -90,7 +90,12 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
+ constexpr const char* kVrScaleKeys[3] = { "vrScale", "vrScaleMenus", "vrScaleCutscenes" };
+ constexpr const char* kGameVolumeKeys[3] = { "musicVolume", "soundFxVolume", "speechVolume" };
+ 
++#ifdef __SWITCH__
++// The whole-map terrain pass causes a GPU page fault on deko3d; use the game's own terrain by default.
++std::atomic<bool> g_legacy_terrain{true};
++#else
+ std::atomic<bool> g_legacy_terrain{false};
++#endif
+ 
+ #if defined(__ANDROID__)
+ std::atomic<int> g_terrain_tessellation{2};
+diff --git a/tools/d3d11/shader_combos.txt b/tools/d3d11/shader_combos.txt
+index b2c2844..2fec1dc 100644
+--- a/tools/d3d11/shader_combos.txt
++++ b/tools/d3d11/shader_combos.txt
+@@ -314,3 +314,4 @@ CB024000 00180CFF FC127FFF FFFFFC3F 288A001C
+ CB024000 00180CFF FCFFFFFF FFFE793C 2800001C
+ CB024001 00180CFF FC127FFF FFFFF238 2CCB541C
+ 00504240 00080CFF FC121824 FF33FFFF 2CCB541C
++00504240 00080CFF FCFFFFFF FFFE793C 08000010
+diff --git a/tools/deko3d/build_raster_variants.py b/tools/deko3d/build_raster_variants.py
+new file mode 100644
+index 0000000..db96218
+--- /dev/null
++++ b/tools/deko3d/build_raster_variants.py
+@@ -0,0 +1,220 @@
++#!/usr/bin/env python3
++"""Build the embedded DKSH cache for the Switch deko3d specialized raster shaders.
++
++For every 5-word combo line in shader_combos.txt (otherMode.L, otherMode.H,
++colorCombiner.L, colorCombiner.H, flags) this compiles the two stages that
++plume_deko3d's loadVariant would compile for the same specialization
++constants:
++
++  * pixel shader: RasterPSSpecConstantSlots, or ...SlotsFlat when flags bit 3
++    (smoothShade) is clear; constants 0..4.
++  * vertex shader: RasterVSSpecConstant, or ...Flat; constants 0, 1, 4.
++
++The variant key is the FNV-1a 64 of the GLSL text with the "#define
++SPIRV_CROSS_CONSTANT_ID_<id> <value>u" lines inserted after the first line,
++exactly as Deko3DDevice::loadVariant builds it. The cache is keyed by that
++hash, so a shader change invalidates every old entry by itself.
++
++The output header (deko3d_raster_variants.h) is generated into the ignored
++deko3d shader blob directory. It holds the combo list (for the known-combo
++check in RasterShaderCache::submit), a key-sorted entry index and the DKSH
++bytes.
++
++Run after gen_deko3d_shaders.py regenerated the blobs:
++
++  python3 port/tools/deko3d/build_raster_variants.py \
++      --blobs repo/lib/rt64/src/shaders/deko3d \
++      --combos port/tools/d3d11/shader_combos.txt \
++      --uam tools/shader-tools/uam-build/uam \
++      --out repo/lib/rt64/src/shaders/deko3d/deko3d_raster_variants.h
++"""
++import argparse
++import concurrent.futures
++import os
++import pathlib
++import re
++import struct
++import subprocess
++import sys
++import tempfile
++
++MAGIC = 0x334B4442
++FNV_OFFSET = 0xcbf29ce484222325
++FNV_PRIME = 0x100000001b3
++
++
++def fnv1a64(data: bytes) -> int:
++    h = FNV_OFFSET
++    for b in data:
++        h ^= b
++        h = (h * FNV_PRIME) & 0xFFFFFFFFFFFFFFFF
++    return h
++
++
++def read_blob(blobs_dir: pathlib.Path, name: str):
++    path = blobs_dir / f"{name}BlobDEKO3D.h"
++    text = path.read_text()
++    data = bytes(int(x, 16) for x in re.findall(r"0x([0-9A-Fa-f]{2})", text))
++    magic, stage, glsl_size, dksh_size = struct.unpack_from("<IIII", data, 0)
++    if magic != MAGIC:
++        raise SystemExit(f"{path}: bad magic {magic:#x}")
++    if 16 + glsl_size + dksh_size != len(data):
++        raise SystemExit(f"{path}: bad sizes ({glsl_size}, {dksh_size}, {len(data)})")
++    glsl = data[16:16 + glsl_size].decode("utf-8")
++    return stage, glsl, dksh_size
++
++
++def spec_defaults(glsl: str):
++    """Same list as plume_deko3d's parseSpecDefaults: (id, value), sorted by id."""
++    found = {}
++    for m in re.finditer(r"#define SPIRV_CROSS_CONSTANT_ID_(\d+)\s+(0[xX][0-9A-Fa-f]+|\d+)u?", glsl):
++        found.setdefault(int(m.group(1)), int(m.group(2), 0))
++    return sorted(found.items())
++
++
++def variant_source(glsl: str, defaults, values):
++    defines = "".join(
++        f"#define SPIRV_CROSS_CONSTANT_ID_{i} {values[i]}u\n"
++        for i, default in defaults
++        if i in values and values[i] != default
++    )
++    nl = glsl.find("\n")
++    if not defines or nl < 0:
++        return glsl
++    return glsl[:nl + 1] + defines + glsl[nl + 1:]
++
++
++def compile_one(job):
++    key, stage, source, uam, flags = job
++    with tempfile.TemporaryDirectory() as tmp:
++        src = os.path.join(tmp, "v.glsl")
++        out = os.path.join(tmp, "v.dksh")
++        with open(src, "wb") as f:
++            f.write(source.encode("utf-8"))
++        env = dict(os.environ, UAM_BANJO_FLAGS=str(flags))
++        r = subprocess.run([uam, "-s", stage, "-o", out, src], capture_output=True, text=True, env=env)
++        if r.returncode != 0 or not os.path.isfile(out):
++            return key, stage, None, (r.stdout + r.stderr).strip()[:600]
++        data = open(out, "rb").read()
++        if len(data) < 16 or data[:4] != b"DKSH":
++            return key, stage, None, "uam output is not DKSH"
++        return key, stage, data, ""
++
++
++def main():
++    root = pathlib.Path(__file__).resolve().parents[3]
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--blobs", default=str(root / "repo/lib/rt64/src/shaders/deko3d"))
++    ap.add_argument("--combos", default=str(root / "port/tools/d3d11/shader_combos.txt"))
++    ap.add_argument("--uam", default=str(root / "tools/shader-tools/uam-build/uam"))
++    ap.add_argument("--out", default=str(root / "repo/lib/rt64/src/shaders/deko3d/deko3d_raster_variants.h"))
++    ap.add_argument("--uam-flags", type=int, default=1471)
++    ap.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
++    args = ap.parse_args()
++
++    blobs_dir = pathlib.Path(args.blobs)
++    shader_names = [
++        "RasterPSSpecConstantSlots",
++        "RasterPSSpecConstantSlotsFlat",
++        "RasterVSSpecConstant",
++        "RasterVSSpecConstantFlat",
++    ]
++    shaders = {}
++    for name in shader_names:
++        stage, glsl, default_dksh = read_blob(blobs_dir, name)
++        shaders[name] = (stage, glsl, spec_defaults(glsl))
++        print(f"blob {name:34s} stage={stage} glsl={len(glsl)} defaultDksh={default_dksh} specIds={[i for i, _ in shaders[name][2]]}")
++
++    combos = []
++    for line in pathlib.Path(args.combos).read_text().splitlines():
++        words = line.split()
++        if len(words) >= 5:
++            combos.append(tuple(int(w, 16) for w in words[:5]))
++    if not combos:
++        raise SystemExit("no combos read")
++
++    jobs = {}
++    combo_entries = []
++    for om_l, om_h, cc_l, cc_h, flags in combos:
++        smooth = (flags >> 3) & 1
++        ps_name = "RasterPSSpecConstantSlots" + ("" if smooth else "Flat")
++        vs_name = "RasterVSSpecConstant" + ("" if smooth else "Flat")
++        values = {0: om_l, 1: om_h, 2: cc_l, 3: cc_h, 4: flags}
++        keys = []
++        for name, stage_name in ((ps_name, "frag"), (vs_name, "vert")):
++            stage, glsl, defaults = shaders[name]
++            source = variant_source(glsl, defaults, values)
++            key = fnv1a64(source.encode("utf-8"))
++            jobs.setdefault(key, (stage_name, source))
++            keys.append((key, name, stage_name, source))
++        combo_entries.append(((om_l, om_h, cc_l, cc_h, flags), keys))
++
++    print(f"{len(combos)} combos, {len(jobs)} unique stage variants to compile (uam flags {args.uam_flags}, {args.jobs} jobs)")
++
++    results = {}
++    failures = []
++    work = [(key, stage_name, source, args.uam, args.uam_flags) for key, (stage_name, source) in jobs.items()]
++    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
++        done = 0
++        for key, stage, data, err in pool.map(compile_one, work):
++            done += 1
++            if data is None:
++                failures.append((key, stage, err))
++            else:
++                results[key] = data
++            if done % 25 == 0 or done == len(work):
++                print(f"  compiled {done}/{len(work)}")
++    if failures:
++        for key, stage, err in failures[:10]:
++            print(f"FAIL key={key:016x} stage={stage}: {err}", file=sys.stderr)
++        raise SystemExit(f"{len(failures)} variant compiles failed")
++
++    # Verify every combo's two stage keys compiled.
++    for combo, keys in combo_entries:
++        for key, name, stage_name, source in keys:
++            if key not in results:
++                raise SystemExit(f"missing compiled key {key:016x} for {name}")
++
++    entries = sorted((key, data) for key, data in results.items())
++    blob = bytearray()
++    index = []
++    for key, data in entries:
++        index.append((key, len(blob), len(data)))
++        blob.extend(data)
++
++    out = pathlib.Path(args.out)
++    lines = [
++        "// Generated by port/tools/deko3d/build_raster_variants.py. Do not edit.",
++        "#pragma once",
++        "",
++        "#include <stdint.h>",
++        "",
++        f"static const uint32_t rs64RasterVariantCombos[{len(combos)}][5] = {{",
++    ]
++    for combo in combos:
++        lines.append("    { " + ", ".join(f"0x{w:08X}u" for w in combo) + " },")
++    lines += [
++        "};",
++        "",
++        f"struct Rs64RasterVariantEntry {{ uint64_t key; uint32_t offset; uint32_t size; }};",
++        f"static const Rs64RasterVariantEntry rs64RasterVariantEntries[{len(index)}] = {{",
++    ]
++    for key, offset, size in index:
++        lines.append(f"    {{ 0x{key:016X}ull, {offset}u, {size}u }},")
++    lines += [
++        "};",
++        "",
++        f"static const unsigned char rs64RasterVariantData[{len(blob)}] = {{",
++    ]
++    for i in range(0, len(blob), 32):
++        lines.append("    " + ", ".join(f"0x{b:02X}" for b in blob[i:i + 32]) + ",")
++    lines += [
++        "};",
++        "",
++    ]
++    out.write_text("\n".join(lines))
++    print(f"wrote {out}: {len(combos)} combos, {len(index)} variants, {len(blob)} bytes DKSH, {out.stat().st_size} bytes source")
++
++
++if __name__ == "__main__":
++    main()

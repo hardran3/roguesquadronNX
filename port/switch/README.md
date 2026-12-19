@@ -12,6 +12,8 @@ Trinalord777.
   longer built.
 - **Runtime:** `patches/n64modernruntime.patch` adds the libnx threading, memory size, file and VI changes to
   the N64ModernRuntime fork; `patches/n64recomp.patch` as in DK64Recomp-NX.
+- **Patches:** `patches/` keeps the Switch changes to shared upstream trees as patch files. The upstream bases
+  and the update steps are in `patches/README.md`; `tools/rs_upstream_patches.py check` checks the patches.
 
 ## Status
 
@@ -55,7 +57,7 @@ Needs devkitA64 with `switch-sdl2` (deko3d comes from libnx), the Switch-patched
 3. `python3 switch/tools/rs_ucode_fixup.py build/factor5_ucode/*.c` (same edits as `tools/fixup_factor5_ucode.cpp`).
 4. `python3 switch/tools/rs_gen_state_table.py tools/state/state_model.toml src/game/state_table.inl`.
 5. Patches ELF with a MIPS GCC (flags in `tools/mods/code_mod.cmake`), then `N64Recomp patches.toml`.
-6. `switch/build.sh`.
+6. `python3 switch/tools/rs_upstream_patches.py check` (or `apply` on a clean upstream tree), then `switch/build.sh`.
 
 ## Credits and license
 

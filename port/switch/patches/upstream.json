@@ -1,0 +1,42 @@
+{
+  "game": {
+    "repo": "https://github.com/MikeSemicolonD/RogueSquadron64Recomp.git",
+    "tag": "v1.0.5",
+    "commit": "5537059450116db38a81bae2229af3f57f3f4cbf",
+    "patch": "game.patch",
+    "note": "Shared game/tool files in port/ that differ from upstream."
+  },
+  "rt64": {
+    "repo": "https://github.com/MikeSemicolonD/rt64.git",
+    "commit": "d35a2787b0060296923748f1ad3e746fdd6cf308",
+    "patch": "rt64.patch",
+    "note": "Applied inside repo/lib/rt64; excludes plume and generated deko3d blobs."
+  },
+  "plume": {
+    "repo": "https://github.com/MikeSemicolonD/plume.git",
+    "commit": "caaa1e87a1b0a8c2d27291e2af3a4590d0819eaf",
+    "patch": "plume.patch",
+    "note": "Applied inside repo/lib/rt64/src/contrib/plume; adds the deko3d backend."
+  },
+  "uam": {
+    "repo": "https://github.com/devkitPro/uam.git",
+    "version": "1.1.0",
+    "commit": "5a5afc2bae8b55409ab36ba45be63fcb73f68993",
+    "patch": "uam.patch",
+    "note": "SwitchWakerHD patches and build files; generated GLSL is not in the patch."
+  },
+  "n64modernruntime": {
+    "repo": "https://github.com/MikeSemicolonD/N64ModernRuntime.git",
+    "commit": "8dcb3878a625c3b27a3d3baaf1dee932e5531033",
+    "patch": "n64modernruntime.patch",
+    "note": "Applied to port/lib/N64ModernRuntime by build.sh."
+  },
+  "n64recomp": {
+    "patch": "n64recomp.patch",
+    "note": "Applied inside port/lib/N64ModernRuntime/N64Recomp by build.sh."
+  },
+  "gliden64": {
+    "patch": "gliden64.patch",
+    "note": "Old renderer; not built by the Switch port."
+  }
+}

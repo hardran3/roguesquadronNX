@@ -1,0 +1,3885 @@
+diff --git a/.gitignore b/.gitignore
+index bbd7e13..7291641 100644
+--- a/.gitignore
++++ b/.gitignore
+@@ -9,3 +9,5 @@ build/
+ *.tgsi
+ *.dksh
+ *.txt
++# SwitchWakerHD: the CMake build of uamlib
++!CMakeLists.txt
+diff --git a/mesa-imported/c11/threads.h b/mesa-imported/c11/threads.h
+index 5a19d76..25be488 100644
+--- a/mesa-imported/c11/threads.h
++++ b/mesa-imported/c11/threads.h
+@@ -1,12 +1,25 @@
+ #pragma once
+ 
+-// This header is fake.
++// Real mutexes (SwitchWakerHD patch 1, see PATCHES.md). uam's own header was a single-threaded stub
++// (every lock a no-op), which let two threads build Mesa's built-in GLSL function library at the
++// same time and damage the ralloc heap. uam stays NOT reentrant (static gl_context in
++// glsl_frontend.cpp): this only keeps Mesa's global tables consistent; compile on one thread.
++#include <pthread.h>
+ 
+-typedef int mtx_t;
++typedef pthread_mutex_t mtx_t;
++enum { mtx_plain = 0, mtx_recursive = 1, mtx_timed = 2 };
+ 
+-#define mtx_init(_m,...) ((void)(_m))
+-#define mtx_destroy(_m,...) ((void)(_m))
+-#define mtx_lock(_m,...) ((void)(_m))
+-#define mtx_unlock(_m,...) ((void)(_m))
++static inline int mtx_init(mtx_t *m, int type)
++{
++	pthread_mutexattr_t a;
++	pthread_mutexattr_init(&a);
++	pthread_mutexattr_settype(&a, (type & mtx_recursive) ? PTHREAD_MUTEX_RECURSIVE : PTHREAD_MUTEX_NORMAL);
++	int r = pthread_mutex_init(m, &a);
++	pthread_mutexattr_destroy(&a);
++	return r;
++}
++static inline void mtx_destroy(mtx_t *m) { pthread_mutex_destroy(m); }
++static inline int mtx_lock(mtx_t *m) { return pthread_mutex_lock(m); }
++static inline int mtx_unlock(mtx_t *m) { return pthread_mutex_unlock(m); }
+ 
+-#define _MTX_INITIALIZER_NP 0
++#define _MTX_INITIALIZER_NP PTHREAD_MUTEX_INITIALIZER
+diff --git a/mesa-imported/codegen/nv50_ir.cpp b/mesa-imported/codegen/nv50_ir.cpp
+index a7adec0..9a265db 100644
+--- a/mesa-imported/codegen/nv50_ir.cpp
++++ b/mesa-imported/codegen/nv50_ir.cpp
+@@ -590,6 +590,12 @@ void Instruction::init()
+    predSrc = -1;
+    flagsDef = -1;
+    flagsSrc = -1;
++
++   // SwitchWakerHD patch 6: SchedDataCalculatorGM107::setDelay reads the wait mask of the next block's
++   // first instruction before that block's visit sets it; uninitialised, the output depended on what
++   // the heap held (stale data from an earlier compile in the same process). 0x7e0 is the value the
++   // scheduler starts every instruction with (no barriers, nothing to wait on).
++   sched = 0x7e0;
+ }
+ 
+ Instruction::Instruction()
+@@ -1269,7 +1275,8 @@ nv50_ir_generate_code(struct nv50_ir_prog_info *info)
+    prog->optimizeSSA(info->optLevel);
+    prog->getTarget()->runLegalizePass(prog, nv50_ir::CG_STAGE_SSA);
+ 
+-   if (prog->dbgFlags & NV50_IR_DEBUG_BASIC)
++   // banjo-nx (2026-10-19): bit 0 tested directly (NV50_IR_DEBUG_BASIC is 0 without DEBUG): UAM_IR_DEBUG tooling.
++   if (prog->dbgFlags & 1)
+       prog->print();
+ 
+    if (!prog->registerAllocation()) {
+diff --git a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
+index 04717c8..30002a1 100644
+--- a/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
++++ b/mesa-imported/codegen/nv50_ir_emit_gm107.cpp
+@@ -167,6 +167,7 @@ private:
+    void emitPOPC();
+    void emitBFI();
+    void emitBFE();
++   void emitPRMT();  // banjo-nx (2026-10-18)
+    void emitFLO();
+ 
+    void emitLDSTs(int, DataType);
+@@ -2290,6 +2291,48 @@ CodeEmitterGM107::emitBFI()
+    emitGPR  (0x00, insn->def(0));
+ }
+ 
++// banjo-nx (2026-10-18): PRMT d, a, selector, c (nvc0's OP_PERMT source order: src0 a, src1 the selector, src2 c),
++// the forms of BFI: register, constant buffer or immediate selector; or a constant buffer c with the selector in a
++// register.
++void
++CodeEmitterGM107::emitPRMT()
++{
++   switch(insn->src(2).getFile()) {
++   case FILE_GPR:
++      switch (insn->src(1).getFile()) {
++      case FILE_GPR:
++         emitInsn(0x5bc00000);
++         emitGPR (0x14, insn->src(1));
++         break;
++      case FILE_MEMORY_CONST:
++         emitInsn(0x4bc00000);
++         emitCBUF(0x22, -1, 0x14, 16, 2, insn->src(1));
++         break;
++      case FILE_IMMEDIATE:
++         emitInsn(0x36c00000);
++         emitIMMD(0x14, 19, insn->src(1));
++         break;
++      default:
++         assert(!"bad src1 file");
++         break;
++      }
++      emitGPR (0x27, insn->src(2));
++      break;
++   case FILE_MEMORY_CONST:
++      emitInsn(0x53c00000);
++      emitGPR (0x27, insn->src(1));
++      emitCBUF(0x22, -1, 0x14, 16, 2, insn->src(2));
++      break;
++   default:
++      assert(!"bad src2 file");
++      break;
++   }
++
++   emitField(0x30, 3, insn->subOp);
++   emitGPR  (0x08, insn->src(0));
++   emitGPR  (0x00, insn->def(0));
++}
++
+ void
+ CodeEmitterGM107::emitBFE()
+ {
+@@ -3530,6 +3573,9 @@ CodeEmitterGM107::emitInstruction(Instruction *i)
+    case OP_INSBF:
+       emitBFI();
+       break;
++   case OP_PERMT:
++      emitPRMT();
++      break;
+    case OP_EXTBF:
+       emitBFE();
+       break;
+@@ -4119,7 +4165,11 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+    if (delay <= GM107_MIN_ISSUE_DELAY && (wr & rd) != 7) {
+       // Barriers take one additional clock cycle to become active on top of
+       // the clock consumed by the instruction producing it.
+-      if (!next) {
++      // wwhd patch 8 (from SwitchWaker): Mesa 20.1's rule restored. uam asked the next block's entry for its waits,
++      // but those are only set when that block is visited, so a barrier set by a block's last instruction got
++      // stall 1 and the next block's first instruction passed the not-yet-active barrier (SwitchWaker's light
++      // volumes: the fragment epilogue's MOV R0 overwrote IPA.SAT's R0 = 1/w before the IPA read it). PATCHES.md.
++      if (!next || insn->bb != next->bb) {
+          delay = 0x2;
+       } else {
+          int wt = getWtDepBar(next);
+@@ -4128,7 +4178,11 @@ SchedDataCalculatorGM107::setDelay(Instruction *insn, int delay,
+       }
+    }
+ 
+-   if (lastDualIssued || !next || delay > 1 || !targ->canDualIssue(insn, next)) {
++   // wwhd patch 7: no dual issue. On the console a dual-issued pair in the lit (sunlight) terms of the game's
++   // shaders made whole 32-thread fragment warps (4x8-pixel screen blocks) flicker with wrong lighting;
++   // gfx/gl's Mesa 20.1 never dual-issues. See runtime/third_party/uam/PATCHES.md.
++   static const bool kDualIssue = false;
++   if (!kDualIssue || lastDualIssued || !next || delay > 1 || !targ->canDualIssue(insn, next)) {
+       delay = CLAMP(delay, GM107_MIN_ISSUE_DELAY, GM107_MAX_ISSUE_DELAY);
+       lastDualIssued = false;
+    } else {
+diff --git a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
+index 7ac4268..a3ab6e0 100644
+--- a/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
++++ b/mesa-imported/codegen/nv50_ir_from_tgsi.cpp
+@@ -26,9 +26,13 @@
+ #include "tgsi/tgsi_util.h"
+ 
+ #include <set>
++#include <unordered_map>
++
++extern "C" unsigned nv50_ir_get_banjo_flags();  // banjo-nx (nv50_ir_peephole.cpp)
+ 
+ #include "codegen/nv50_ir.h"
+ #include "codegen/nv50_ir_util.h"
++#include "uam_log.h" // SwitchWakerHD patch 4
+ #include "codegen/nv50_ir_build_util.h"
+ 
+ namespace tgsi {
+@@ -1816,6 +1820,13 @@ private:
+ 
+    Value *zero;
+    Value *fragCoord[4];
++   // banjo-nx (2026-10-18): fragment inputs already interpolated, by (input << 2 | component), one map a structured
++   // scope (IF / ELSE / loop bodies push one): a read reuses an interpolation of an enclosing scope, which dominates it
++   // (uam interpolated an input again at every read in another block: 12 of the 40 IPAs of a terrain shader).
++   std::vector<std::unordered_map<uint32_t, Value *> > interpCache;
++   void interpScopePush() { interpCache.emplace_back(); }
++   void interpScopePop() { if (interpCache.size() > 1) interpCache.pop_back(); else interpCache.back().clear(); }
++   void interpScopeClear() { interpCache.assign(1, std::unordered_map<uint32_t, Value *>()); }
+    Value *clipVtx[4];
+ 
+    Value *vtxBase[5]; // base address of vertex in primitive (for TP/GP)
+@@ -2140,6 +2151,19 @@ Converter::fetchSrc(tgsi::Instruction::SrcRegister src, int c, Value *ptr)
+          // don't load masked inputs, won't be assigned a slot
+          if (!ptr && !(info->in[idx].mask & (1 << swz)))
+             return loadImm(NULL, swz == TGSI_SWIZZLE_W ? 1.0f : 0.0f);
++         if (!ptr && !idx2d && (nv50_ir_get_banjo_flags() & 8)) {
++            const uint32_t key = uint32_t(idx) << 2 | uint32_t(swz);
++            for (auto it = interpCache.rbegin(); it != interpCache.rend(); ++it) {
++               auto found = it->find(key);
++               if (found != it->end())
++                  return found->second;
++            }
++            Value *v = interpolate(src, c, NULL);
++            if (interpCache.empty())
++               interpScopePush();
++            interpCache.back()[key] = v;
++            return v;
++         }
+          return interpolate(src, c, shiftAddress(ptr));
+       } else
+       if (prog->getType() == Program::TYPE_GEOMETRY) {
+@@ -2732,6 +2756,28 @@ Converter::handleLOAD(Value *dst0[4])
+    switch (tgsi.getSrc(0).getFile()) {
+    case TGSI_FILE_BUFFER:
+    case TGSI_FILE_MEMORY:
++      // banjo-nx (2026-10-20, banjo flag 1024): a whole uvec4 of storage buffer 15 (banjo-nx's tools/deko3d_glsl_opt.py
++      // aw4 view of the address window, g_DkAddressWindow4) as one 128-bit load instead of four 32-bit ones, which
++      // MemoryOpt does not merge under banjo flag 2 (GlobalOffsetFold). Aligned by construction: the renderer's binding
++      // starts on 256 bytes (render/draw.cpp) and the load is element n of 16 bytes. The same words, the same registers.
++      // 2026-10-20: and of storage buffer 13 (the fur's skin cache, tools/deko3d_glsl_opt.py pass skinonce: vec4
++      // elements, the renderer's region on 256 bytes).
++      if ((nv50_ir_get_banjo_flags() & 1024) && tgsi.getSrc(0).getFile() == TGSI_FILE_BUFFER && (r == 15 || r == 13) &&
++          !ind &&
++          tgsi.getSrc(1).getFile() != TGSI_FILE_IMMEDIATE && !code->bufferAtomics[r] &&
++          dst0[0] && dst0[1] && dst0[2] && dst0[3]) {
++         bool identity = true;
++         for (c = 0; c < 4; ++c)
++            identity = identity && tgsi.getSrc(0).getSwizzle(c) == TGSI_SWIZZLE_X + c;
++         if (identity) {
++            Symbol *sym = makeSym(TGSI_FILE_BUFFER, r, -1, 0, 0);
++            Instruction *ld = mkLoad(TYPE_B128, dst0[0], sym, fetchSrc(1, 0));
++            for (c = 1; c < 4; ++c)
++               ld->setDef(c, dst0[c]);
++            ld->cache = tgsi.getCacheMode();
++            break;
++         }
++      }
+       for (c = 0; c < 4; ++c) {
+          if (!dst0[c])
+             continue;
+@@ -2881,6 +2927,24 @@ Converter::handleSTORE()
+    switch (tgsi.getDst(0).getFile()) {
+    case TGSI_FILE_BUFFER:
+    case TGSI_FILE_MEMORY:
++      // banjo-nx (2026-10-20, banjo flag 1024): a whole vec4 to storage buffer 13 (the fur's skin cache,
++      // tools/deko3d_glsl_opt.py pass skinonce) as one 128-bit store instead of four 32-bit ones (MemoryOpt does not
++      // merge global stores under banjo flag 2). Aligned by construction: the renderer's region starts on 256 bytes
++      // (render/draw.cpp) and the store is element n of 16 bytes. The same words in the same places.
++      if ((nv50_ir_get_banjo_flags() & 1024) && tgsi.getDst(0).getFile() == TGSI_FILE_BUFFER && r == 13 && !ind &&
++          tgsi.getSrc(0).getFile() != TGSI_FILE_IMMEDIATE && tgsi.getDst(0).getMask() == 0xF &&
++          !code->bufferAtomics[r]) {
++         // The address last: setIndirect puts it in the first free source, which the data's must not overwrite (as
++         // MemoryOpt::combineSt keeps it after them).
++         Symbol *sym = makeSym(TGSI_FILE_BUFFER, r, -1, 0, 0);
++         Value *addr = fetchSrc(0, 0);
++         Instruction *st = mkStore(OP_STORE, TYPE_B128, sym, NULL, fetchSrc(1, 0));
++         for (c = 1; c < 4; ++c)
++            st->setSrc(c + 1, fetchSrc(1, c));
++         st->setIndirect(0, 0, addr);
++         st->cache = tgsi.getCacheMode();
++         break;
++      }
+       for (c = 0; c < 4; ++c) {
+          if (!(tgsi.getDst(0).getMask() & (1 << c)))
+             continue;
+@@ -3680,6 +3744,7 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+    case TGSI_OPCODE_UIF:
+    {
+       BasicBlock *ifBB = new BasicBlock(func);
++      interpScopePush();  // banjo-nx
+ 
+       bb->cfg.attach(&ifBB->cfg, Graph::Edge::TREE);
+       condBBs.push(bb);
+@@ -3693,6 +3758,8 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+    case TGSI_OPCODE_ELSE:
+    {
+       BasicBlock *elseBB = new BasicBlock(func);
++      interpScopePop();  // banjo-nx: the then-block's interpolations do not reach the else block
++      interpScopePush();
+       BasicBlock *forkBB = reinterpret_cast<BasicBlock *>(condBBs.pop().u.p);
+ 
+       forkBB->cfg.attach(&elseBB->cfg, Graph::Edge::TREE);
+@@ -3708,6 +3775,7 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+    case TGSI_OPCODE_ENDIF:
+    {
+       BasicBlock *convBB = new BasicBlock(func);
++      interpScopePop();  // banjo-nx
+       BasicBlock *prevBB = reinterpret_cast<BasicBlock *>(condBBs.pop().u.p);
+       BasicBlock *forkBB = reinterpret_cast<BasicBlock *>(joinBBs.pop().u.p);
+ 
+@@ -3729,6 +3797,7 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+    case TGSI_OPCODE_BGNLOOP:
+    {
+       BasicBlock *lbgnBB = new BasicBlock(func);
++      interpScopePush();  // banjo-nx
+       BasicBlock *lbrkBB = new BasicBlock(func);
+ 
+       loopBBs.push(lbgnBB);
+@@ -3746,6 +3815,7 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+    case TGSI_OPCODE_ENDLOOP:
+    {
+       BasicBlock *loopBB = reinterpret_cast<BasicBlock *>(loopBBs.pop().u.p);
++      interpScopePop();  // banjo-nx
+ 
+       if (!bb->isTerminated()) {
+          mkFlow(OP_CONT, loopBB, CC_ALWAYS, NULL);
+@@ -3780,6 +3850,7 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+    }
+       break;
+    case TGSI_OPCODE_BGNSUB:
++      interpScopeClear();  // banjo-nx: no reuse across subroutines
+    {
+       Subroutine *s = getSubroutine(ip);
+       BasicBlock *entry = new BasicBlock(s->f);
+@@ -3796,12 +3867,14 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+       return true;
+    }
+    case TGSI_OPCODE_ENDSUB:
++      interpScopeClear();  // banjo-nx: no reuse across subroutines
+    {
+       sub.cur = getSubroutine(prog->main);
+       setPosition(BasicBlock::get(sub.cur->f->cfg.getRoot()), true);
+       return true;
+    }
+    case TGSI_OPCODE_CAL:
++      interpScopeClear();  // banjo-nx: no reuse across subroutines
+    {
+       Subroutine *s = getSubroutine(tgsi.getLabel());
+       mkFlow(OP_CALL, s->f, CC_ALWAYS, NULL);
+@@ -3846,8 +3919,9 @@ Converter::handleInstruction(const struct tgsi_full_instruction *insn)
+       break;
+    case TGSI_OPCODE_SWITCH:
+    case TGSI_OPCODE_CASE:
+-      ERROR("switch/case opcode encountered, should have been lowered\n");
+-      abort();
++      interpScopeClear();  // banjo-nx
++      // SwitchWakerHD patch 4: fail the compile, not the process
++      uam_fatal("ERROR: switch/case opcode encountered, should have been lowered\n");
+       break;
+    case TGSI_OPCODE_LOAD:
+       handleLOAD(dst0);
+diff --git a/mesa-imported/codegen/nv50_ir_peephole.cpp b/mesa-imported/codegen/nv50_ir_peephole.cpp
+index f12f68f..6f4f582 100644
+--- a/mesa-imported/codegen/nv50_ir_peephole.cpp
++++ b/mesa-imported/codegen/nv50_ir_peephole.cpp
+@@ -21,6 +21,11 @@
+  */
+ 
+ #include "codegen/nv50_ir.h"
++#include <map>
++#include <unordered_map>
++#include <algorithm>  // port 163
++#include <string>
++#include <vector>
+ #include "codegen/nv50_ir_target.h"
+ #include "codegen/nv50_ir_build_util.h"
+ 
+@@ -2512,6 +2517,403 @@ LateAlgebraicOpt::visit(Instruction *i)
+ 
+ // =============================================================================
+ 
++// banjo-nx (2026-10-18): which of banjo-nx's passes run (nv50_ir_set_banjo_flags; uam_api's setBanjoFlags, the
++// uam tool's UAM_BANJO_FLAGS): 1 PermuteOpt (PRMT), 2 GlobalOffsetFold, 4 ShlAddDistribute, 8 the fragment input
++// interpolation cache (nv50_ir_from_tgsi.cpp), 16 choose per fragment shader whether 8 and 32 pay
++// (DekoCompiler::CompileBest), 32 DomCSE (value numbering over the dominator tree), 64 DomCSE only for the costly
++// operations, 128 DomCSE keeps interpolations (equivalent, not replaced), 256 UniformJoins (no SSY / SYNC around a
++// branch on constant buffer values), 512 TexCluster (texture fetches early in their block), 1024 (2026-10-20) a uvec4 of
++// storage buffer 15 as one 128-bit load (nv50_ir_from_tgsi.cpp handleLOAD). 1471 by default (all but 64 and 512).
++static unsigned banjoFlags = 1471;
++} // namespace nv50_ir
++extern "C" void nv50_ir_set_banjo_flags(unsigned flags) { nv50_ir::banjoFlags = flags; }
++extern "C" unsigned nv50_ir_get_banjo_flags() { return nv50_ir::banjoFlags; }
++namespace nv50_ir {
++
++// =============================================================================
++
++// banjo-nx (2026-10-18, banjo-nx's docs/deko3d-shader-optimisations.md): the constant part of a storage buffer
++// word index as the load's offset. Renut's vertex fetch reads an element's words as _m0[i], _m0[i + 1u], ... of the
++// address window (a storage buffer); NVC0LoweringPass makes each address base64 + (i + k) * 4, a 64-bit add and the
++// index arithmetic for every word. As (i << 2) + 4k with the 4k in the load's offset, the words share one address
++// (LocalCSE) and each load is ld [address + 4k]. Only an index past 4 GiB could tell the difference (it would wrap):
++// out of the buffer either way. MemoryOpt does not merge these loads or stores (combineLd, combineSt): the index is
++// 4-byte aligned only, and a merged 64/128-bit access there would fault.
++class GlobalOffsetFold : public Pass
++{
++private:
++   virtual bool visit(BasicBlock *);
++   bool fold(Instruction *);
++
++   BuildUtil bld;
++};
++
++bool
++GlobalOffsetFold::fold(Instruction *i)
++{
++   if (!i->src(0).isIndirect(0) || i->getIndirect(0, 1))
++      return false;
++   Value *p = i->getIndirect(0, 0);
++   Instruction *add = p->getInsn();
++   if (!add || add->op != OP_ADD || add->dType != TYPE_U64 || add->getPredicate() || !add->srcExists(1) ||
++       add->srcExists(2) || add->src(0).mod || add->src(1).mod)
++      return false;
++   // the 32-bit offset and the 64-bit buffer address, in either order (LoadPropagation puts a constant buffer
++   // address second)
++   const int qs = add->getSrc(0)->reg.size == 4 ? 0 : 1;
++   Value *q = add->getSrc(qs);
++   Value *base = add->getSrc(qs ^ 1);
++   if (q->reg.size != 4 || q->reg.file != FILE_GPR || base->reg.size != 8)
++      return false;
++   Instruction *qi = q->getInsn();
++   if (!qi || qi->getPredicate() || qi->defCount() != 1 || typeSizeof(qi->dType) != 4)
++      return false;
++   ImmediateValue imm;
++   Value *rest = NULL;
++   int64_t k = 0;
++   if (qi->op == OP_ADD && !isFloatType(qi->dType) && !qi->src(0).mod && !qi->src(1).mod &&
++       qi->src(1).getImmediate(imm) && qi->src(0).getFile() == FILE_GPR) {
++      rest = qi->getSrc(0);
++      k = imm.reg.data.s32;
++      bld.setPosition(i, false);
++   } else if (qi->op == OP_SHL && qi->src(1).getImmediate(imm) && imm.reg.data.u32 < 8 &&
++              qi->src(0).getFile() == FILE_GPR) {
++      const uint32_t s = imm.reg.data.u32;
++      Instruction *inner = qi->getSrc(0)->getInsn();
++      ImmediateValue kimm;
++      if (!inner || inner->op != OP_ADD || isFloatType(inner->dType) || inner->getPredicate() ||
++          typeSizeof(inner->dType) != 4 || inner->src(0).mod || inner->src(1).mod ||
++          !inner->src(1).getImmediate(kimm) || inner->src(0).getFile() != FILE_GPR)
++         return false;
++      k = int64_t(kimm.reg.data.s32) * (int64_t(1) << s);
++      bld.setPosition(i, false);
++      rest = bld.mkOp2v(OP_SHL, qi->dType, bld.getSSA(), inner->getSrc(0), bld.mkImm(s));
++   } else if (qi->op == OP_SHLADD && !qi->src(0).mod && !qi->src(2).mod && qi->src(1).getImmediate(imm) &&
++              imm.reg.data.u32 < 8 && qi->src(0).getFile() == FILE_GPR) {
++      // (a << s) + k (LateAlgebraicOpt's form of the same)
++      ImmediateValue kimm;
++      if (!qi->src(2).getImmediate(kimm))
++         return false;
++      k = kimm.reg.data.s32;
++      bld.setPosition(i, false);
++      rest = bld.mkOp2v(OP_SHL, qi->dType, bld.getSSA(), qi->getSrc(0), bld.mkImm(imm.reg.data.u32));
++   } else {
++      return false;
++   }
++   const int64_t offset = int64_t(i->getSrc(0)->reg.data.offset) + k;
++   if (offset < -0x800000 || offset >= 0x800000 || !prog->getTarget()->insnCanLoadOffset(i, 0, int32_t(k)))
++      return false;
++   Value *np = bld.getSSA(8);
++   if (qs == 0)
++      bld.mkOp2(OP_ADD, TYPE_U64, np, rest, base);
++   else
++      bld.mkOp2(OP_ADD, TYPE_U64, np, base, rest);
++   i->setIndirect(0, 0, np);
++   i->setSrc(0, cloneShallow(func, i->getSrc(0)));
++   i->src(0).get()->reg.data.offset = int32_t(offset);
++   return true;
++}
++
++bool
++GlobalOffsetFold::visit(BasicBlock *bb)
++{
++   for (Instruction *i = bb->getEntry(); i; i = i->next) {
++      if ((i->op != OP_LOAD && i->op != OP_STORE) || !i->srcExists(0) ||
++          i->src(0).getFile() != FILE_MEMORY_GLOBAL)
++         continue;
++      for (int n = 0; n < 4 && fold(i); ++n)
++         ;
++   }
++   return true;
++}
++
++// =============================================================================
++
++// banjo-nx (2026-10-18, banjo-nx's docs/deko3d-shader-optimisations.md): (x + k) << s as (x << s) + (k << s) (32-bit
++// integers: the same bits, wrapping included). The recompiled vertex fetch reads the words of an element as
++// _m0[i], _m0[i + 1u], ...: each address is (i + n) << 2 (+ the buffer); so they share i << 2 (LocalCSE) and add a
++// constant each, one shift for all of them.
++class ShlAddDistribute : public Pass
++{
++private:
++   virtual bool visit(Instruction *);
++
++   BuildUtil bld;
++};
++
++bool
++ShlAddDistribute::visit(Instruction *i)
++{
++   if (i->op != OP_SHL || i->getPredicate() || i->saturate || typeSizeof(i->dType) != 4 || i->defCount() != 1 ||
++       i->src(0).mod || i->src(1).mod || i->src(0).getFile() != FILE_GPR)
++      return true;
++   ImmediateValue s, k;
++   if (!i->src(1).getImmediate(s) || s.reg.data.u32 >= 32)
++      return true;
++   Instruction *add = i->getSrc(0)->getInsn();
++   if (!add || add->op != OP_ADD || add->getPredicate() || add->saturate || isFloatType(add->dType) ||
++       typeSizeof(add->dType) != 4 || add->defCount() != 1 || add->flagsDef >= 0 || add->flagsSrc >= 0 ||
++       add->src(0).mod || add->src(1).mod)
++      return true;
++   int ks;
++   if (add->src(1).getImmediate(k) && add->src(0).getFile() == FILE_GPR)
++      ks = 0;
++   else if (add->src(0).getImmediate(k) && add->src(1).getFile() == FILE_GPR)
++      ks = 1;
++   else
++      return true;
++   bld.setPosition(i, false);
++   Value *shifted = bld.mkOp2v(OP_SHL, i->dType, bld.getSSA(), add->getSrc(ks), bld.mkImm(s.reg.data.u32));
++   i->op = OP_ADD;
++   i->setSrc(0, shifted);
++   i->setSrc(1, bld.mkImm(uint32_t(k.reg.data.u32 << s.reg.data.u32)));
++   return true;
++}
++
++// =============================================================================
++
++// banjo-nx (2026-10-18, banjo-nx's docs/deko3d-shader-optimisations.md): byte moves as PRMT.
++// Xenos data is big-endian, and the recompiled shaders swap each word they read from memory with shifts and masks:
++// the bytes of each 16-bit half, (x & 0x00ff00ff) << 8 | (x >> 8) & 0x00ff00ff (five instructions), and the
++// halves, x << 16 | x >> 16 (three). Maxwell's PRMT puts any byte of a word (or zero) in each byte of the result in
++// one instruction, and a PRMT of a PRMT is one PRMT. Any OR that only moves whole bytes of one value (byteMap: whole-byte
++// shifts and masks, ORs, PRMTs; the four-term byte swap of the memory export shaders too) is one PRMT.
++class PermuteOpt : public Pass
++{
++private:
++   virtual bool visit(Instruction *);
++
++   void byteMap(Value *, Value *&x, int bytes[4], int depth);
++   bool visitOR(Instruction *);
++   bool visitSLCT(Instruction *);
++   // v as a PRMT of x (src0 and src2 both x) with selector 'sel' (an immediate or a register); x itself with
++   // selector NULL and 'imm' 0x3210.
++   bool permuteOf(Value *v, Value *&x, Value *&sel, uint32_t &immSel);
++   static bool plain(const Instruction *);
++   static bool imm(Instruction *, int s, uint32_t &);
++
++   BuildUtil bld;
++};
++
++bool
++PermuteOpt::plain(const Instruction *i)
++{
++   if (!i || i->getPredicate() || i->saturate || i->defCount() != 1)
++      return false;
++   if (typeSizeof(i->dType) != 4)
++      return false;
++   for (int s = 0; i->srcExists(s); ++s)
++      if (i->src(s).mod)
++         return false;
++   return true;
++}
++
++bool
++PermuteOpt::imm(Instruction *i, int s, uint32_t &v)
++{
++   ImmediateValue iv;
++   if (!i->src(s).getImmediate(iv))
++      return false;
++   v = iv.reg.data.u32;
++   return true;
++}
++
++static bool
++byteMask(uint32_t m)
++{
++   for (int b = 0; b < 4; ++b) {
++      const uint32_t byte = (m >> (8 * b)) & 0xff;
++      if (byte != 0 && byte != 0xff)
++         return false;
++   }
++   return true;
++}
++
++// The bytes of v as a byte move of one value x: for each byte of v, the byte of x (0-3) it is, or -1 for zero.
++// Shifts by whole bytes, masks of whole bytes, ORs of two byte moves of the same value with no byte from both, and
++// PRMTs with an immediate selector compose; any other value is x itself (bytes 0, 1, 2, 3).
++void
++PermuteOpt::byteMap(Value *v, Value *&x, int bytes[4], int depth)
++{
++   Instruction *i = v->getInsn();
++   uint32_t k;
++   int a[4], b[4];
++   Value *xa = NULL, *xb = NULL;
++   if (depth < 8 && plain(i)) {
++      switch (i->op) {
++      case OP_OR:
++         if (i->src(0).getFile() == FILE_GPR && i->src(1).getFile() == FILE_GPR) {
++            byteMap(i->getSrc(0), xa, a, depth + 1);
++            byteMap(i->getSrc(1), xb, b, depth + 1);
++            bool ok = xa == xb;
++            for (int n = 0; ok && n < 4; ++n)
++               ok = a[n] < 0 || b[n] < 0;
++            if (ok) {
++               x = xa;
++               for (int n = 0; n < 4; ++n)
++                  bytes[n] = a[n] >= 0 ? a[n] : b[n];
++               return;
++            }
++         }
++         break;
++      case OP_AND: {
++         const int is = imm(i, 1, k) ? 1 : (imm(i, 0, k) ? 0 : -1);
++         if (is >= 0 && byteMask(k) && i->src(is ^ 1).getFile() == FILE_GPR) {
++            byteMap(i->getSrc(is ^ 1), x, bytes, depth + 1);
++            for (int n = 0; n < 4; ++n)
++               if (!((k >> (8 * n)) & 0xff))
++                  bytes[n] = -1;
++            return;
++         }
++         break;
++      }
++      case OP_SHL:
++      case OP_SHR:
++         if ((i->op == OP_SHL || (!isSignedType(i->sType) && !isSignedType(i->dType))) && imm(i, 1, k) && k < 32 &&
++             !(k & 7) && i->src(0).getFile() == FILE_GPR) {
++            byteMap(i->getSrc(0), xa, a, depth + 1);
++            const int shift = int(k / 8) * (i->op == OP_SHL ? 1 : -1);
++            x = xa;
++            for (int n = 0; n < 4; ++n) {
++               const int from = n - shift;
++               bytes[n] = (from >= 0 && from < 4) ? a[from] : -1;
++            }
++            return;
++         }
++         break;
++      case OP_PERMT: {
++         uint32_t sel, z;
++         if (i->subOp == 0 && imm(i, 1, sel) && i->src(0).getFile() == FILE_GPR) {
++            const bool same = i->getSrc(2) == i->getSrc(0);
++            const bool zero = !same && imm(i, 2, z) && z == 0;
++            byteMap(i->getSrc(0), xa, a, depth + 1);
++            bool ok = true;
++            for (int n = 0; ok && n < 4; ++n) {
++               const uint32_t nib = (sel >> (4 * n)) & 0xf;
++               if (nib & 8)
++                  ok = false;  // the sign of a byte: not a byte move
++               else if (nib < 4)
++                  b[n] = a[nib];
++               else if (same)
++                  b[n] = a[nib - 4];
++               else if (zero)
++                  b[n] = -1;
++               else
++                  ok = false;
++            }
++            if (ok) {
++               x = xa;
++               for (int n = 0; n < 4; ++n)
++                  bytes[n] = b[n];
++               return;
++            }
++         }
++         break;
++      }
++      default:
++         break;
++      }
++   }
++   x = v;
++   for (int n = 0; n < 4; ++n)
++      bytes[n] = n;
++}
++
++bool
++PermuteOpt::visit(Instruction *i)
++{
++   if (i->op == OP_SLCT)
++      return visitSLCT(i);
++   return visitOR(i);
++}
++
++bool
++PermuteOpt::permuteOf(Value *v, Value *&x, Value *&sel, uint32_t &immSel)
++{
++   Instruction *p = v->getInsn();
++   if (p && p->op == OP_PERMT && plain(p) && p->subOp == 0 && p->getSrc(0) == p->getSrc(2)) {
++      x = p->getSrc(0);
++      sel = NULL;
++      if (!imm(p, 1, immSel)) {
++         if (p->src(1).getFile() != FILE_GPR)
++            return false;
++         sel = p->getSrc(1);
++      }
++      return true;
++   }
++   return false;
++}
++
++// A select between two byte permutes of one value (Renut's vertex fetch: the word as it is, its 16-bit halves'
++// bytes swapped, its halves swapped, or both, by the fetch constant's endian mode, a value the same for the whole
++// draw): one PRMT whose selector is the select of the two selectors (selects LocalCSE then makes one for all the
++// words of a fetch).
++bool
++PermuteOpt::visitSLCT(Instruction *i)
++{
++   // integer selects only (a float one is an FCMP, whose operands are floats)
++   if (!plain(i) || typeSizeof(i->dType) != 4 || isFloatType(i->dType) || !i->asCmp())
++      return true;
++   if (i->src(0).getFile() != FILE_GPR || i->src(1).getFile() != FILE_GPR)
++      return true;
++   Value *xa = NULL, *xb = NULL, *sa = NULL, *sb = NULL;
++   uint32_t ia = 0x3210, ib = 0x3210;
++   const bool pa = permuteOf(i->getSrc(0), xa, sa, ia);
++   const bool pb = permuteOf(i->getSrc(1), xb, sb, ib);
++   if (!pa && !pb)
++      return true;
++   if (!pa)
++      xa = i->getSrc(0);
++   if (!pb)
++      xb = i->getSrc(1);
++   if (xa != xb || xa->reg.file != FILE_GPR)
++      return true;
++   bld.setPosition(i, false);
++   Value *va = sa ? sa : bld.loadImm(NULL, ia);
++   Value *vb = sb ? sb : bld.loadImm(NULL, ib);
++   Value *selector = bld.getSSA();
++   bld.mkCmp(OP_SLCT, i->asCmp()->setCond, i->dType, selector, i->sType, va, vb, i->getSrc(2));
++   i->op = OP_PERMT;
++   i->subOp = 0;
++   i->dType = i->sType = TYPE_U32;
++   i->setSrc(0, xa);
++   i->setSrc(1, selector);
++   i->setSrc(2, xa);
++   return true;
++}
++
++bool
++PermuteOpt::visitOR(Instruction *i)
++{
++   if (i->op != OP_OR || !plain(i) || isFloatType(i->dType))
++      return true;
++   Value *x = NULL;
++   int bytes[4];
++   byteMap(i->getDef(0), x, bytes, 0);
++   if (x == i->getDef(0) || x->reg.file != FILE_GPR)
++      return true;  // not a byte move of one value
++   uint32_t selector = 0;
++   bool zero = false;
++   for (int n = 0; n < 4; ++n) {
++      int sel = bytes[n];
++      if (sel < 0) {
++         sel = 4;  // byte 0 of src2, zero
++         zero = true;
++      }
++      selector |= uint32_t(sel) << (4 * n);
++   }
++   bld.setPosition(i, false);
++   i->op = OP_PERMT;
++   i->subOp = 0;
++   i->dType = i->sType = TYPE_U32;
++   i->setSrc(0, x);
++   i->setSrc(1, bld.mkImm(selector));
++   i->setSrc(2, zero ? bld.mkImm(0u) : x);
++   return true;
++}
++
++// =============================================================================
++
+ // Split 64-bit MUL and MAD
+ class Split64BitOpPreRA : public Pass
+ {
+@@ -2741,6 +3143,10 @@ MemoryOpt::combineLd(Record *rec, Instruction *ld)
+    // for compute indirect loads are not guaranteed to be aligned
+    if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
+       return false;
++   // banjo-nx (2026-10-18): nor are global ones in any stage (GlobalOffsetFold: a storage buffer's words at
++   // address + 4k, the address 4-byte aligned only)
++   if ((banjoFlags & 2) && ld->getSrc(0)->reg.file == FILE_MEMORY_GLOBAL && rec->rel[0])
++      return false;
+ 
+    assert(sizeRc + sizeLd <= 16 && offRc != offLd);
+ 
+@@ -2803,6 +3209,9 @@ MemoryOpt::combineSt(Record *rec, Instruction *st)
+    // for compute indirect stores are not guaranteed to be aligned
+    if (prog->getType() == Program::TYPE_COMPUTE && rec->rel[0])
+       return false;
++   // banjo-nx (2026-10-18): nor are global ones in any stage once GlobalOffsetFold runs (see combineLd)
++   if ((banjoFlags & 2) && st->getSrc(0)->reg.file == FILE_MEMORY_GLOBAL && rec->rel[0])
++      return false;
+ 
+    // There's really no great place to put this in a generic manner. Seemingly
+    // wide stores at 0x60 don't work in GS shaders on SM50+. Don't combine
+@@ -3843,106 +4252,985 @@ LocalCSE::visit(BasicBlock *bb)
+ 
+ // =============================================================================
+ 
+-// Remove computations of unused values.
+-class DeadCodeElim : public Pass
++// banjo-nx (2026-10-18): global value numbering over the dominator tree (banjo flag 32). LocalCSE only replaces
++// within a block, and GlobalCSE only pulls identical phi sources into the join; here an instruction that computes
++// what an instruction of a dominating block (or an earlier one of its own) computes reuses that result: the texture
++// fetches of Renut's early alpha test repeated in the main body, constant buffer loads, conversions, special
++// functions, arithmetic. Equivalent: the same value, or the same pure operation of equivalent sources (found by a
++// structural hash, then checked); a texture fetch whatever the write masks (the dominating one's mask is widened:
++// the early alpha test reads only the alpha). Blocks in dominator tree preorder (a dominator's survivors are final
++// when a block it dominates is visited); pure instructions only (loads only of constant buffers and inputs),
++// unpredicated, not fixed. Interpolations are equivalent but not replaced with flag 128 (an interpolation again is
++// one instruction; a register held through the alpha test raised the GPRs of 3A25 from 39 to 43).
++//
++// Phis too, in a function without loops: an if / else whose join is dominated by an earlier one's, branching on an
++// equivalent condition, with equivalent values on each side, gives the earlier join's value (the fur shader's
++// alpha, read by its early alpha test through the same uniform branches as by its main body). The side an incoming
++// edge comes from is the successor of the branch that dominates it, entered only from the branch.
++class DomCSE : public Pass
+ {
+ public:
+-   bool buryAll(Program *);
++   DomCSE() : keepInterp(banjoFlags & 128), costlyOnly(banjoFlags & 64) { }
++   unsigned replaced = 0;
+ 
+ private:
+-   virtual bool visit(BasicBlock *);
+-
+-   void checkSplitLoad(Instruction *ld); // for partially dead loads
+-
+-   unsigned int deadCount;
++   virtual bool visit(Function *);
++   virtual bool visit(BasicBlock *) { return false; }
++   bool pure(const Instruction *) const;
++   bool replaceable(const Instruction *) const;
++   void visitBlock(BasicBlock *);
++   bool equivalent(Value *, Value *, int depth);
++   bool phisEquivalent(Instruction *, Instruction *, int depth);
++   bool instructionsEquivalent(Instruction *, Instruction *, Value *, Value *, int depth);
++   bool sameComputation(Instruction *, Instruction *);
++   bool sourcesEquivalent(Instruction *, Instruction *, int depth);
++   int side(BasicBlock *h, BasicBlock *j, BasicBlock *pred) const;
++   Value *texDef(TexInstruction *, int c);
++   uint64_t valueHash(Value *);
++   uint64_t instructionHash(Instruction *);
++
++   const bool keepInterp;
++   const bool costlyOnly;  // flag 64: only the costly ones (texture, interpolation, load, MUFU, conversion, division)
++   bool loops = false;
++   std::map<std::pair<Value *, Value *>, bool> memo;
++   std::unordered_map<Value *, uint64_t> hashes;
++   std::unordered_multimap<uint64_t, Instruction *> table;
+ };
+ 
+ bool
+-DeadCodeElim::buryAll(Program *prog)
++DomCSE::pure(const Instruction *i) const
+ {
+-   do {
+-      deadCount = 0;
+-      if (!this->run(prog, false, false))
++   if (i->fixed || i->isPredicated() || !i->defExists(0) || i->asFlow())
++      return false;
++   switch (i->op) {
++   case OP_MOV: case OP_SPLIT: case OP_MERGE:
++   case OP_LOAD: case OP_VFETCH:
++   case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: case OP_MAD: case OP_FMA: case OP_SAD:
++   case OP_SHLADD: case OP_XMAD: case OP_ABS: case OP_NEG: case OP_NOT: case OP_AND: case OP_OR: case OP_XOR:
++   case OP_SHL: case OP_SHR: case OP_MAX: case OP_MIN: case OP_SAT: case OP_CEIL: case OP_FLOOR: case OP_TRUNC:
++   case OP_CVT: case OP_SET_AND: case OP_SET_OR: case OP_SET_XOR: case OP_SET: case OP_SELP: case OP_SLCT:
++   case OP_RCP: case OP_RSQ: case OP_LG2: case OP_SIN: case OP_COS: case OP_EX2: case OP_EXP: case OP_LOG:
++   case OP_PRESIN: case OP_PREEX2: case OP_SQRT: case OP_POW:
++   case OP_LINTERP: case OP_PINTERP:
++   case OP_TEX: case OP_TXB: case OP_TXL: case OP_TXF: case OP_TXQ: case OP_TXD: case OP_TXG: case OP_TXLQ:
++   case OP_POPCNT: case OP_INSBF: case OP_EXTBF: case OP_BFIND: case OP_PERMT:
++      break;
++   default:
++      return false;
++   }
++   if (i->op == OP_LOAD || i->op == OP_VFETCH) {
++      const DataFile f = i->src(0).getFile();
++      if (f != FILE_MEMORY_CONST && f != FILE_SHADER_INPUT)
+          return false;
+-   } while (deadCount);
+-
++   }
+    return true;
+ }
+ 
+ bool
+-DeadCodeElim::visit(BasicBlock *bb)
++DomCSE::replaceable(const Instruction *i) const
+ {
+-   Instruction *prev;
+-
+-   for (Instruction *i = bb->getExit(); i; i = prev) {
+-      prev = i->prev;
+-      if (i->isDead()) {
+-         ++deadCount;
+-         delete_Instruction(prog, i);
+-      } else
+-      if (i->defExists(1) &&
+-          i->subOp == 0 &&
+-          (i->op == OP_VFETCH || i->op == OP_LOAD)) {
+-         checkSplitLoad(i);
+-      } else
+-      if (i->defExists(0) && !i->getDef(0)->refCount()) {
+-         if (i->op == OP_ATOM ||
+-             i->op == OP_SUREDP ||
+-             i->op == OP_SUREDB) {
+-            i->setDef(0, NULL);
+-            if (i->op == OP_ATOM && i->subOp == NV50_IR_SUBOP_ATOM_EXCH) {
+-               i->cache = CACHE_CV;
+-               i->op = OP_STORE;
+-               i->subOp = 0;
+-            }
+-         } else if (i->op == OP_LOAD && i->subOp == NV50_IR_SUBOP_LOAD_LOCKED) {
+-            i->setDef(0, i->getDef(1));
+-            i->setDef(1, NULL);
+-         }
++   if (i->op == OP_MOV)
++      return false;  // a copy (of an immediate) is reused where it is: no longer live range
++   if (keepInterp && (i->op == OP_LINTERP || i->op == OP_PINTERP))
++      return false;
++   if (costlyOnly) {
++      switch (i->op) {
++      case OP_TEX: case OP_TXB: case OP_TXL: case OP_TXF: case OP_TXQ: case OP_TXD: case OP_TXG: case OP_TXLQ:
++      case OP_LINTERP: case OP_PINTERP: case OP_LOAD: case OP_VFETCH:
++      case OP_RCP: case OP_RSQ: case OP_LG2: case OP_SIN: case OP_COS: case OP_EX2: case OP_PRESIN: case OP_PREEX2:
++      case OP_SQRT: case OP_POW: case OP_EXP: case OP_LOG: case OP_DIV: case OP_MOD: case OP_CVT:
++         return true;
++      default:
++         return false;
+       }
+    }
+    return true;
+ }
+ 
+-// Each load can go into up to 4 destinations, any of which might potentially
+-// be dead (i.e. a hole). These can always be split into 2 loads, independent
+-// of where the holes are. We find the first contiguous region, put it into
+-// the first load, and then put the second contiguous region into the second
+-// load. There can be at most 2 contiguous regions.
+-//
+-// Note that there are some restrictions, for example it's not possible to do
+-// a 64-bit load that's not 64-bit aligned, so such a load has to be split
+-// up. Also hardware doesn't support 96-bit loads, so those also have to be
+-// split into a 64-bit and 32-bit load.
+-void
+-DeadCodeElim::checkSplitLoad(Instruction *ld1)
++static uint64_t
++hashMix(uint64_t h, uint64_t v)
+ {
+-   Instruction *ld2 = NULL; // can get at most 2 loads
+-   Value *def1[4];
+-   Value *def2[4];
+-   int32_t addr1, addr2;
+-   int32_t size1, size2;
+-   int d, n1, n2;
+-   uint32_t mask = 0xffffffff;
++   h ^= v + 0x9e3779b97f4a7c15ull + (h << 6) + (h >> 2);
++   return h * 0xff51afd7ed558ccdull;
++}
+ 
+-   for (d = 0; ld1->defExists(d); ++d)
+-      if (!ld1->getDef(d)->refCount() && ld1->getDef(d)->reg.data.id < 0)
+-         mask &= ~(1 << d);
+-   if (mask == 0xffffffff)
+-      return;
++// The component a texture instruction's def holds (its defs are the set bits of its write mask, in order).
++static int
++texComponent(const TexInstruction *t, const Value *v)
++{
++   int d = 0;
++   for (int c = 0; c < 4; ++c) {
++      if (!(t->tex.mask & (1 << c)))
++         continue;
++      if (t->getDef(d) == v)
++         return c;
++      ++d;
++   }
++   return -1;
++}
+ 
+-   addr1 = ld1->getSrc(0)->reg.data.offset;
+-   n1 = n2 = 0;
+-   size1 = size2 = 0;
++uint64_t
++DomCSE::instructionHash(Instruction *i)
++{
++   uint64_t h = hashMix(i->op, uint64_t(i->dType) << 8 | uint64_t(i->sType) << 16 | uint64_t(i->subOp) << 24);
++   h = hashMix(h, uint64_t(i->cc) | uint64_t(i->saturate) << 8 | uint64_t(i->rnd) << 9 | uint64_t(i->ftz) << 13 |
++                  uint64_t(i->dnz) << 14 | uint64_t(i->ipa) << 16 | uint64_t(i->mask) << 24);
++   if (const TexInstruction *t = i->asTex()) {
++      auto tex = t->tex;
++      tex.mask = 0;
++      const unsigned char *b = reinterpret_cast<const unsigned char *>(&tex);
++      for (size_t k = 0; k < sizeof(tex); ++k)
++         h = hashMix(h, b[k]);
++   }
++   for (int s = 0; i->srcExists(s); ++s) {
++      uint64_t m = 0;
++      for (int k = 0; k < 8; ++k)
++         if (i->src(s).mod & Modifier(1u << k))
++            m |= 1u << k;
++      h = hashMix(hashMix(h, valueHash(i->getSrc(s))),
++                  m | uint64_t(uint8_t(i->src(s).indirect[0])) << 8 | uint64_t(uint8_t(i->src(s).indirect[1])) << 16);
++   }
++   return h;
++}
+ 
+-   // Compute address/width for first load
+-   for (d = 0; ld1->defExists(d); ++d) {
+-      if (mask & (1 << d)) {
+-         if (size1 && (addr1 & 0x7))
+-            break;
+-         def1[n1] = ld1->getDef(d);
+-         size1 += def1[n1++]->reg.size;
+-      } else
++uint64_t
++DomCSE::valueHash(Value *v)
++{
++   if (!v)
++      return 0;
++   auto it = hashes.find(v);
++   if (it != hashes.end())
++      return it->second;
++   uint64_t h;
++   if (v->asImm()) {
++      h = hashMix(hashMix(1, v->reg.file), v->reg.data.u64 ^ (uint64_t(v->reg.size) << 56));
++   } else if (v->asSym()) {
++      h = hashMix(hashMix(2, v->reg.file), uint64_t(v->reg.fileIndex) << 32 | uint32_t(v->reg.data.offset));
++   } else {
++      Instruction *i = v->asLValue() ? v->getInsn() : NULL;
++      if (i && i->op != OP_PHI && pure(i)) {
++         int d = -1;
++         if (i->asTex())
++            d = texComponent(i->asTex(), v);
++         else
++            for (int k = 0; i->defExists(k); ++k)
++               if (i->getDef(k) == v)
++                  d = k;
++         h = hashMix(instructionHash(i), uint64_t(d + 1) | uint64_t(v->reg.file) << 8);
++      } else {
++         h = hashMix(3, uint64_t(uintptr_t(v)));
++      }
++   }
++   hashes[v] = h;
++   return h;
++}
++
++// Which edge of h's conditional branch reaches j through pred: 0 the taken one, 1 the other; -1 unknown.
++int
++DomCSE::side(BasicBlock *h, BasicBlock *j, BasicBlock *pred) const
++{
++   Instruction *br = h->getExit();
++   if (!br || br->op != OP_BRA || !br->isPredicated() || !br->asFlow() || br->asFlow()->indirect ||
++       br->asFlow()->absolute || h->cfg.outgoingCount() != 2)
++      return -1;
++   BasicBlock *succ[2] = { br->asFlow()->target.bb, NULL };
++   for (Graph::EdgeIterator ei = h->cfg.outgoing(); !ei.end(); ei.next())
++      if (BasicBlock::get(ei.getNode()) != succ[0])
++         succ[1] = BasicBlock::get(ei.getNode());
++   if (!succ[0] || !succ[1])
++      return -1;
++   for (int k = 0; k < 2; ++k) {
++      if (succ[k] == j) {
++         if (pred == h)
++            return k;
++      } else if (succ[k]->cfg.incidentCount() == 1 && pred->dominatedBy(succ[k])) {
++         return k;
++      }
++   }
++   return -1;
++}
++
++bool
++DomCSE::phisEquivalent(Instruction *a, Instruction *b, int depth)
++{
++   BasicBlock *ja = a->bb, *jb = b->bb;
++   if (a->dType != b->dType || !a->srcExists(1) || a->srcExists(2) || !b->srcExists(1) || b->srcExists(2) ||
++       a->defExists(1) || b->defExists(1) || ja->cfg.incidentCount() != 2 || jb->cfg.incidentCount() != 2)
++      return false;
++   if (ja == jb)
++      return equivalent(a->getSrc(0), b->getSrc(0), depth) && equivalent(a->getSrc(1), b->getSrc(1), depth);
++   BasicBlock *ha = ja->idom(), *hb = jb->idom();
++   if (!ha || !hb)
++      return false;
++   Instruction *bra = ha->getExit(), *brb = hb->getExit();
++   if (!bra || !brb || bra->op != OP_BRA || brb->op != OP_BRA || !bra->isPredicated() || !brb->isPredicated() ||
++       bra->cc != brb->cc || bra->sType != brb->sType ||
++       !equivalent(bra->getPredicate(), brb->getPredicate(), depth))
++      return false;
++   int sa[2], sb[2], n = 0;
++   for (Graph::EdgeIterator ei = ja->cfg.incident(); !ei.end() && n < 2; ei.next(), ++n)
++      sa[n] = side(ha, ja, BasicBlock::get(ei.getNode()));
++   n = 0;
++   for (Graph::EdgeIterator ei = jb->cfg.incident(); !ei.end() && n < 2; ei.next(), ++n)
++      sb[n] = side(hb, jb, BasicBlock::get(ei.getNode()));
++   if (sa[0] < 0 || sa[1] < 0 || sb[0] < 0 || sb[1] < 0 || sa[0] == sa[1] || sb[0] == sb[1])
++      return false;
++   for (int i = 0; i < 2; ++i)
++      if (!equivalent(a->getSrc(i), b->getSrc(sb[0] == sa[i] ? 0 : 1), depth))
++         return false;
++   return true;
++}
++
++bool
++DomCSE::sourcesEquivalent(Instruction *ia, Instruction *ib, int depth)
++{
++   int s;
++   for (s = 0; ia->srcExists(s); ++s) {
++      if (!ib->srcExists(s) || ia->src(s).mod != ib->src(s).mod ||
++          ia->src(s).indirect[0] != ib->src(s).indirect[0] || ia->src(s).indirect[1] != ib->src(s).indirect[1])
++         return false;
++   }
++   if (ib->srcExists(s))
++      return false;
++   for (s = 0; ia->srcExists(s); ++s)
++      if (!equivalent(ia->getSrc(s), ib->getSrc(s), depth))
++         return false;
++   return true;
++}
++
++// The same pure computation, all defs (a texture fetch: whatever the write masks).
++bool
++DomCSE::sameComputation(Instruction *ia, Instruction *ib)
++{
++   if (!pure(ia) || !pure(ib))
++      return false;
++   const TexInstruction *ta = ia->asTex(), *tb = ib->asTex();
++   if (ta || tb) {
++      if (!ta || !tb || ia->op != ib->op || ia->dType != ib->dType || ia->sType != ib->sType || ia->cc != ib->cc ||
++          ia->subOp != ib->subOp || ia->saturate != ib->saturate || ia->rnd != ib->rnd || ia->ftz != ib->ftz ||
++          ia->dnz != ib->dnz || ia->cache != ib->cache || ia->mask != ib->mask)
++         return false;
++      auto texa = ta->tex, texb = tb->tex;
++      texa.mask = texb.mask = 0;
++      if (memcmp(&texa, &texb, sizeof(texa)))
++         return false;
++   } else {
++      if (!ia->isActionEqual(ib))
++         return false;
++      int d;
++      for (d = 0; ia->defExists(d); ++d)
++         if (!ib->defExists(d) || ia->getDef(d)->reg.file != ib->getDef(d)->reg.file ||
++             ia->getDef(d)->reg.size != ib->getDef(d)->reg.size)
++            return false;
++      if (ib->defExists(d))
++         return false;
++   }
++   return sourcesEquivalent(ia, ib, 0);
++}
++
++bool
++DomCSE::instructionsEquivalent(Instruction *ia, Instruction *ib, Value *a, Value *b, int depth)
++{
++   if (!pure(ia) || !pure(ib))
++      return false;
++   const TexInstruction *ta = ia->asTex(), *tb = ib->asTex();
++   if (ta || tb) {
++      if (!ta || !tb || ia->op != ib->op || ia->dType != ib->dType || ia->sType != ib->sType || ia->cc != ib->cc ||
++          ia->subOp != ib->subOp || ia->saturate != ib->saturate || ia->rnd != ib->rnd || ia->ftz != ib->ftz ||
++          ia->dnz != ib->dnz || ia->cache != ib->cache || ia->mask != ib->mask)
++         return false;
++      auto texa = ta->tex, texb = tb->tex;
++      texa.mask = texb.mask = 0;
++      if (memcmp(&texa, &texb, sizeof(texa)) || texComponent(ta, a) < 0 || texComponent(ta, a) != texComponent(tb, b))
++         return false;
++   } else {
++      if (!ia->isActionEqual(ib))
++         return false;
++      int d;
++      for (d = 0; ia->defExists(d); ++d) {
++         if (!ib->defExists(d))
++            return false;
++         if ((ia->getDef(d) == a) != (ib->getDef(d) == b))
++            return false;
++      }
++      if (ib->defExists(d))
++         return false;
++   }
++   return sourcesEquivalent(ia, ib, depth);
++}
++
++bool
++DomCSE::equivalent(Value *a, Value *b, int depth)
++{
++   if (a == b)
++      return true;
++   if (!a || !b)
++      return false;
++   if (!a->asLValue() || !b->asLValue())
++      return !a->asLValue() && !b->asLValue() && a->equals(b, true);
++   if (a->reg.file != b->reg.file || a->reg.size != b->reg.size || depth > 64)
++      return false;
++   const std::pair<Value *, Value *> key(a, b);
++   auto it = memo.find(key);
++   if (it != memo.end())
++      return it->second;
++   memo[key] = false;  // no cycles without loops; a cycle would read "not equivalent"
++   Instruction *ia = a->getInsn(), *ib = b->getInsn();
++   bool eq = false;
++   if (ia && ib && ia != ib) {
++      if (ia->op == OP_PHI && ib->op == OP_PHI)
++         eq = !loops && phisEquivalent(ia, ib, depth + 1);
++      else if (ia->op != OP_PHI && ib->op != OP_PHI)
++         eq = instructionsEquivalent(ia, ib, a, b, depth + 1);
++   }
++   memo[key] = eq;
++   return eq;
++}
++
++// The def of a texture instruction that holds component c, added (the write mask widened) when it has none.
++Value *
++DomCSE::texDef(TexInstruction *t, int c)
++{
++   const int pos = util_bitcount(t->tex.mask & ((1u << c) - 1));
++   if (t->tex.mask & (1 << c))
++      return t->getDef(pos);
++   const int n = util_bitcount(t->tex.mask);
++   for (int d = n; d > pos; --d)
++      t->setDef(d, t->getDef(d - 1));
++   LValue *v = new_LValue(func, FILE_GPR);
++   v->reg.size = t->getDef(0)->reg.size;
++   t->setDef(pos, v);
++   t->tex.mask |= 1 << c;
++   return v;
++}
++
++void
++DomCSE::visitBlock(BasicBlock *bb)
++{
++   Instruction *ir, *next;
++   memo.clear();
++   if (!loops) {
++      for (ir = bb->getPhi(); ir && ir->op == OP_PHI; ir = next) {
++         next = ir->next;
++         if (ir->defExists(1) || !ir->srcExists(1) || ir->srcExists(2))
++            continue;
++         Instruction *twin = NULL;
++         for (BasicBlock *d = bb->idom(); d && !twin; d = d->idom())
++            for (Instruction *pk = d->getPhi(); pk && pk->op == OP_PHI; pk = pk->next)
++               if (pk->dType == ir->dType && equivalent(pk->getDef(0), ir->getDef(0), 0)) {
++                  twin = pk;
++                  break;
++               }
++         if (twin) {
++            ir->def(0).replace(twin->getDef(0), false);
++            delete_Instruction(prog, ir);
++            ++replaced;
++         }
++      }
++   }
++   for (ir = bb->getEntry(); ir; ir = next) {
++      next = ir->next;
++      if (!pure(ir))
++         continue;
++      const uint64_t h = instructionHash(ir);
++      Instruction *twin = NULL;
++      if (replaceable(ir) && !ir->defExists(4)) {
++         auto range = table.equal_range(h);
++         for (auto it = range.first; it != range.second; ++it) {
++            Instruction *ik = it->second;
++            if ((ik->bb == bb || bb->dominatedBy(ik->bb)) && sameComputation(ik, ir)) {
++               twin = ik;
++               break;
++            }
++         }
++      }
++      if (!twin) {
++         table.emplace(h, ir);
++         continue;
++      }
++      if (TexInstruction *tr = ir->asTex()) {
++         Value *defs[4] = { NULL, NULL, NULL, NULL };
++         int d = 0;
++         for (int c = 0; c < 4; ++c)
++            if (tr->tex.mask & (1 << c))
++               defs[d++] = texDef(twin->asTex(), c);
++         for (d = 0; ir->defExists(d); ++d)
++            ir->def(d).replace(defs[d], false);
++      } else {
++         for (int d = 0; ir->defExists(d); ++d)
++            ir->def(d).replace(twin->getDef(d), false);
++      }
++      delete_Instruction(prog, ir);
++      ++replaced;
++   }
++}
++
++bool
++DomCSE::visit(Function *fn)
++{
++   if (!fn->domTree)
++      return true;
++   loops = false;
++   for (IteratorRef it = fn->cfg.iteratorDFS(true); !it->end() && !loops; it->next()) {
++      BasicBlock *b = BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get()));
++      for (Graph::EdgeIterator ei = b->cfg.outgoing(); !ei.end(); ei.next())
++         if (ei.getType() == Graph::Edge::BACK)
++            loops = true;
++   }
++   table.clear();
++   hashes.clear();
++   for (IteratorRef it = fn->domTree->iteratorDFS(true); !it->end(); it->next())
++      visitBlock(BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get())));
++   return true;
++}
++
++// =============================================================================
++
++// banjo-nx (2026-10-18, banjo flag 256): no reconvergence point (JOINAT / JOIN: Maxwell's SSY / SYNC) around an
++// if / else whose condition is the same for every thread of a warp: one computed from constant buffers and
++// immediates only (the game's shaders branch on the constant buffers' feature bits, the texture array flags, the
++// fog and light switches). Such a branch cannot diverge; the pair is two instructions and a stack entry each time.
++class UniformJoins : public Pass
++{
++private:
++   virtual bool visit(BasicBlock *);
++   bool uniform(Value *, int depth);
++   std::unordered_map<Value *, bool> memo;
++public:
++   unsigned removed = 0;
++};
++
++bool
++UniformJoins::uniform(Value *v, int depth)
++{
++   if (!v)
++      return false;
++   if (v->asImm())
++      return true;
++   if (v->asSym())
++      return v->reg.file == FILE_MEMORY_CONST || v->reg.file == FILE_IMMEDIATE;
++   if (!v->asLValue() || depth > 48)
++      return false;
++   auto it = memo.find(v);
++   if (it != memo.end())
++      return it->second;
++   memo[v] = false;
++   Instruction *i = v->getInsn();
++   bool u = false;
++   if (i && !i->isPredicated() && !i->asFlow() && !i->asTex()) {
++      switch (i->op) {
++      case OP_LOAD:
++         u = i->src(0).getFile() == FILE_MEMORY_CONST;
++         break;
++      case OP_MOV: case OP_SPLIT: case OP_MERGE:
++      case OP_ADD: case OP_SUB: case OP_MUL: case OP_DIV: case OP_MOD: case OP_MAD: case OP_FMA: case OP_SAD:
++      case OP_SHLADD: case OP_XMAD: case OP_ABS: case OP_NEG: case OP_NOT: case OP_AND: case OP_OR: case OP_XOR:
++      case OP_SHL: case OP_SHR: case OP_MAX: case OP_MIN: case OP_SAT: case OP_CEIL: case OP_FLOOR: case OP_TRUNC:
++      case OP_CVT: case OP_SET_AND: case OP_SET_OR: case OP_SET_XOR: case OP_SET: case OP_SELP: case OP_SLCT:
++      case OP_RCP: case OP_RSQ: case OP_LG2: case OP_SIN: case OP_COS: case OP_EX2: case OP_EXP: case OP_LOG:
++      case OP_PRESIN: case OP_PREEX2: case OP_SQRT: case OP_POW:
++      case OP_POPCNT: case OP_INSBF: case OP_EXTBF: case OP_BFIND: case OP_PERMT:
++         u = true;
++         break;
++      default:
++         break;
++      }
++      for (int s = 0; u && i->srcExists(s); ++s)
++         u = uniform(i->getSrc(s), depth + 1);
++   }
++   memo[v] = u;
++   return u;
++}
++
++bool
++UniformJoins::visit(BasicBlock *bb)
++{
++   Instruction *jat = bb->joinAt;
++   Instruction *br = bb->getExit();
++   if (!jat || !jat->asFlow() || !br || br->op != OP_BRA || !br->isPredicated() || !uniform(br->getPredicate(), 0))
++      return true;
++   BasicBlock *conv = jat->asFlow()->target.bb;
++   if (!conv || !conv->getEntry() || conv->getEntry()->op != OP_JOIN)
++      return true;
++   delete_Instruction(prog, conv->getEntry());
++   bb->joinAt = NULL;
++   delete_Instruction(prog, jat);
++   ++removed;
++   return true;
++}
++
++// =============================================================================
++
++// banjo-nx (2026-10-19, banjo flag 512): each texture fetch as early in its block as its sources allow. uam issues a
++// fetch where the GLSL has it, mostly just before its result is used, so a warp waits out each fetch's latency on its
++// own; moved up to just after its coordinates are computed, the fetches of a block go out together and their latencies
++// overlap each other and the arithmetic between. Not past another texture or surface operation (they keep their
++// order), a discard, a store, a barrier, a phi or a fixed or flow instruction. Pure reordering: the same results. The
++// results live longer: DekoCompiler::CompileBest also compiles a pixel shader without it and keeps the one with fewer
++// registers in steps of 8. Off by default (measured 2026-10-19: the game's fetches follow their coordinates' arithmetic,
++// so the fur shader's 21 fetches move by a few instructions at most).
++class TexCluster : public Pass
++{
++private:
++   virtual bool visit(BasicBlock *);
++   static bool barrier(const Instruction *);
++public:
++   unsigned moved = 0;
++};
++
++bool
++TexCluster::barrier(const Instruction *i)
++{
++   if (i->op == OP_PHI || i->fixed || i->asFlow() || isTextureOp(i->op) || isSurfaceOp(i->op))
++      return true;
++   switch (i->op) {
++   case OP_DISCARD: case OP_STORE: case OP_ATOM: case OP_EXPORT: case OP_EMIT: case OP_RESTART:
++   case OP_BAR: case OP_MEMBAR: case OP_TEXBAR: case OP_CALL: case OP_QUADON: case OP_QUADPOP:
++   case OP_SUSTB: case OP_SUSTP: case OP_SUREDB: case OP_SUREDP:
++      return true;
++   default:
++      return false;
++   }
++}
++
++bool
++TexCluster::visit(BasicBlock *bb)
++{
++   Instruction *next;
++   for (Instruction *i = bb->getEntry(); i; i = next) {
++      next = i->next;
++      if (!isTextureOp(i->op) || i->fixed || i->isPredicated() || !i->defExists(0))
++         continue;
++      Instruction *pos = i->prev;
++      while (pos && !barrier(pos)) {
++         bool feeds = false;
++         for (int s = 0; i->srcExists(s) && !feeds; ++s)
++            feeds = i->getSrc(s)->getInsn() == pos;
++         if (feeds)
++            break;
++         pos = pos->prev;
++      }
++      if (pos == i->prev)
++         continue;
++      bb->remove(i);
++      if (pos)
++         bb->insertAfter(pos, i);
++      else
++         bb->insertHead(i);
++      ++moved;
++   }
++   return true;
++}
++
++// Port 163 (from fnxf_xiii, its notes of 2026-10-21 to 11-17): the register pressure passes. Off by default (banjo
++// flags 2048 and up: plume_deko3d's uamFlags, banjo_deko3d_uam_pressure).
++// Port 163 (from fnxf_xiii's fix of 2026-11-17, extended here): a definition in a register fixed before allocation (a
++// fragment shader's colour outputs: the "mov $rN" before EXIT). Nothing reads those registers as far as the allocator
++// sees (the hardware does at EXIT), so an instruction placed after one could be given its register and overwrite the
++// output. fnxf_xiii: 24 pixel variants of 12 shaders came out that way under PressureSink (flags 2048 + 8192 + 65536).
++// None of the moving passes places a new definition after one: PressureSink stops its scan there (fnxf_xiii's fix),
++// and here also PressureHoist never moves one up, GlobalSink inserts in front of one, and Remat makes no copy after one.
++static bool banjoWritesFixedGpr(const Instruction *j)
++{
++   for (int d = 0; j->defExists(d); ++d) {
++      const Value *v = j->getDef(d);
++      if (v && v->reg.file == FILE_GPR && v->reg.data.id >= 0)
++         return true;
++   }
++   return false;
++}
++
++// fnxf_xiii (2026-10-21, banjo flag 2048; 4096: texture fetches too): each value computed as late as its first use
++// allows, when that shortens what is live. uam keeps the GLSL's order, and the translated Xbox 360 code computes values
++// early (its compiler scheduled for its own 128-register file): a value computed long before its use holds a register
++// all the way. An instruction whose only uses are later in its block moves to just before the first of them, when none
++// of its sources ends there (every source is used again at or after the new place, or outside the block): its result
++// lives shorter and no source lives longer. Bottom-up, so a chain feeding one use moves down with it. Pure
++// reordering of pure operations: the same results. (A SPIR-V round trip of the same GLSL, whose output computes each
++// expression at its use, was measured at ~6 registers fewer on the shaders above 56; this is the part of it uam can do.)
++class PressureSink : public Pass
++{
++private:
++   virtual bool visit(BasicBlock *);
++   bool movable(const Instruction *) const;
++   static bool usesValue(const Instruction *, const Value *);
++   static bool crossLane(const Instruction *i)
++   {
++      return isTextureOp(i->op) || i->op == OP_DFDX || i->op == OP_DFDY || i->op == OP_QUADOP ||
++             i->op == OP_SHFL || i->op == OP_VOTE;
++   }
++public:
++   static bool isCrossLane(const Instruction *i) { return crossLane(i); }
++   bool textures = false;
++   bool passTextures = false;
++   bool allowNeutral = false;
++   unsigned moved = 0;
++   bool canMove(const Instruction *i) const { return movable(i); }
++   // what i may not be moved above (PressureHoist): for a load, what writes memory; for what reads other lanes,
++   // nothing (above a discard more lanes are alive); a texture fetch keeps its place among the others
++   bool stopsHoist(const Instruction *i, const Instruction *j) const
++   {
++      if (j->fixed || j->asFlow() || j->op == OP_CALL || j->op == OP_BAR || j->op == OP_MEMBAR)
++         return true;
++      if (isTextureOp(i->op) && (isTextureOp(j->op) || isSurfaceOp(j->op)))
++         return true;
++      return false;
++   }
++};
++
++bool
++PressureSink::usesValue(const Instruction *i, const Value *v)
++{
++   for (int s = 0; i->srcExists(s); ++s) {
++      if (i->getSrc(s) == v)
++         return true;
++      // an indirect source's address
++      const ValueRef &r = i->src(s);
++      if (r.isIndirect(0) && i->getIndirect(s, 0) == v)
++         return true;
++      if (r.isIndirect(1) && i->getIndirect(s, 1) == v)
++         return true;
++   }
++   for (int d = 0; i->defExists(d); ++d) {
++      // a predicate or carry the instruction also reads is a source; a def is never one
++   }
++   if (i->predSrc >= 0 && i->getSrc(i->predSrc) == v)
++      return true;
++   if (i->flagsSrc >= 0 && i->getSrc(i->flagsSrc) == v)
++      return true;
++   return false;
++}
++
++bool
++PressureSink::movable(const Instruction *i) const
++{
++   if (i->op == OP_PHI || i->op == OP_UNION || i->fixed || i->asFlow() || i->isPredicated() || i->join || i->exit)
++      return false;
++   if (!i->defExists(0) || i->defExists(1) || i->flagsDef >= 0)
++      return false;
++   if (i->getDef(0)->reg.file != FILE_GPR)
++      return false;
++   // SSA only (banjo 2026-10-22): its result and its register sources defined once, so no other definition is
++   // passed on the way
++   if (i->getDef(0)->defs.size() != 1)
++      return false;
++   for (int s = 0; i->srcExists(s); ++s) {
++      const Value *v = i->getSrc(s);
++      if (v && v->reg.file == FILE_GPR && v->defs.size() > 1)
++         return false;
++      const ValueRef &r = i->src(s);
++      for (int d = 0; d < 2; ++d)
++         if (r.isIndirect(d) && i->getIndirect(s, d)->defs.size() > 1)
++            return false;
++   }
++   if (isTextureOp(i->op)) {
++      if (!textures)
++         return false;
++      // offsets that are registers are sources usesValue does not see; immediates are fine (banjo 2026-10-22)
++      const TexInstruction *t = i->asTex();
++      for (int k = 0; k < t->tex.useOffsets; ++k)
++         for (int c = 0; c < 3; ++c)
++            if (t->offset[k][c].get() && !t->offset[k][c].get()->inFile(FILE_IMMEDIATE))
++               return false;
++      return true;
++   }
++   if (isSurfaceOp(i->op))
++      return false;
++   switch (i->op) {
++   case OP_DISCARD: case OP_STORE: case OP_ATOM: case OP_EXPORT: case OP_EMIT: case OP_RESTART:
++   case OP_BAR: case OP_MEMBAR: case OP_TEXBAR: case OP_CALL: case OP_QUADON: case OP_QUADPOP:
++   case OP_SUSTB: case OP_SUSTP: case OP_SUREDB: case OP_SUREDP: case OP_RDSV: case OP_WRSV:
++   case OP_SHFL: case OP_VOTE: case OP_PFETCH: case OP_AFETCH: case OP_SELP: case OP_CCTL:
++      return false;
++   case OP_LOAD:
++      // constant buffers and shader inputs only (nothing writes them while the shader runs)
++      return i->src(0).getFile() == FILE_MEMORY_CONST || i->src(0).getFile() == FILE_SHADER_INPUT;
++   default:
++      return true;
++   }
++}
++
++bool
++PressureSink::visit(BasicBlock *bb)
++{
++   Instruction *prev;
++   for (Instruction *i = bb->getExit(); i; i = prev) {
++      prev = i->prev;
++      if (!movable(i))
++         continue;
++      Value *def = i->getDef(0);
++      if (def->uses.empty())
++         continue;
++      // every use in this block (not a phi: a phi's use is on the edge into another block)
++      bool local = true;
++      for (ValueRef *u : def->uses) {
++         const Instruction *ui = u->getInsn();
++         if (!ui || ui->bb != bb || ui->op == OP_PHI) {
++            local = false;
++            break;
++         }
++      }
++      if (!local)
++         continue;
++      // the first use after it, and nothing on the way that the instruction may not pass
++      Instruction *first = nullptr;
++      for (Instruction *j = i->next; j; j = j->next) {
++         if (usesValue(j, def)) {
++            first = j;
++            break;
++         }
++         // a texture fetch keeps its place among the other texture and surface operations (passTextures: only the
++         // surface ones; fetches only read)
++         if (isTextureOp(i->op) && ((isTextureOp(j->op) && !passTextures) || isSurfaceOp(j->op)))
++            break;
++         // what reads other lanes (derivatives, quad operations, a fetch's implicit level of detail) stays before a
++         // discard: after it the discarded lanes' values are gone
++         if (j->op == OP_DISCARD && crossLane(i))
++            break;
++         if (j->op == OP_PHI)
++            break;
++         // Port 163 (fnxf_xiii's fix of 2026-11-17): nothing sinks past a write of a fixed register (the colour
++         // outputs; banjoWritesFixedGpr).
++         if (banjoWritesFixedGpr(j))
++            break;
++      }
++      if (!first || first == i->next)
++         continue;
++      // what moving it costs: the registers of the sources that would end later (each is used again at or after the
++      // new place, or lives on past the block, or it ends here and lives longer), against its own result's
++      unsigned extended = 0;
++      for (int s = 0; i->srcExists(s); ++s) {
++         const Value *v = i->getSrc(s);
++         if (!v || v->reg.file != FILE_GPR || v->inFile(FILE_IMMEDIATE))
++            continue;
++         bool alive = false;
++         for (ValueRef *u : v->uses) {
++            const Instruction *ui = u->getInsn();
++            if (!ui || ui == i)
++               continue;
++            if (ui->bb != bb || ui->op == OP_PHI) {
++               alive = true;
++               break;
++            }
++         }
++         if (!alive) {
++            for (const Instruction *j = first; j; j = j->next) {
++               if (usesValue(j, v)) {
++                  alive = true;
++                  break;
++               }
++            }
++         }
++         if (!alive) {
++            bool counted = false;  // a source read twice counts once
++            for (int t = 0; t < s && !counted; ++t)
++               counted = i->getSrc(t) == v;
++            if (!counted)
++               extended += (v->reg.size + 3) / 4;
++         }
++      }
++      // fewer: a gain; as many (allowNeutral): no loss, and the sources' own producers can follow it down
++      const unsigned own = (def->reg.size + 3) / 4;
++      if (extended > own || (extended == own && !allowNeutral))
++         continue;
++      bb->remove(i);
++      bb->insertBefore(first, i);
++      ++moved;
++   }
++   return true;
++}
++
++// fnxf_xiii (2026-10-21, banjo flag 16384; 32768: also when it is even): PressureSink's other half. An instruction that
++// is the last reader of some of its sources moves up to just after the last of its sources is computed, when the
++// sources it ends that way take more registers than its result: they end sooner and only its result lives longer.
++// Top-down, so a chain that consumes values as they come moves up with them.
++class PressureHoist : public Pass
++{
++private:
++   virtual bool visit(BasicBlock *);
++public:
++   PressureSink *rules = nullptr;
++   bool allowNeutral = false;
++   unsigned moved = 0;
++};
++
++bool
++PressureHoist::visit(BasicBlock *bb)
++{
++   Instruction *next;
++   for (Instruction *i = bb->getEntry(); i; i = next) {
++      next = i->next;
++      if (i->op == OP_PHI || !rules->canMove(i))
++         continue;
++      // Port 163: a fixed register's write is not moved up: what follows it could be given its register
++      // (banjoWritesFixedGpr; fnxf_xiii's PressureHoist moved it with 32768).
++      if (banjoWritesFixedGpr(i))
++         continue;
++      // the earliest place: after the last instruction of this block that computes one of its sources (or after the
++      // block's phis), and not above a barrier for what may not pass one
++      Instruction *after = nullptr;  // insert after this (null: at the head, after the phis)
++      for (Instruction *j = i->prev; j; j = j->prev) {
++         bool feeds = false;
++         for (int d = 0; j->defExists(d) && !feeds; ++d) {
++            for (int s = 0; i->srcExists(s) && !feeds; ++s)
++               feeds = i->getSrc(s) == j->getDef(d);
++         }
++         if (feeds || j->op == OP_PHI || rules->stopsHoist(i, j)) {
++            after = j;
++            break;
++         }
++      }
++      if (after == i->prev)
++         continue;
++      Instruction *from = after ? after->next : bb->getEntry();
++      // the registers of the sources it ends: every other use of them is before the new place, in this block
++      unsigned ended = 0;
++      for (int s = 0; i->srcExists(s); ++s) {
++         const Value *v = i->getSrc(s);
++         if (!v || v->reg.file != FILE_GPR)
++            continue;
++         bool seen = false;
++         for (int t = 0; t < s && !seen; ++t)
++            seen = i->getSrc(t) == v;
++         if (seen)
++            continue;
++         bool ends = true;
++         for (ValueRef *u : v->uses) {
++            const Instruction *ui = u->getInsn();
++            if (!ui || ui == i)
++               continue;
++            if (ui->bb != bb || ui->op == OP_PHI) {
++               ends = false;
++               break;
++            }
++            // a use between the new place and the old one: the source lives on there anyway
++            for (const Instruction *j = from; j && j != i; j = j->next) {
++               if (j == ui) {
++                  ends = false;
++                  break;
++               }
++            }
++            if (!ends)
++               break;
++         }
++         if (ends)
++            ended += (v->reg.size + 3) / 4;
++      }
++      const unsigned own = (i->getDef(0)->reg.size + 3) / 4;
++      if (ended < own || (ended == own && !allowNeutral))
++         continue;
++      bb->remove(i);
++      if (after)
++         bb->insertAfter(after, i);
++      else
++         bb->insertHead(i);
++      ++moved;
++   }
++   return true;
++}
++
++// =============================================================================
++
++// Remove computations of unused values.
++class DeadCodeElim : public Pass
++{
++public:
++   bool buryAll(Program *);
++
++private:
++   virtual bool visit(BasicBlock *);
++
++   void checkSplitLoad(Instruction *ld); // for partially dead loads
++
++   unsigned int deadCount;
++};
++
++bool
++DeadCodeElim::buryAll(Program *prog)
++{
++   do {
++      deadCount = 0;
++      if (!this->run(prog, false, false))
++         return false;
++   } while (deadCount);
++
++   return true;
++}
++
++bool
++DeadCodeElim::visit(BasicBlock *bb)
++{
++   Instruction *prev;
++
++   for (Instruction *i = bb->getExit(); i; i = prev) {
++      prev = i->prev;
++      if (i->isDead()) {
++         ++deadCount;
++         delete_Instruction(prog, i);
++      } else
++      if (i->defExists(1) &&
++          i->subOp == 0 &&
++          (i->op == OP_VFETCH || i->op == OP_LOAD)) {
++         checkSplitLoad(i);
++      } else
++      if (i->defExists(0) && !i->getDef(0)->refCount()) {
++         if (i->op == OP_ATOM ||
++             i->op == OP_SUREDP ||
++             i->op == OP_SUREDB) {
++            i->setDef(0, NULL);
++            if (i->op == OP_ATOM && i->subOp == NV50_IR_SUBOP_ATOM_EXCH) {
++               i->cache = CACHE_CV;
++               i->op = OP_STORE;
++               i->subOp = 0;
++            }
++         } else if (i->op == OP_LOAD && i->subOp == NV50_IR_SUBOP_LOAD_LOCKED) {
++            i->setDef(0, i->getDef(1));
++            i->setDef(1, NULL);
++         }
++      }
++   }
++   return true;
++}
++
++// Each load can go into up to 4 destinations, any of which might potentially
++// be dead (i.e. a hole). These can always be split into 2 loads, independent
++// of where the holes are. We find the first contiguous region, put it into
++// the first load, and then put the second contiguous region into the second
++// load. There can be at most 2 contiguous regions.
++//
++// Note that there are some restrictions, for example it's not possible to do
++// a 64-bit load that's not 64-bit aligned, so such a load has to be split
++// up. Also hardware doesn't support 96-bit loads, so those also have to be
++// split into a 64-bit and 32-bit load.
++void
++DeadCodeElim::checkSplitLoad(Instruction *ld1)
++{
++   Instruction *ld2 = NULL; // can get at most 2 loads
++   Value *def1[4];
++   Value *def2[4];
++   int32_t addr1, addr2;
++   int32_t size1, size2;
++   int d, n1, n2;
++   uint32_t mask = 0xffffffff;
++
++   for (d = 0; ld1->defExists(d); ++d)
++      if (!ld1->getDef(d)->refCount() && ld1->getDef(d)->reg.data.id < 0)
++         mask &= ~(1 << d);
++   if (mask == 0xffffffff)
++      return;
++
++   addr1 = ld1->getSrc(0)->reg.data.offset;
++   n1 = n2 = 0;
++   size1 = size2 = 0;
++
++   // Compute address/width for first load
++   for (d = 0; ld1->defExists(d); ++d) {
++      if (mask & (1 << d)) {
++         if (size1 && (addr1 & 0x7))
++            break;
++         def1[n1] = ld1->getDef(d);
++         size1 += def1[n1++]->reg.size;
++      } else
+       if (!n1) {
+          addr1 += ld1->getDef(d)->reg.size;
+       } else {
+@@ -3986,6 +5274,13 @@ DeadCodeElim::checkSplitLoad(Instruction *ld1)
+       return;
+ 
+    ld2 = cloneShallow(func, ld1);
++   // banjo-nx (2026-10-20, SASRT's report): Instruction::clone copies the sources but not their indirect indices, so
++   // the second load lost its address (a global load without one: emitLDG read a null address). Banjo flag 1024's
++   // 128-bit row loads split here when a middle word is dead.
++   for (int s = 0; ld1->srcExists(s); ++s) {
++      ld2->src(s).indirect[0] = ld1->src(s).indirect[0];
++      ld2->src(s).indirect[1] = ld1->src(s).indirect[1];
++   }
+    updateLdStOffset(ld2, addr2, func);
+    ld2->setType(typeOfSize(size2));
+    for (d = 0; d < 4; ++d)
+@@ -4036,7 +5331,11 @@ PostRADualIssue::visit(BasicBlock *bb)
+          if (!check || check->fixed || check->join || check->asFlow())
+             break;
+ 
+-         if (isChainedCommutationLegal(i, check) && target->canDualIssue(i, check)) {
++         // Port 162 (from fnxf_xiii, its uam patch 10): the pair's own test first. Both are pure, so the result is
++         // the same, but the chain test walks every instruction between i and check (O(n) per candidate, O(n^3) per
++         // block): fnxf_xiii measured it at 85 % of a pixel shader's compile time, for pairs that cannot dual-issue
++         // anyway (Maxwell: ALU then non-ALU). The same DKSH.
++         if (target->canDualIssue(i, check) && isChainedCommutationLegal(i, check)) {
+             while (check->prev != i)
+                bb->permuteAdjacent(check->prev, check);
+             next = check;
+@@ -4049,6 +5348,540 @@ PostRADualIssue::visit(BasicBlock *bb)
+ 
+ // =============================================================================
+ 
++#ifdef BANJO_LDG_CHECK
++// banjo-nx (2026-10-20, debug builds only): after each pass, any global load or store left without its address.
++class BanjoLdgCheck : public Pass
++{
++public:
++   const char *name = "";
++private:
++   virtual bool visit(BasicBlock *bb)
++   {
++      for (Instruction *i = bb->getEntry(); i; i = i->next) {
++         if ((i->op == OP_LOAD || i->op == OP_STORE) && i->srcExists(0) &&
++             i->src(0).getFile() == FILE_MEMORY_GLOBAL && !i->src(0).isIndirect(0))
++            fprintf(stderr, "banjo: global %s without an address after %s (type %d, offset %d)\n",
++                    i->op == OP_LOAD ? "load" : "store", name, int(i->dType), i->getSrc(0)->reg.data.offset);
++      }
++      return true;
++   }
++};
++#define BANJO_LDG_AFTER(n) { BanjoLdgCheck c; c.name = #n; c.run(this, false, true); }
++#else
++#define BANJO_LDG_AFTER(n)
++#endif
++
++// fnxf_xiii (2026-10-22, tooling): UAM_PRESSURE_DUMP set: the point of most live GPR words after optimizeSSA, and what
++// is live there (the PC tool, single-threaded). Not in the console's compiles (the variable is never set there).
++struct BanjoLiveness
++{
++   Function *fn;
++   std::vector<BasicBlock *> blocks;
++   std::vector<std::vector<uint8_t>> liveIn, liveOut;
++   size_t n = 0;
++
++   static bool gpr(Value *v) { return v && v->asLValue() && v->reg.file == FILE_GPR; }
++   static unsigned words(const Value *v) { return (v->reg.size + 3) / 4; }
++
++   void build(Function *f)
++   {
++      fn = f;
++      n = f->allLValues.getSize();
++      for (IteratorRef it = f->cfg.iteratorCFG(); !it->end(); it->next())
++         blocks.push_back(BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get())));
++      std::unordered_map<BasicBlock *, size_t> index;
++      for (size_t b = 0; b < blocks.size(); ++b)
++         index[blocks[b]] = b;
++      liveIn.assign(blocks.size(), std::vector<uint8_t>(n, 0));
++      liveOut.assign(blocks.size(), std::vector<uint8_t>(n, 0));
++      for (bool changed = true; changed;) {
++         changed = false;
++         for (size_t b = blocks.size(); b-- > 0;) {
++            BasicBlock *bb = blocks[b];
++            std::vector<uint8_t> out(n, 0);
++            for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next()) {
++               BasicBlock *s = BasicBlock::get(ei.getNode());
++               auto f2 = index.find(s);
++               if (f2 == index.end())
++                  continue;
++               const auto &in = liveIn[f2->second];
++               for (size_t k = 0; k < n; ++k)
++                  out[k] |= in[k];
++               // the phis' sources from this edge (phi source j is the j-th incident edge's)
++               int j = 0, mine = -1;
++               for (Graph::EdgeIterator ii = s->cfg.incident(); !ii.end(); ii.next(), ++j)
++                  if (BasicBlock::get(ii.getNode()) == bb)
++                     mine = j;
++               for (Instruction *p = s->getPhi(); p && p->op == OP_PHI; p = p->next) {
++                  if (gpr(p->getDef(0)))
++                     out[p->getDef(0)->id] = 0;
++                  if (mine >= 0 && p->srcExists(mine) && gpr(p->getSrc(mine)))
++                     out[p->getSrc(mine)->id] = 1;
++               }
++            }
++            std::vector<uint8_t> in = out;
++            for (Instruction *i = bb->getExit(); i; i = i->prev) {
++               if (i->op == OP_PHI) {
++                  if (gpr(i->getDef(0)))
++                     in[i->getDef(0)->id] = 0;
++                  continue;
++               }
++               for (int d = 0; i->defExists(d); ++d)
++                  if (gpr(i->getDef(d)))
++                     in[i->getDef(d)->id] = 0;
++               for (int s = 0; i->srcExists(s); ++s) {
++                  if (gpr(i->getSrc(s)))
++                     in[i->getSrc(s)->id] = 1;
++                  const ValueRef &r = i->src(s);
++                  for (int d = 0; d < 2; ++d)
++                     if (r.isIndirect(d) && gpr(i->getIndirect(s, d)))
++                        in[i->getIndirect(s, d)->id] = 1;
++               }
++            }
++            // phi defs live in from the top: they were cleared above; a phi def is defined on entry
++            for (Instruction *p = bb->getPhi(); p && p->op == OP_PHI; p = p->next)
++               if (gpr(p->getDef(0)))
++                  in[p->getDef(0)->id] = 1;
++            if (in != liveIn[b] || out != liveOut[b]) {
++               liveIn[b].swap(in);
++               liveOut[b].swap(out);
++               changed = true;
++            }
++         }
++      }
++   }
++};
++
++// fnxf_xiii (2026-10-22, banjo flag 65536): PressureSink across blocks. An instruction whose uses are all in later
++// blocks (a phi's use counts in the block it comes from) moves to the start of the nearest block that dominates them
++// all, but never into a loop it is not already in: its result is no longer held through the blocks in between (or
++// on the paths that do not use it), and PressureSink then moves it down to its first use there. When each of its
++// register sources is alive at that block's start anyway (or the cost in registers is at most its own result's).
++// Pure, per-lane operations only: not texture fetches, derivatives or other cross-lane reads (they would move into
++// control flow where fewer lanes are active).
++class GlobalSink
++{
++public:
++   PressureSink *rules = nullptr;
++   unsigned moved = 0;
++   bool run(Function *fn);
++};
++
++bool
++GlobalSink::run(Function *fn)
++{
++   if (!fn->domTree)
++      return true;
++   BanjoLiveness L;
++   L.build(fn);
++   const size_t nb = L.blocks.size();
++   if (nb < 2)
++      return true;
++   std::unordered_map<BasicBlock *, size_t> index;
++   for (size_t b = 0; b < nb; ++b)
++      index[L.blocks[b]] = b;
++   // the loops each block is in: a back edge t -> h's body is h and what reaches t without passing h
++   std::vector<std::vector<uint8_t>> inLoop(nb);
++   size_t nloops = 0;
++   for (size_t b = 0; b < nb; ++b) {
++      for (Graph::EdgeIterator ei = L.blocks[b]->cfg.outgoing(); !ei.end(); ei.next()) {
++         if (ei.getType() != Graph::Edge::BACK)
++            continue;
++         auto h = index.find(BasicBlock::get(ei.getNode()));
++         if (h == index.end())
++            continue;
++         const size_t loop = nloops++;
++         for (auto &v : inLoop)
++            v.resize(nloops, 0);
++         std::vector<size_t> work{b};
++         inLoop[h->second][loop] = 1;
++         while (!work.empty()) {
++            const size_t x = work.back();
++            work.pop_back();
++            if (inLoop[x][loop])
++               continue;
++            inLoop[x][loop] = 1;
++            for (Graph::EdgeIterator pi = L.blocks[x]->cfg.incident(); !pi.end(); pi.next()) {
++               auto p = index.find(BasicBlock::get(pi.getNode()));
++               if (p != index.end() && !inLoop[p->second][loop])
++                  work.push_back(p->second);
++            }
++         }
++      }
++   }
++   for (auto &v : inLoop)
++      v.resize(nloops, 0);
++   auto loopsWithin = [&](size_t inner, size_t outer) {
++      for (size_t l = 0; l < nloops; ++l)
++         if (inLoop[inner][l] && !inLoop[outer][l])
++            return false;
++      return true;
++   };
++   // the block of a use: a phi's is the predecessor its source comes from
++   auto useBlock = [&](const ValueRef *u) -> BasicBlock * {
++      Instruction *ui = u->getInsn();
++      if (!ui)
++         return nullptr;
++      if (ui->op != OP_PHI)
++         return ui->bb;
++      int s = 0;
++      while (ui->srcExists(s) && &ui->src(s) != u)
++         ++s;
++      int j = 0;
++      for (Graph::EdgeIterator ii = ui->bb->cfg.incident(); !ii.end(); ii.next(), ++j)
++         if (j == s)
++            return BasicBlock::get(ii.getNode());
++      return nullptr;
++   };
++   auto commonDom = [](BasicBlock *a, BasicBlock *b) {
++      while (!b->dominatedBy(a))
++         a = a->idom();
++      return a;
++   };
++   // blocks last to first (CFG order), each bottom-up: a chain feeding a later block follows its last member
++   for (size_t bi = nb; bi-- > 0;) {
++      BasicBlock *bb = L.blocks[bi];
++      Instruction *prev;
++      for (Instruction *i = bb->getExit(); i; i = prev) {
++         prev = i->prev;
++         if (!rules->canMove(i) || PressureSink::isCrossLane(i) || isTextureOp(i->op))
++            continue;
++         Value *def = i->getDef(0);
++         if (def->uses.empty())
++            continue;
++         BasicBlock *target = nullptr;
++         bool ok = true;
++         for (ValueRef *u : def->uses) {
++            BasicBlock *ub = useBlock(u);
++            if (!ub || ub == bb || index.find(ub) == index.end()) {
++               ok = false;
++               break;
++            }
++            target = target ? commonDom(target, ub) : ub;
++            if (!target) {
++               ok = false;
++               break;
++            }
++         }
++         if (!ok || !target || target == bb || !target->dominatedBy(bb))
++            continue;
++         auto ti = index.find(target);
++         while (target != bb && !loopsWithin(ti->second, bi)) {
++            target = target->idom();
++            if (!target || (ti = index.find(target)) == index.end()) {
++               target = nullptr;
++               break;
++            }
++         }
++         if (!target || target == bb)
++            continue;
++         const auto &liveAt = L.liveIn[ti->second];
++         unsigned extended = 0;
++         for (int s = 0; i->srcExists(s); ++s) {
++            Value *v = i->getSrc(s);
++            if (!BanjoLiveness::gpr(v) || (size_t(v->id) < L.n && liveAt[v->id]))
++               continue;
++            bool counted = false;
++            for (int t = 0; t < s && !counted; ++t)
++               counted = i->getSrc(t) == v;
++            if (!counted)
++               extended += BanjoLiveness::words(v);
++         }
++         for (int s = 0; i->srcExists(s); ++s) {
++            const ValueRef &r = i->src(s);
++            for (int d = 0; d < 2; ++d)
++               if (r.isIndirect(d) && BanjoLiveness::gpr(i->getIndirect(s, d)) &&
++                   !(size_t(i->getIndirect(s, d)->id) < L.n && liveAt[i->getIndirect(s, d)->id]))
++                  extended += 1;
++         }
++         if (extended > BanjoLiveness::words(def))
++            continue;
++         Instruction *pos = target->getEntry();
++         // port 163: never past a fixed register's write (banjoWritesFixedGpr)
++         while (pos && (pos->join || pos->op == OP_JOIN || pos->fixed) && !banjoWritesFixedGpr(pos))
++            pos = pos->next;
++         bb->remove(i);
++         if (pos)
++            target->insertBefore(pos, i);
++         else
++            target->insertTail(i);
++         // its sources are now alive into the target
++         for (int s = 0; i->srcExists(s); ++s)
++            if (BanjoLiveness::gpr(i->getSrc(s)) && size_t(i->getSrc(s)->id) < L.n)
++               L.liveIn[ti->second][i->getSrc(s)->id] = 1;
++         ++moved;
++      }
++   }
++   return true;
++}
++
++// fnxf_xiii (2026-10-22, banjo flag 262144): rematerialisation, for a shader above 64 registers (CompileBest's second
++// try). A value that costs one instruction to compute again and reads no register that is not alive there anyway (an
++// immediate or constant buffer word moved or negated into a register, an input's interpolation, whose 1/w is alive
++// through the shader) is computed again just before each group of its uses that is far from where it was computed
++// (another block, or more than `near` instructions on): it no longer holds a register in between. The original goes
++// when no use is left (DeadCodeElim). One instruction more per group: only for the shaders whose registers it brings
++// back under a step.
++class Remat
++{
++public:
++   unsigned near = 6;
++   bool alu = false;  // banjo flag 524288: also one arithmetic operation whose register sources are alive there anyway
++   unsigned cloned = 0;
++   bool run(Function *fn);
++};
++
++bool
++Remat::run(Function *fn)
++{
++   BanjoLiveness L;
++   L.build(fn);
++   std::unordered_map<BasicBlock *, size_t> index;
++   for (size_t b = 0; b < L.blocks.size(); ++b)
++      index[L.blocks[b]] = b;
++   std::unordered_map<const Instruction *, int> pos;
++   for (BasicBlock *bb : L.blocks) {
++      int k = 0;
++      for (Instruction *i = bb->getFirst(); i; i = i->next)
++         pos[i] = k++;
++   }
++   // is v alive just after instruction at (bb, position p)? (used at or after p in bb, or live out of bb)
++   // (a value made after the liveness, a copy of this pass: not in it; banjo 2026-10-22, the console's crash after a
++   // full pre-pass: the index read past the end of the block's set)
++   auto aliveAfter = [&](Value *v, BasicBlock *bb, int p) {
++      auto b = index.find(bb);
++      if (b != index.end() && size_t(v->id) < L.n && L.liveOut[b->second][v->id])
++         return true;
++      for (ValueRef *u : v->uses) {
++         const Instruction *ui = u->getInsn();
++         if (ui && ui->bb == bb && pos[ui] >= p)
++            return true;
++      }
++      return false;
++   };
++   std::vector<Instruction *> candidates;
++   for (BasicBlock *bb : L.blocks) {
++      for (Instruction *i = bb->getEntry(); i; i = i->next) {
++         if (i->fixed || i->isPredicated() || i->join || i->exit || !i->defExists(0) || i->defExists(1) ||
++             i->flagsDef >= 0 || i->flagsSrc >= 0 || i->getDef(0)->reg.file != FILE_GPR || i->getDef(0)->uses.size() < 1)
++            continue;
++         bool ok, alu = false;
++         switch (i->op) {
++         case OP_MOV: case OP_NEG: case OP_ABS: case OP_LINTERP: case OP_PINTERP:
++            ok = true;
++            break;
++         case OP_ADD: case OP_SUB: case OP_MUL: case OP_MAD: case OP_FMA: case OP_MIN: case OP_MAX: case OP_SLCT:
++         case OP_AND: case OP_OR: case OP_XOR: case OP_SHL: case OP_SHR: case OP_SET: case OP_CVT: case OP_SAT:
++            ok = alu = this->alu;
++            break;
++         default:
++            ok = false;
++         }
++         int gprSrcs = 0;
++         for (int s = 0; ok && i->srcExists(s); ++s) {
++            const ValueRef &r = i->src(s);
++            if (r.isIndirect(0) || r.isIndirect(1))
++               ok = false;
++            else if (r.getFile() == FILE_GPR)
++               ++gprSrcs;
++            else if (r.getFile() != FILE_IMMEDIATE && r.getFile() != FILE_MEMORY_CONST &&
++                     r.getFile() != FILE_SHADER_INPUT)
++               ok = false;
++         }
++         if (!ok || i->getDef(0)->defs.size() != 1)
++            continue;
++         for (int s = 0; ok && i->srcExists(s); ++s)
++            if (BanjoLiveness::gpr(i->getSrc(s)) && i->getSrc(s)->defs.size() > 1)
++               ok = false;
++         if (!ok)
++            continue;
++         if (!alu && gprSrcs && i->op != OP_PINTERP && i->op != OP_LINTERP)
++            continue;
++         if (!alu && gprSrcs > 1)
++            continue;
++         if (alu && i->getDef(0)->reg.size != 4)
++            continue;
++         candidates.push_back(i);
++      }
++   }
++   for (Instruction *i : candidates) {
++      Value *def = i->getDef(0);
++      // the uses, in groups: by block, in order; a use near the previous group's head joins it
++      std::vector<ValueRef *> uses(def->uses.begin(), def->uses.end());
++      std::sort(uses.begin(), uses.end(), [&](ValueRef *a, ValueRef *b) {
++         const Instruction *x = a->getInsn(), *y = b->getInsn();
++         if (x->bb != y->bb)
++            return x->bb->getId() < y->bb->getId();
++         return pos[x] < pos[y];
++      });
++      Instruction *groupHead = nullptr;
++      Value *groupValue = nullptr;
++      for (ValueRef *u : uses) {
++         Instruction *ui = u->getInsn();
++         if (!ui || ui->op == OP_PHI)
++            continue;
++         // port 163: no copy after a fixed register's write in its block (banjoWritesFixedGpr): the copy could be
++         // given that register
++         {
++            bool afterFixed = false;
++            for (const Instruction *j = ui->bb->getEntry(); j && j != ui && !afterFixed; j = j->next)
++               afterFixed = banjoWritesFixedGpr(j);
++            if (afterFixed)
++               continue;
++         }
++         if (ui->bb == i->bb && pos[ui] > pos[i] && pos[ui] - pos[i] <= int(near))
++            continue;  // close to the original: it stays
++         if (groupHead && groupHead->bb == ui->bb && pos[ui] - pos[groupHead] <= int(near)) {
++            u->set(groupValue);
++            continue;
++         }
++         // its register source must be alive there anyway
++         bool srcAlive = true;
++         for (int s = 0; i->srcExists(s); ++s)
++            if (BanjoLiveness::gpr(i->getSrc(s)) && !aliveAfter(i->getSrc(s), ui->bb, pos[ui]))
++               srcAlive = false;
++         if (!srcAlive)
++            continue;
++         Instruction *c = cloneForward(fn, i);
++         ui->bb->insertBefore(ui, c);
++         pos[c] = pos[ui];
++         groupHead = ui;
++         groupValue = c->getDef(0);
++         u->set(groupValue);
++         ++cloned;
++      }
++   }
++   return true;
++}
++
++// fnxf_xiii (2026-10-22, tooling): UAM_VERIFY set: every register source defined before it is read (in its block,
++// or in a block that dominates it; a phi's source by the end of the block it comes from). The PC tool's check of the
++// passes that move and copy instructions.
++static unsigned
++banjoVerifySSA(Function *fn)
++{
++   unsigned bad = 0;
++   std::unordered_map<const Instruction *, int> pos;
++   for (IteratorRef it = fn->cfg.iteratorCFG(); !it->end(); it->next()) {
++      BasicBlock *bb = BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get()));
++      int k = 0;
++      for (Instruction *i = bb->getFirst(); i; i = i->next)
++         pos[i] = k++;
++   }
++   for (IteratorRef it = fn->cfg.iteratorCFG(); !it->end(); it->next()) {
++      BasicBlock *bb = BasicBlock::get(reinterpret_cast<Graph::Node *>(it->get()));
++      for (Instruction *i = bb->getFirst(); i; i = i->next) {
++         for (int s = 0; i->srcExists(s); ++s) {
++            Value *v = i->getSrc(s);
++            if (!BanjoLiveness::gpr(v) || v->defs.size() != 1)
++               continue;
++            Instruction *d = v->getUniqueInsn();
++            if (!d || !d->bb)
++               continue;
++            BasicBlock *at = bb;
++            int p = pos[i];
++            if (i->op == OP_PHI) {
++               int j = 0;
++               at = nullptr;
++               for (Graph::EdgeIterator ii = bb->cfg.incident(); !ii.end(); ii.next(), ++j)
++                  if (j == s)
++                     at = BasicBlock::get(ii.getNode());
++               if (!at)
++                  continue;
++               p = 1 << 30;
++            }
++            const bool ok = d->bb == at ? pos[d] < p : at->dominatedBy(d->bb);
++            if (!ok) {
++               ++bad;
++               fprintf(stderr, "VERIFY: %%%d used in BB:%d before its definition in BB:%d\n", v->id, at->getId(),
++                       d->bb->getId());
++            }
++         }
++      }
++   }
++   return bad;
++}
++
++static void
++banjoPrintInsn(const Instruction *i)
++{
++   extern const char *operationStr[];
++   std::string o = operationStr[i->op];
++   char b[64];
++   for (int d = 0; i->defExists(d); ++d) {
++      snprintf(b, sizeof b, " %%%d", i->getDef(d)->id);
++      o += b;
++   }
++   o += " <-";
++   for (int s = 0; i->srcExists(s); ++s) {
++      const Value *v = i->getSrc(s);
++      switch (v->reg.file) {
++      case FILE_IMMEDIATE: snprintf(b, sizeof b, " imm"); break;
++      case FILE_MEMORY_CONST: snprintf(b, sizeof b, " c%d[0x%x]", v->reg.fileIndex, v->reg.data.offset); break;
++      case FILE_SHADER_INPUT: snprintf(b, sizeof b, " in[0x%x]", v->reg.data.offset); break;
++      case FILE_GPR: snprintf(b, sizeof b, " %%%d", v->id); break;
++      case FILE_PREDICATE: snprintf(b, sizeof b, " p%%%d", v->id); break;
++      default: snprintf(b, sizeof b, " f%d", int(v->reg.file)); break;
++      }
++      o += b;
++   }
++   fprintf(stderr, "%s\n", o.c_str());
++}
++
++static void
++banjoPressureDump(Function *fn)
++{
++   BanjoLiveness L;
++   L.build(fn);
++   unsigned best = 0;
++   size_t bestB = 0;
++   Instruction *bestI = nullptr;
++   std::vector<uint8_t> bestSet;
++   for (size_t b = 0; b < L.blocks.size(); ++b) {
++      BasicBlock *bb = L.blocks[b];
++      std::vector<uint8_t> live = L.liveOut[b];
++      for (Instruction *i = bb->getExit(); i && i->op != OP_PHI; i = i->prev) {
++         std::vector<uint8_t> at = live;
++         for (int d = 0; i->defExists(d); ++d)
++            if (BanjoLiveness::gpr(i->getDef(d)))
++               at[i->getDef(d)->id] = 1;
++         unsigned p = 0;
++         for (size_t k = 0; k < L.n; ++k)
++            if (at[k])
++               p += BanjoLiveness::words(reinterpret_cast<Value *>(fn->allLValues.get(k)));
++         if (p > best) {
++            best = p; bestB = b; bestI = i; bestSet = at;
++         }
++         for (int d = 0; i->defExists(d); ++d)
++            if (BanjoLiveness::gpr(i->getDef(d)))
++               live[i->getDef(d)->id] = 0;
++         for (int s = 0; i->srcExists(s); ++s)
++            if (BanjoLiveness::gpr(i->getSrc(s)))
++               live[i->getSrc(s)->id] = 1;
++      }
++   }
++   fprintf(stderr, "PRESSURE %u words at BB:%d (of %zu blocks) before:\n", best, L.blocks[bestB]->getId(),
++           L.blocks.size());
++   if (bestI)
++      banjoPrintInsn(bestI);
++   for (size_t k = 0; k < L.n; ++k) {
++      if (!bestSet[k])
++         continue;
++      Value *v = reinterpret_cast<Value *>(fn->allLValues.get(k));
++      Instruction *d = v->getUniqueInsn();
++      int gprSrcs = 0;
++      if (d)
++         for (int s = 0; d->srcExists(s); ++s)
++            gprSrcs += BanjoLiveness::gpr(d->getSrc(s));
++      fprintf(stderr, "  %%%d w%u def BB:%d uses %zu gprsrcs %d : ", v->id, BanjoLiveness::words(v),
++              d && d->bb ? d->bb->getId() : -1, v->uses.size(), gprSrcs);
++      if (d)
++         banjoPrintInsn(d);
++      else
++         fprintf(stderr, "\n");
++   }
++}
++
+ #define RUN_PASS(l, n, f)                       \
+    if (level >= (l)) {                          \
+       if (dbgFlags & NV50_IR_DEBUG_VERBOSE)     \
+@@ -4056,6 +5889,7 @@ PostRADualIssue::visit(BasicBlock *bb)
+       n pass;                                   \
+       if (!pass.f(this))                        \
+          return false;                          \
++      BANJO_LDG_AFTER(n)                        \
+    }
+ 
+ bool
+@@ -4071,11 +5905,66 @@ Program::optimizeSSA(int level)
+    RUN_PASS(1, ConstantFolding, foldAll);
+    RUN_PASS(0, Split64BitOpPreRA, run);
+    RUN_PASS(2, LateAlgebraicOpt, run);
++   if (banjoFlags & 4)
++      RUN_PASS(2, ShlAddDistribute, run);  // banjo-nx (2026-10-18)
+    RUN_PASS(1, LoadPropagation, run);
+    RUN_PASS(1, IndirectPropagation, run);
++   if (banjoFlags & 2) {
++      RUN_PASS(2, GlobalOffsetFold, run);  // banjo-nx (2026-10-18)
++      RUN_PASS(2, LocalCSE, run);
++   }
+    RUN_PASS(2, MemoryOpt, run);
+    RUN_PASS(2, LocalCSE, run);
++   if (banjoFlags & 32)
++      RUN_PASS(2, DomCSE, run);  // banjo-nx (2026-10-18)
++   if (banjoFlags & 256)
++      RUN_PASS(2, UniformJoins, run);  // banjo-nx (2026-10-18)
++   if (banjoFlags & 512)
++      RUN_PASS(2, TexCluster, run);  // banjo-nx (2026-10-19)
++   if (banjoFlags & 2048) {  // port 163 (from fnxf_xiii, 2026-10-21): the pressure passes
++      PressureSink sink;
++      sink.textures = (banjoFlags & 4096) != 0;
++      sink.allowNeutral = (banjoFlags & 8192) != 0;
++      sink.passTextures = (banjoFlags & 131072) != 0;
++      if (level >= 2 && (banjoFlags & 65536)) {
++         GlobalSink gs;
++         gs.rules = &sink;
++         for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
++            gs.run(reinterpret_cast<Function *>(fi.get()));
++      }
++      if (level >= 2 && !sink.run(this, false, true))
++         return false;
++      if (banjoFlags & 16384) {
++         PressureHoist hoist;
++         hoist.rules = &sink;
++         hoist.allowNeutral = (banjoFlags & 32768) != 0;
++         if (level >= 2 && !hoist.run(this, false, true))
++            return false;
++      }
++   }
++   // banjo-nx (2026-10-18): after MemoryOpt, which makes the two loads of a word the shifts read one.
++   if (getTarget()->getChipset() >= NVISA_GM107_CHIPSET && (banjoFlags & 1)) {
++      RUN_PASS(2, PermuteOpt, run);
++      RUN_PASS(2, LocalCSE, run);  // the selector selects of one fetch's words, and their immediates
++   }
++   if (level >= 2 && (banjoFlags & 262144)) {  // port 163 (fnxf_xiii, 2026-10-22): after the last LocalCSE
++      Remat remat;
++      remat.alu = (banjoFlags & 524288) != 0;
++      for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
++         remat.run(reinterpret_cast<Function *>(fi.get()));
++      static const bool dump = getenv("UAM_PRESSURE_DUMP") != nullptr;  // once (the PC tool)
++      if (dump)
++         fprintf(stderr, "REMAT %u\n", remat.cloned);
++   }
+    RUN_PASS(0, DeadCodeElim, buryAll);
++   static const bool verify = getenv("UAM_VERIFY") != nullptr;  // port 163 (fnxf_xiii): the PC tool's checks
++   if (verify)
++      for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
++         banjoVerifySSA(reinterpret_cast<Function *>(fi.get()));
++   static const bool pdump = getenv("UAM_PRESSURE_DUMP") != nullptr;
++   if (pdump)
++      for (ArrayList::Iterator fi = allFuncs.iterator(); !fi.end(); fi.next())
++         banjoPressureDump(reinterpret_cast<Function *>(fi.get()));
+ 
+    return true;
+ }
+diff --git a/mesa-imported/codegen/nv50_ir_print.cpp b/mesa-imported/codegen/nv50_ir_print.cpp
+index 5dcbf3c..725504a 100644
+--- a/mesa-imported/codegen/nv50_ir_print.cpp
++++ b/mesa-imported/codegen/nv50_ir_print.cpp
+@@ -1,3 +1,4 @@
++#include <cstdio>
+ /*
+  * Copyright 2011 Christoph Bumiller
+  *
+@@ -25,6 +26,11 @@
+ 
+ #include <inttypes.h>
+ 
++// banjo-nx (2026-10-19): the printer writes to stderr (INFO is compiled out of release builds, and Mesa's logger goes to
++// the debugger on Windows); it
++// runs only with dbgFlags set (UAM_IR_DEBUG, tooling).
++#define PRINT_IR(...) fprintf(stderr, __VA_ARGS__)
++
+ namespace nv50_ir {
+ 
+ enum TextStyle
+@@ -735,7 +741,7 @@ void Instruction::print() const
+ 
+    buf[MIN2(pos, BUFSZ - 1)] = 0;
+ 
+-   INFO("%s (%u)\n", buf, encSize);
++   PRINT_IR("%s (%u)\n", buf, encSize);
+ }
+ 
+ class PrintPass : public Pass
+@@ -757,26 +763,26 @@ PrintPass::visit(Function *fn)
+ {
+    char str[16];
+ 
+-   INFO("\n%s:%i (", fn->getName(), fn->getLabel());
++   PRINT_IR("\n%s:%i (", fn->getName(), fn->getLabel());
+ 
+    if (!fn->outs.empty())
+-      INFO("out");
++      PRINT_IR("out");
+    for (std::deque<ValueRef>::iterator it = fn->outs.begin();
+         it != fn->outs.end();
+         ++it) {
+       it->get()->print(str, sizeof(str), typeOfSize(it->get()->reg.size));
+-      INFO(" %s", str);
++      PRINT_IR(" %s", str);
+    }
+ 
+    if (!fn->ins.empty())
+-      INFO("%s%sin", colour[TXT_DEFAULT], fn->outs.empty() ? "" : ", ");
++      PRINT_IR("%s%sin", colour[TXT_DEFAULT], fn->outs.empty() ? "" : ", ");
+    for (std::deque<ValueDef>::iterator it = fn->ins.begin();
+         it != fn->ins.end();
+         ++it) {
+       it->get()->print(str, sizeof(str), typeOfSize(it->get()->reg.size));
+-      INFO(" %s", str);
++      PRINT_IR(" %s", str);
+    }
+-   INFO("%s)\n", colour[TXT_DEFAULT]);
++   PRINT_IR("%s)\n", colour[TXT_DEFAULT]);
+ 
+    return true;
+ }
+@@ -785,25 +791,25 @@ bool
+ PrintPass::visit(BasicBlock *bb)
+ {
+ #if 0
+-   INFO("---\n");
++   PRINT_IR("---\n");
+    for (Graph::EdgeIterator ei = bb->cfg.incident(); !ei.end(); ei.next())
+-      INFO(" <- BB:%i (%s)\n",
++      PRINT_IR(" <- BB:%i (%s)\n",
+            BasicBlock::get(ei.getNode())->getId(),
+            ei.getEdge()->typeStr());
+ #endif
+-   INFO("BB:%i (%u instructions) - ", bb->getId(), bb->getInsnCount());
++   PRINT_IR("BB:%i (%u instructions) - ", bb->getId(), bb->getInsnCount());
+ 
+    if (bb->idom())
+-      INFO("idom = BB:%i, ", bb->idom()->getId());
++      PRINT_IR("idom = BB:%i, ", bb->idom()->getId());
+ 
+-   INFO("df = { ");
++   PRINT_IR("df = { ");
+    for (DLList::Iterator df = bb->getDF().iterator(); !df.end(); df.next())
+-      INFO("BB:%i ", BasicBlock::get(df)->getId());
++      PRINT_IR("BB:%i ", BasicBlock::get(df)->getId());
+ 
+-   INFO("}\n");
++   PRINT_IR("}\n");
+ 
+    for (Graph::EdgeIterator ei = bb->cfg.outgoing(); !ei.end(); ei.next())
+-      INFO(" -> BB:%i (%s)\n",
++      PRINT_IR(" -> BB:%i (%s)\n",
+            BasicBlock::get(ei.getNode())->getId(),
+            ei.getEdge()->typeStr());
+ 
+@@ -814,9 +820,9 @@ bool
+ PrintPass::visit(Instruction *insn)
+ {
+    if (omit_serial)
+-      INFO("     ");
++      PRINT_IR("     ");
+    else
+-      INFO("%3i: ", serial);
++      PRINT_IR("%3i: ", serial);
+    serial++;
+    insn->print();
+    return true;
+@@ -840,12 +846,12 @@ Program::print()
+ void
+ Function::printLiveIntervals() const
+ {
+-   INFO("printing live intervals ...\n");
++   PRINT_IR("printing live intervals ...\n");
+ 
+    for (ArrayList::Iterator it = allLValues.iterator(); !it.end(); it.next()) {
+       const Value *lval = Value::get(it)->asLValue();
+       if (lval && !lval->livei.isEmpty()) {
+-         INFO("livei(%%%i): ", lval->id);
++         PRINT_IR("livei(%%%i): ", lval->id);
+          lval->livei.print();
+       }
+    }
+diff --git a/mesa-imported/codegen/nv50_ir_target_gm107.cpp b/mesa-imported/codegen/nv50_ir_target_gm107.cpp
+index 50d0e80..6b05071 100644
+--- a/mesa-imported/codegen/nv50_ir_target_gm107.cpp
++++ b/mesa-imported/codegen/nv50_ir_target_gm107.cpp
+@@ -291,14 +291,16 @@ getDualIssueClass(const Instruction *insn)
+ bool
+ TargetGM107::canDualIssue(const Instruction *a, const Instruction *b) const
+ {
+-   if (!a->canCommuteDefDef(b) || !a->canCommuteDefSrc(b))
+-      return false;
+-
++   // Port 162 (from fnxf_xiii, its uam patch 10): the classes first (a table lookup), then the operand tests (loops
++   // over defs and sources): the same answer, without the operand work for the pairs the classes already rule out.
+    DualIssueClass ac = getDualIssueClass(a);
+    DualIssueClass bc = getDualIssueClass(b);
+ 
+    // Dual issue is allowed if the first instruction is ALU, and the second is not
+-   return ac == ALU && bc != ALU;
++   if (!(ac == ALU && bc != ALU))
++      return false;
++
++   return a->canCommuteDefDef(b) && a->canCommuteDefSrc(b);
+ }
+ 
+ // Return the number of stall counts needed to complete a single instruction.
+diff --git a/mesa-imported/codegen/nv50_ir_target_nvc0.cpp b/mesa-imported/codegen/nv50_ir_target_nvc0.cpp
+index 60134b4..55a3a28 100644
+--- a/mesa-imported/codegen/nv50_ir_target_nvc0.cpp
++++ b/mesa-imported/codegen/nv50_ir_target_nvc0.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ /*
+  * Copyright 2011 Christoph Bumiller
+  *
+@@ -22,6 +23,11 @@
+ 
+ #include "codegen/nv50_ir_target_nvc0.h"
+ 
++// banjo-nx (2026-10-19): the per-thread GPR cap of the compile in progress (0: none).
++static thread_local int g_banjoGprCap = 0;
++extern "C" int nv50_ir_banjo_gpr_cap() { return g_banjoGprCap; }
++extern "C" void nv50_ir_set_banjo_gpr_cap(int cap) { g_banjoGprCap = cap; }
++
+ namespace nv50_ir {
+ 
+ Target *getTargetNVC0(unsigned int chipset)
+@@ -269,7 +275,14 @@ TargetNVC0::getFileSize(DataFile file) const
+    const unsigned int smregs = (chipset >= NVISA_GK104_CHIPSET) ? 65536 : 32768;
+    switch (file) {
+    case FILE_NULL:          return 0;
+-   case FILE_GPR:           return MIN2(gprs, smregs / threads);
++   case FILE_GPR: {
++      // banjo-nx (2026-10-19): a cap on the GPR file for this thread's compile (nv50_ir_set_banjo_gpr_cap: constant
++      // 910 of the deko3d GLSL, banjo_deko3d_gpr32), else UAM_BANJO_MAX_GPR (the PC tool's occupancy tests).
++      static const int env_cap = [] { const char *e = getenv("UAM_BANJO_MAX_GPR"); return e ? atoi(e) : 0; }();
++      const int cap = nv50_ir_banjo_gpr_cap() > 0 ? nv50_ir_banjo_gpr_cap() : env_cap;
++      const unsigned int n = MIN2(gprs, smregs / threads);
++      return cap > 0 ? MIN2(n, unsigned(cap)) : n;
++   }
+    case FILE_PREDICATE:     return 7;
+    case FILE_FLAGS:         return 1;
+    case FILE_ADDRESS:       return 0;
+diff --git a/mesa-imported/codegen/nv50_ir_util.h b/mesa-imported/codegen/nv50_ir_util.h
+index d6d5da7..0f9433f 100644
+--- a/mesa-imported/codegen/nv50_ir_util.h
++++ b/mesa-imported/codegen/nv50_ir_util.h
+@@ -28,6 +28,7 @@
+ #include <stdio.h>
+ #include <memory>
+ #include <map>
++#include "uam_log.h" // SwitchWakerHD patch 4
+ 
+ #ifndef NDEBUG
+ # include <typeinfo>
+@@ -36,7 +37,8 @@
+ #include "util/u_inlines.h"
+ #include "util/u_memory.h"
+ 
+-#define ERROR(args...) debug_printf("ERROR: " args)
++// SwitchWakerHD patch 3: errors reach the log callback in release builds too (debug_printf is DEBUG-only)
++#define ERROR(args...) _debug_printf("ERROR: " args)
+ #define WARN(args...) debug_printf("WARNING: " args)
+ #define INFO(args...) debug_printf(args)
+ 
+@@ -46,11 +48,8 @@
+          debug_printf(args);             \
+    } while(0)
+ 
+-#define FATAL(args...)          \
+-   do {                         \
+-      fprintf(stderr, args);    \
+-      abort();                  \
+-   } while(0)
++// SwitchWakerHD patch 4: fail the compile, not the process
++#define FATAL(args...) uam_fatal(args)
+ 
+ 
+ #define NV50_IR_FUNC_ALLOC_OBJ_DEF(obj, f, args...)               \
+diff --git a/mesa-imported/glsl/glcpp/glcpp-lex.l b/mesa-imported/glsl/glcpp/glcpp-lex.l
+index 9838bb4..85f737e 100644
+--- a/mesa-imported/glsl/glcpp/glcpp-lex.l
++++ b/mesa-imported/glsl/glcpp/glcpp-lex.l
+@@ -28,6 +28,8 @@
+ 
+ #include "glsl/glcpp/glcpp.h" // fincs-edit
+ #include "glsl/glcpp/glcpp-parse.h" // fincs-edit
++#include "uam_log.h" // SwitchWakerHD patch 4: flex fails the compile, not the process
++#define YY_FATAL_ERROR(msg) uam_fatal("flex: %s\n", msg)
+ 
+ /* Flex annoyingly generates some functions without making them
+  * static. Let's declare them here. */
+diff --git a/mesa-imported/glsl/glsl_lexer.ll b/mesa-imported/glsl/glsl_lexer.ll
+index 205cc6c..d225b64 100644
+--- a/mesa-imported/glsl/glsl_lexer.ll
++++ b/mesa-imported/glsl/glsl_lexer.ll
+@@ -28,6 +28,8 @@
+ #include "glsl/ast.h" // fincs-edit
+ #include "glsl/glsl_parser_extras.h" // fincs-edit
+ #include "glsl/glsl_parser.h" // fincs-edit
++#include "uam_log.h" // SwitchWakerHD patch 4: flex fails the compile, not the process
++#define YY_FATAL_ERROR(msg) uam_fatal("flex: %s\n", msg)
+ 
+ static int classify_identifier(struct _mesa_glsl_parse_state *, const char *,
+ 			       unsigned name_len, YYSTYPE *output);
+diff --git a/mesa-imported/glsl/linker.cpp b/mesa-imported/glsl/linker.cpp
+index 116f605..531e158 100644
+--- a/mesa-imported/glsl/linker.cpp
++++ b/mesa-imported/glsl/linker.cpp
+@@ -64,6 +64,7 @@
+  * \author Ian Romanick <ian.d.romanick@intel.com>
+  */
+ 
++#include "uam_log.h" // SwitchWakerHD patch 3
+ #include <ctype.h>
+ #include "util/strndup.h"
+ #include "glsl_symbol_table.h"
+@@ -4263,7 +4264,7 @@ is_top_level_shader_storage_block_member(const char* name,
+    int name_length = strlen(interface_name) + 1 + strlen(field_name) + 1;
+    char *full_instanced_name = (char *) calloc(name_length, sizeof(char));
+    if (!full_instanced_name) {
+-      fprintf(stderr, "%s: Cannot allocate space for name\n", __func__);
++      uam_logf("%s: Cannot allocate space for name\n", __func__); // SwitchWakerHD patch 3
+       return false;
+    }
+ 
+diff --git a/mesa-imported/glsl/lower_mat_op_to_vec.cpp b/mesa-imported/glsl/lower_mat_op_to_vec.cpp
+index 88c5d66..b0469e4 100644
+--- a/mesa-imported/glsl/lower_mat_op_to_vec.cpp
++++ b/mesa-imported/glsl/lower_mat_op_to_vec.cpp
+@@ -32,6 +32,7 @@
+  */
+ 
+ #include "ir.h"
++#include "uam_log.h" // SwitchWakerHD patch 4
+ #include "ir_expression_flattening.h"
+ #include "compiler/glsl_types.h"
+ 
+@@ -427,9 +428,9 @@ ir_mat_op_to_vec_visitor::visit_leave(ir_assignment *orig_assign)
+       break;
+ 
+    default:
+-      printf("FINISHME: Handle matrix operation for %s\n",
+-	     ir_expression_operation_strings[orig_expr->operation]);
+-      abort();
++      // SwitchWakerHD patch 4: fail the compile, not the process
++      uam_fatal("FINISHME: Handle matrix operation for %s\n",
++                ir_expression_operation_strings[orig_expr->operation]);
+    }
+    orig_assign->remove();
+    this->made_progress = true;
+diff --git a/mesa-imported/glsl/standalone_scaffolding.cpp b/mesa-imported/glsl/standalone_scaffolding.cpp
+index 8a5c844..a8c7cc6 100644
+--- a/mesa-imported/glsl/standalone_scaffolding.cpp
++++ b/mesa-imported/glsl/standalone_scaffolding.cpp
+@@ -35,6 +35,7 @@
+ #include "util/ralloc.h"
+ #include "util/strtod.h"
+ #include "main/mtypes.h"
++#include "uam_log.h" // SwitchWakerHD patch 3
+ 
+ void
+ _mesa_warning(struct gl_context *ctx, const char *fmt, ...)
+@@ -44,12 +45,10 @@ _mesa_warning(struct gl_context *ctx, const char *fmt, ...)
+ 
+     va_start(vargs, fmt);
+ 
+-    /* This output is not thread-safe, but that's good enough for the
+-     * standalone compiler.
+-     */
+-    fprintf(stderr, "Mesa warning: ");
+-    vfprintf(stderr, fmt, vargs);
+-    fprintf(stderr, "\n");
++    /* SwitchWakerHD patch 3: one message to the log callback */
++    char msg[1024];
++    vsnprintf(msg, sizeof(msg), fmt, vargs);
++    uam_logf("Mesa warning: %s\n", msg);
+ 
+     va_end(vargs);
+ }
+@@ -58,7 +57,7 @@ _mesa_warning(struct gl_context *ctx, const char *fmt, ...)
+ void
+ _mesa_error_no_memory(const char *caller)
+ {
+-    fprintf(stderr, "Mesa error: out of memory in %s\n", caller);
++    uam_logf("Mesa error: out of memory in %s\n", caller); // SwitchWakerHD patch 3
+ }
+ 
+ void
+diff --git a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
+index 8ee1094..bb5ae72 100644
+--- a/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
++++ b/mesa-imported/state_tracker/st_glsl_to_tgsi.cpp
+@@ -31,6 +31,7 @@
+  */
+ 
+ #include "st_glsl_to_tgsi.h"
++#include "uam_log.h" // SwitchWakerHD patch 4
+ 
+ #include "glsl/glsl_parser_extras.h" // fincs-edit
+ #include "glsl/ir_optimization.h" // fincs-edit
+@@ -1487,10 +1488,9 @@ glsl_to_tgsi_visitor::visit(ir_expression *ir)
+       this->result.file = PROGRAM_UNDEFINED;
+       ir->operands[operand]->accept(this);
+       if (this->result.file == PROGRAM_UNDEFINED) {
+-         printf("Failed to get tree for expression operand:\n");
+-         ir->operands[operand]->print();
+-         printf("\n");
+-         exit(1);
++         // SwitchWakerHD patch 4: fail the compile, not the process
++         uam_fatal("Failed to get tree for expression operand (%s)\n",
++                   ir_expression_operation_strings[ir->operation]);
+       }
+       op[operand] = this->result;
+ 
+@@ -2732,8 +2732,8 @@ glsl_to_tgsi_visitor::visit(ir_dereference_variable *ir)
+       }
+ 
+       if (!entry) {
+-         printf("Failed to make storage for %s\n", var->name);
+-         exit(1);
++         // SwitchWakerHD patch 4: fail the compile, not the process
++         uam_fatal("Failed to make storage for %s\n", var->name);
+       }
+    }
+ 
+diff --git a/source/compiler_iface.cpp b/source/compiler_iface.cpp
+index 7ce5809..b93dec9 100644
+--- a/source/compiler_iface.cpp
++++ b/source/compiler_iface.cpp
+@@ -1,4 +1,7 @@
++#include <cstring>
++#include <cstdlib>
+ #include "compiler_iface.h"
++#include "uam_log.h"
+ 
+ namespace
+ {
+@@ -26,6 +29,20 @@ namespace
+ 		long pos = ftell(f);
+ 		FileWritePadding(f, Align256(pos) - pos);
+ 	}
++
++	// WriteDksh's counterparts of fwrite and FileAlign256 (padding is zero bytes, as above)
++	void VecWrite(std::vector<uint8_t>& v, const void* p, size_t n)
++	{
++		const uint8_t* b = static_cast<const uint8_t*>(p);
++		v.insert(v.end(), b, b + n);
++	}
++
++	void VecAlign256(std::vector<uint8_t>& v)
++	{
++		v.resize(Align256(v.size()), 0);
++	}
++
++	bool s_frontendResident = false;
+ }
+ 
+ /* NOTE: Using a[0x270] in FP may cause an error even if we're using less than
+@@ -258,6 +275,12 @@ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
+ 	m_info.bin.sourceRep = PIPE_SHADER_IR_TGSI;
+ 
+ 	m_info.optLevel = optLevel;
++	// banjo-nx (2026-10-19): UAM_IR_DEBUG=1 prints the final nv50 IR (NV50_IR_DEBUG_BASIC); tooling only.
++	if (const char* dbg = getenv("UAM_IR_DEBUG"))
++	{
++		m_info.dbgFlags = (uint8_t)strtoul(dbg, nullptr, 0);
++		fprintf(stderr, "uam: IR debug flags %u\n", (unsigned)m_info.dbgFlags);
++	}
+ 
+ 	m_info.io.auxCBSlot      = 17;            // Driver constbuf c[0x0]. Note that codegen was modified to transform constbuf ids like such: final_id = (raw_id + 1) % 18
+ 	m_info.io.drawInfoBase   = 0x000;         // This is used for gl_BaseVertex, gl_BaseInstance and gl_DrawID (in that order)
+@@ -283,13 +306,45 @@ DekoCompiler::DekoCompiler(pipeline_stage stage, int optLevel) :
+ 
+ DekoCompiler::~DekoCompiler()
+ {
++	// Port 162 (from fnxf_xiii, its uam patch 11): what nv50_ir_generate_code allocated for the result (nouveau frees
++	// these in nvc0_program_destroy): the code, its relocations and fixups, the symbol table. Leaked by every compile
++	// before (fnxf_xiii: ~22 KB for a pixel shader's four back-end runs); each compiler object runs the back end once
++	// (Compile or CompileTgsiOf), and RetrieveAndPadCode copies the code into m_code.
++	free(m_info.bin.code);
++	free(m_info.bin.relocData);
++	free(m_info.bin.fixupData);
++	free(m_info.bin.syms);
+ 	if (m_glsl)
+ 		glsl_program_free(m_glsl);
+ 
+-	glsl_frontend_exit();
++	if (!s_frontendResident)
++		glsl_frontend_exit();
+ }
+ 
++void DekoCompiler::SetFrontendResident(bool resident)
++{
++	s_frontendResident = resident;
++}
++
++// SwitchWakerHD patch 4: a uam_fatal() anywhere below (Mesa, nv50_ir, flex) lands here and fails this
++// compile instead of exiting the process; what the aborted compile had allocated is leaked
+ bool DekoCompiler::CompileGlsl(const char* glsl)
++{
++	jmp_buf fatal;
++	jmp_buf* const outer = uam_fatal_jmp;
++	if (setjmp(fatal))
++	{
++		uam_fatal_jmp = outer;
++		uam_logf("error: compile aborted by the fatal error above\n");
++		return false;
++	}
++	uam_fatal_jmp = &fatal;
++	const bool ok = CompileGlslUnguarded(glsl);
++	uam_fatal_jmp = outer;
++	return ok;
++}
++
++bool DekoCompiler::CompileGlslUnguarded(const char* glsl)
+ {
+ 	m_glsl = glsl_program_create(glsl, m_stage);
+ 	if (!m_glsl) return false;
+@@ -301,14 +356,14 @@ bool DekoCompiler::CompileGlsl(const char* glsl)
+ 	int ret = nv50_ir_generate_code(&m_info);
+ 	if (ret < 0)
+ 	{
+-		fprintf(stderr, "Error compiling program: %d\n", ret);
++		uam_logf("Error compiling program: %d\n", ret);
+ 		return false;
+ 	}
+ 
+ 	if (m_info.io.fp64_rcprsq)
+-		fprintf(stderr, "warning: program uses 64-bit floating point reciprocal/square root, for which only a rough approximation with 20 bits of mantissa is supported by hardware\n");
++		uam_logf("warning: program uses 64-bit floating point reciprocal/square root, for which only a rough approximation with 20 bits of mantissa is supported by hardware\n");
+ 	if (m_info.io.int_divmod)
+-		fprintf(stderr, "warning: program uses non-constant integer division/modulo, which is unsupported by hardware; floating point emulation with resulting loss of precision has been applied\n");
++		uam_logf("warning: program uses non-constant integer division/modulo, which is unsupported by hardware; floating point emulation with resulting loss of precision has been applied\n");
+ 
+ 	m_data = glsl_program_get_constant_buffer(m_glsl, m_dataSize);
+ 	RetrieveAndPadCode();
+@@ -622,6 +677,117 @@ void DekoCompiler::GenerateHeaders()
+ 	}
+ }
+ 
++extern "C" unsigned nv50_ir_get_banjo_flags();
++extern "C" void nv50_ir_set_banjo_flags(unsigned flags);
++
++extern "C" void nv50_ir_set_banjo_gpr_cap(int cap);
++
++std::unique_ptr<DekoCompiler> DekoCompiler::CompileBest(pipeline_stage stage, const char* glsl, int optLevel)
++{
++	// banjo-nx (2026-10-19, banjo_deko3d_gpr32): a variant with constant 910 = 1 (plume writes its define ahead of the
++	// text) is compiled with 32 GPRs at most: every warp slot of the SM, spilling what does not fit.
++	struct Cap {
++		explicit Cap(const char* text) { nv50_ir_set_banjo_gpr_cap(strstr(text, "SPIRV_CROSS_CONSTANT_ID_910 1u") ? 32 : 0); }
++		~Cap() { nv50_ir_set_banjo_gpr_cap(0); }
++	} cap(glsl);
++	std::unique_ptr<DekoCompiler> best(new DekoCompiler(stage, optLevel));
++	if (!best->CompileGlsl(glsl))
++		return nullptr;
++	const unsigned flags = nv50_ir_get_banjo_flags();
++	if (stage != pipeline_stage_fragment || !(flags & 16))
++		return TryRescue(std::move(best), stage, optLevel, flags, glsl);  // port 163 (nothing without flag 2048)
++	static const unsigned drops[] = { 8, 32, 40, 512 };
++	for (unsigned drop : drops)
++	{
++		if ((flags & drop) != drop)
++			continue;
++		nv50_ir_set_banjo_flags(flags & ~drop);
++		std::unique_ptr<DekoCompiler> alt(new DekoCompiler(stage, optLevel));
++		const bool ok = alt->CompileTgsiOf(*best);
++		nv50_ir_set_banjo_flags(flags);
++		if (!ok)
++			continue;
++		const uint32_t bb = (best->m_dkph.num_gprs + 7) / 8, ba = (alt->m_dkph.num_gprs + 7) / 8;
++		// without the clustering only for a step of registers fewer (its few moves more or less are not the point)
++		if (ba < bb || (drop != 512 && ba == bb && alt->m_codeSize < best->m_codeSize))
++		{
++			alt->TakeGlslProgram(*best);
++			best = std::move(alt);
++		}
++	}
++	return TryRescue(std::move(best), stage, optLevel, flags, glsl);  // port 163 (nothing without flag 2048)
++}
++
++// Port 163 (from fnxf_xiii, its note of 2026-10-22): a shader above 56 registers (Maxwell gives a warp registers in
++// steps of 8: 64 registers hold 32 warps on an SM, 56 hold 36) is compiled again with the register-saving passes that
++// cost instructions (rematerialisation, 262144 and 524288; texture fetches sunk to their use, 4096 and 131072; the
++// global sink, 65536), then with the hoist in place of the neutral sinks (16384 and 32768 without 8192); the one with
++// the fewest registers in steps of 8 is kept (then the smaller code). fnxf_xiii measured: the 34 pixel shaders above
++// 64 all at 64 or fewer (69.0 registers on average to 57.8); of the 560 at 57-64, 470 at 56 or fewer (code +4%). Only
++// with the pressure passes on (2048), not for a variant capped at 32 registers (constant 910).
++std::unique_ptr<DekoCompiler> DekoCompiler::TryRescue(std::unique_ptr<DekoCompiler> best, pipeline_stage stage,
++	int optLevel, unsigned flags, const char* glsl)
++{
++	if (!best || !(flags & 2048) || best->m_dkph.num_gprs <= 56 || strstr(glsl, "SPIRV_CROSS_CONSTANT_ID_910 1u"))
++		return best;
++	static const unsigned add = 2048u | 4096u | 65536u | 131072u | 262144u | 524288u;
++	const unsigned sets[2] = {
++		(flags | add) & ~16u,
++		(flags | add | 16384u | 32768u) & ~(16u | 8192u),
++	};
++	for (unsigned set : sets)
++	{
++		if (best->m_dkph.num_gprs <= 56)
++			break;
++		nv50_ir_set_banjo_flags(set);
++		std::unique_ptr<DekoCompiler> alt(new DekoCompiler(stage, optLevel));
++		const bool ok = alt->CompileTgsiOf(*best);
++		nv50_ir_set_banjo_flags(flags);
++		if (!ok)
++			continue;
++		const uint32_t bb = (best->m_dkph.num_gprs + 7) / 8, ba = (alt->m_dkph.num_gprs + 7) / 8;
++		if (ba < bb || (ba == bb && alt->m_codeSize < best->m_codeSize))
++		{
++			alt->TakeGlslProgram(*best);
++			best = std::move(alt);
++		}
++	}
++	return best;
++}
++
++bool DekoCompiler::CompileTgsiOf(const DekoCompiler& other)
++{
++	jmp_buf fatal;
++	jmp_buf* const outer = uam_fatal_jmp;
++	if (setjmp(fatal))
++	{
++		uam_fatal_jmp = outer;
++		uam_logf("error: compile aborted by the fatal error above\n");
++		return false;
++	}
++	uam_fatal_jmp = &fatal;
++	const bool ok = CompileTgsiOfUnguarded(other);
++	uam_fatal_jmp = outer;
++	return ok;
++}
++
++bool DekoCompiler::CompileTgsiOfUnguarded(const DekoCompiler& other)
++{
++	if (!other.m_glsl || !other.m_tgsi)
++		return false;
++	m_tgsi = other.m_tgsi;
++	m_tgsiNumTokens = other.m_tgsiNumTokens;
++	m_info.bin.source = m_tgsi;
++	m_info.bin.smemSize = glsl_program_compute_get_shared_size(other.m_glsl);
++	m_info.driverPriv = other.m_glsl;
++	if (nv50_ir_generate_code(&m_info) < 0)
++		return false;
++	m_data = glsl_program_get_constant_buffer(other.m_glsl, m_dataSize);
++	RetrieveAndPadCode();
++	GenerateHeaders();
++	return true;
++}
++
+ void DekoCompiler::OutputDksh(const char* dkshFile)
+ {
+ 	DkshHeader hdr = {};
+@@ -659,6 +825,39 @@ void DekoCompiler::OutputDksh(const char* dkshFile)
+ 	}
+ }
+ 
++void DekoCompiler::WriteDksh(std::vector<uint8_t>& out) const
++{
++	DkshHeader hdr = {};
++	hdr.magic        = DKSH_MAGIC;
++	hdr.header_sz    = sizeof(DkshHeader);
++	hdr.control_sz   = Align256(sizeof(DkshHeader) + sizeof(DkshProgramHeader));
++	hdr.code_sz      = Align256((m_stage != pipeline_stage_compute ? 0x80 : 0x00) + m_codeSize) + Align256(m_dataSize);
++	hdr.programs_off = sizeof(DkshHeader);
++	hdr.num_programs = 1;
++
++	out.clear();
++	out.reserve(hdr.control_sz + hdr.code_sz);
++	VecWrite(out, &hdr, sizeof(hdr));
++	VecWrite(out, &m_dkph, sizeof(m_dkph));
++	VecAlign256(out);
++
++	if (m_stage != pipeline_stage_compute)
++	{
++		static const char s_padding[s_shaderStartOffset] = "lol nvidia why did you make us waste space here";
++		VecWrite(out, s_padding, sizeof(s_padding));
++		VecWrite(out, &m_nvsh, sizeof(m_nvsh));
++	}
++
++	VecWrite(out, m_code, m_codeSize);
++	VecAlign256(out);
++
++	if (m_dataSize)
++	{
++		VecWrite(out, m_data, m_dataSize);
++		VecAlign256(out);
++	}
++}
++
+ void DekoCompiler::OutputRawCode(const char* rawFile)
+ {
+ 	FILE* f = fopen(rawFile, "wb");
+diff --git a/source/compiler_iface.h b/source/compiler_iface.h
+index 63e1042..fd2669c 100644
+--- a/source/compiler_iface.h
++++ b/source/compiler_iface.h
+@@ -1,8 +1,10 @@
+ #pragma once
++#include <memory>
+ 
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <vector>
+ 
+ #include "tgsi/tgsi_text.h"
+ #include "tgsi/tgsi_dump.h"
+@@ -32,6 +34,8 @@ class DekoCompiler
+ 
+ 	void RetrieveAndPadCode();
+ 	void GenerateHeaders();
++	bool CompileGlslUnguarded(const char* glsl);
++	bool CompileTgsiOfUnguarded(const DekoCompiler& other);
+ 
+ public:
+ 	DekoCompiler(pipeline_stage stage, int optLevel = 3);
+@@ -39,6 +43,27 @@ public:
+ 
+ 	bool CompileGlsl(const char* glsl);
+ 	void OutputDksh(const char* dkshFile);
++	void WriteDksh(std::vector<uint8_t>& out) const; // SwitchWakerHD patch 2: OutputDksh's bytes, in memory
++
++	// SwitchWakerHD patch 5: true keeps Mesa's built-in functions and type tables between compilers
++	// (built once, on the first compile) instead of releasing them in every destructor
++	static void SetFrontendResident(bool resident);
++
++	// banjo-nx (2026-10-18): compiles the GLSL; for a fragment shader with banjo flag 16 (choose), also without
++	// flag 8 (the input interpolation cache), without 32 (value numbering over the dominator tree), without both and
++	// without 512 (texture fetches clustered) (the codegen again from the same TGSI), and keeps the best: fewer GPRs
++	// in steps of 8 (the per-thread allocation unit, which sets how many warps an SM holds), then less code. nullptr
++	// when it does not compile.
++	static std::unique_ptr<DekoCompiler> CompileBest(pipeline_stage stage, const char* glsl, int optLevel = 3);
++	// Port 163 (from fnxf_xiii): with the pressure passes (banjo flag 2048), a shader above 56 registers compiled again
++	// with the register-saving passes that cost instructions; the one with the fewest register steps kept.
++	static std::unique_ptr<DekoCompiler> TryRescue(std::unique_ptr<DekoCompiler> best, pipeline_stage stage,
++		int optLevel, unsigned flags, const char* glsl);
++
++	// banjo-nx (2026-10-18): the codegen of another compiler's TGSI (its GLSL program must outlive this one, or be
++	// handed over: TakeGlslProgram).
++	bool CompileTgsiOf(const DekoCompiler& other);
++	void TakeGlslProgram(DekoCompiler& other) { m_glsl = other.m_glsl; other.m_glsl = nullptr; }
+ 	void OutputRawCode(const char* rawFile);
+ 	void OutputTgsi(const char* tgsiFile);
+ };
+diff --git a/source/glsl_frontend.cpp b/source/glsl_frontend.cpp
+index 5e940ca..734c856 100644
+--- a/source/glsl_frontend.cpp
++++ b/source/glsl_frontend.cpp
+@@ -16,6 +16,7 @@
+ #include "glsl/opt_add_neg_to_sub.h"
+ #include "main/mtypes.h"
+ #include "program/program.h"
++#include "program/prog_parameter.h"  // port 162: _mesa_free_parameter_list
+ #include "state_tracker/st_glsl_to_tgsi.h"
+ #include "tgsi/tgsi_from_mesa.h"
+ #include "glsl/ir_uniform.h"
+@@ -27,6 +28,7 @@ extern "C"
+ }
+ 
+ #include "glsl_frontend.h"
++#include "uam_log.h"
+ 
+ class dead_variable_visitor : public ir_hierarchical_visitor {
+ public:
+@@ -113,7 +115,16 @@ struct gl_program_with_tgsi : public gl_program
+ static void
+ destroy_gl_program_with_tgsi(void* p)
+ {
+-	gl_program_with_tgsi::from_ptr(p)->cleanup();
++	gl_program_with_tgsi* prog = gl_program_with_tgsi::from_ptr(p);
++	prog->cleanup();
++	// Port 162 (from fnxf_xiii, its uam patch 11): the program's parameter list (st_link_shader; Mesa's
++	// _mesa_delete_program frees it), ~1.7 KB a compile, leaked before. Here, when the program itself goes: cleanup()
++	// also runs while it is still in use.
++	if (prog->Parameters)
++	{
++		_mesa_free_parameter_list(prog->Parameters);
++		prog->Parameters = NULL;
++	}
+ }
+ 
+ static void
+@@ -143,7 +154,7 @@ new_program(UNUSED struct gl_context *ctx, GLenum target,
+ 		return prog;
+ 	}
+ 	default:
+-		printf("bad target in new_program\n");
++		uam_logf("bad target in new_program\n");
+ 		return NULL;
+ 	}
+ }
+@@ -403,9 +414,9 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 	_mesa_glsl_compile_shader(&gl_ctx, shader, false, false, true);
+ 	if (shader->CompileStatus != COMPILE_SUCCESS)
+ 	{
+-		fprintf(stderr, "Shader failed to compile.\n");
++		uam_logf("Shader failed to compile.\n");
+ 		if (shader->InfoLog && shader->InfoLog[0])
+-			fprintf(stderr, "%s\n", shader->InfoLog);
++			uam_logf("%s\n", shader->InfoLog);
+ 		goto _fail;
+ 	}
+ 	_mesa_clear_shader_program_data(&gl_ctx, prg);
+@@ -414,9 +425,9 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 	link_shaders(&gl_ctx, prg);
+ 	if (prg->data->LinkStatus != LINKING_SUCCESS)
+ 	{
+-		fprintf(stderr, "Shader failed to link.\n");
++		uam_logf("Shader failed to link.\n");
+ 		if (prg->data->InfoLog && prg->data->InfoLog[0])
+-			fprintf(stderr, "%s\n", prg->data->InfoLog);
++			uam_logf("%s\n", prg->data->InfoLog);
+ 		goto _fail;
+ 	}
+ 	else
+@@ -437,18 +448,18 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 		// Do the TGSI conversion
+ 		if (!st_link_shader(&gl_ctx, prg))
+ 		{
+-			fprintf(stderr, "st_link_shader failed\n");
++			uam_logf("st_link_shader failed\n");
+ 			goto _fail;
+ 		}
+ 
+ 		// Force OriginUpperLeft
+ 		if (linked_shader->Program->OriginUpperLeft)
+-			fprintf(stderr, "warning: origin_upper_left has no effect\n");
++			uam_logf("warning: origin_upper_left has no effect\n");
+ 		linked_shader->Program->OriginUpperLeft = GL_TRUE;
+ 
+ 		// Check for PixelCenterInteger (unsupported)
+ 		if (linked_shader->Program->PixelCenterInteger == GL_TRUE) {
+-			fprintf(stderr, "error: pixel_center_integer is not supported\n");
++			uam_logf("error: pixel_center_integer is not supported\n");
+ 			goto _fail;
+ 		}
+ 
+@@ -476,13 +487,13 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 				rc = tgsi_translate_compute(&gl_ctx, linked_shader->Program);
+ 				break;
+ 			default:
+-				fprintf(stderr, "Unsupported stage\n");
++				uam_logf("Unsupported stage\n");
+ 				goto _fail;
+ 		}
+ 
+ 		if (!rc)
+ 		{
+-			fprintf(stderr, "Translation failed\n");
++			uam_logf("Translation failed\n");
+ 			goto _fail;
+ 		}
+ 
+@@ -501,7 +512,7 @@ glsl_program glsl_program_create(const char* source, pipeline_stage stage)
+ 			if (location != last_location)
+ 			{
+ 				last_location = location;
+-				fprintf(stderr, "error: uniform '%s' in driver constbuf (c[0x1][0x%03x]) not supported\n",
++				uam_logf("error: uniform '%s' in driver constbuf (c[0x1][0x%03x]) not supported\n",
+ 					p->Name,
+ 					// "(type=%d dim=%ux%u size=%u)"
+ 					//storage->type->base_type,
+@@ -579,10 +590,16 @@ unsigned glsl_program_compute_get_shared_size(glsl_program prg)
+ void glsl_program_free(glsl_program prg)
+ {
+ 	for (unsigned i = 0; i < MESA_SHADER_STAGES; i++) {
+-		if (prg->_LinkedShaders[i])
++		if (prg->_LinkedShaders[i]) {
+ 			ralloc_free(prg->_LinkedShaders[i]->Program);
++			// Port 162 (from fnxf_xiii, its uam patch 11): the linked shader itself (rzalloc(NULL) in
++			// link_intrastage_shaders, not a child of the program or of prg): its IR, ~23 KB a compile, leaked before.
++			ralloc_free(prg->_LinkedShaders[i]);
++			prg->_LinkedShaders[i] = nullptr;
++		}
+ 	}
+ 
++	delete prg->UniformHash;  // port 162 (from fnxf_xiii, its uam patch 11): link_assign_uniform_locations' map, leaked before
+ 	delete prg->AttributeBindings;
+ 	delete prg->FragDataBindings;
+ 	delete prg->FragDataIndexBindings;
+diff --git a/source/main.cpp b/source/main.cpp
+index 146e065..52dad28 100644
+--- a/source/main.cpp
++++ b/source/main.cpp
+@@ -16,10 +16,16 @@ static int usage(const char* prog)
+ 	return EXIT_FAILURE;
+ }
+ 
++extern "C" void nv50_ir_set_banjo_flags(unsigned flags);
++
+ int main(int argc, char* argv[])
+ {
+ 	const char *inFile = nullptr, *outFile = nullptr, *rawFile = nullptr, *tgsiFile = nullptr, *stageName = nullptr;
+ 
++	// banjo-nx (2026-10-18): banjo-nx's codegen passes (uam_api.h setBanjoFlags), 31 by default
++	if (const char* flags = getenv("UAM_BANJO_FLAGS"))
++		nv50_ir_set_banjo_flags((unsigned)strtoul(flags, nullptr, 0));
++
+ 	static struct option long_options[] =
+ 	{
+ 		{ "out",     required_argument, NULL, 'o' },
+@@ -94,21 +100,21 @@ int main(int argc, char* argv[])
+ 	fclose(fin);
+ 	glsl_source[fsize] = 0;
+ 
+-	DekoCompiler compiler{stage};
+-	bool rc = compiler.CompileGlsl(glsl_source);
++	// banjo-nx (2026-10-18): CompileBest, the same choice as the console's (uam_api)
++	std::unique_ptr<DekoCompiler> compiler = DekoCompiler::CompileBest(stage, glsl_source);
+ 	delete[] glsl_source;
+ 
+-	if (!rc)
++	if (!compiler)
+ 		return EXIT_FAILURE;
+ 
+ 	if (outFile)
+-		compiler.OutputDksh(outFile);
++		compiler->OutputDksh(outFile);
+ 
+ 	if (rawFile)
+-		compiler.OutputRawCode(rawFile);
++		compiler->OutputRawCode(rawFile);
+ 
+ 	if (tgsiFile)
+-		compiler.OutputTgsi(tgsiFile);
++		compiler->OutputTgsi(tgsiFile);
+ 
+ 	return EXIT_SUCCESS;
+ }
+diff --git a/source/mini-os.c b/source/mini-os.c
+index b5293f8..7196cbb 100644
+--- a/source/mini-os.c
++++ b/source/mini-os.c
+@@ -1,10 +1,51 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include "util/os_misc.h"
++#include "uam_log.h"
++
++// SwitchWakerHD patches 3 and 4: the log callback and the fatal-error jump (see uam_log.h)
++static uam_log_fn s_log_fn;
++static void* s_log_user;
++jmp_buf* uam_fatal_jmp;
++
++void uam_set_log_callback(uam_log_fn fn, void* user)
++{
++	s_log_fn = fn;
++	s_log_user = user;
++}
++
++void uam_vlogf(const char* fmt, va_list ap)
++{
++	char buf[4096];
++	vsnprintf(buf, sizeof(buf), fmt, ap);
++	if (s_log_fn)
++		s_log_fn(buf, s_log_user);
++	else
++		fputs(buf, stderr);
++}
++
++void uam_logf(const char* fmt, ...)
++{
++	va_list ap;
++	va_start(ap, fmt);
++	uam_vlogf(fmt, ap);
++	va_end(ap);
++}
++
++void uam_fatal(const char* fmt, ...)
++{
++	va_list ap;
++	va_start(ap, fmt);
++	uam_vlogf(fmt, ap);
++	va_end(ap);
++	if (uam_fatal_jmp)
++		longjmp(*uam_fatal_jmp, 1);
++	abort();
++}
+ 
+ void os_log_message(const char *message)
+ {
+-	fputs(message, stderr);
++	uam_logf("%s", message);
+ }
+ 
+ const char* os_get_option(const char *name)
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+new file mode 100644
+index 0000000..05a6e4e
+--- /dev/null
++++ b/CMakeLists.txt
+@@ -0,0 +1,85 @@
++# uam 1.1.0 (devkitPro's deko3d shader compiler: Mesa's GLSL frontend + nouveau's nv50_ir) without meson:
++# the static library 'uamlib' (compiler core + uam_api.h) for the desktop/headless builds and the Switch.
++# Mirrors meson.build and its subdir()s; the bison/flex/mako outputs are committed in generated/
++# (tools/generate.sh). Our patches: PATCHES.md.
++# Used from the main project (add_subdirectory) or on its own (cmake -S runtime/third_party/uam):
++#   WWHD_UAM_TEST=ON  also builds uam_dksh_test (compares DKSH bytes with reference .dksh files)
++#   the 'uam' command line tool (target uam_tool) is defined on desktop builds, built only on request
++cmake_minimum_required(VERSION 3.20)
++if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
++  project(uam C CXX)
++  if(NOT CMAKE_BUILD_TYPE)
++    set(CMAKE_BUILD_TYPE Release)
++  endif()
++endif()
++
++set(UAM_DIR ${CMAKE_CURRENT_SOURCE_DIR})
++set(UAM_MESA ${UAM_DIR}/mesa-imported)
++set(UAM_GEN ${UAM_DIR}/generated)
++
++set(UAM_SOURCES
++  ${UAM_DIR}/source/compiler_iface.cpp
++  ${UAM_DIR}/source/glsl_frontend.cpp
++  ${UAM_DIR}/source/mini-os.c
++  ${UAM_DIR}/source/tgsi_support.cpp
++  ${UAM_DIR}/uam_api.cpp
++  # generated (glsl/meson.build, glsl/glcpp/meson.build)
++  ${UAM_GEN}/glsl/glsl_parser.cpp
++  ${UAM_GEN}/glsl/glsl_lexer.cpp
++  ${UAM_GEN}/glsl/glcpp/glcpp-parse.c
++  ${UAM_GEN}/glsl/glcpp/glcpp-lex.c
++  ${UAM_MESA}/glsl/glcpp/pp.c)
++
++# the plain file lists of mesa-imported/*/meson.build
++foreach(sub codegen tgsi util cso_cache glsl compiler program state_tracker main)
++  file(READ ${UAM_MESA}/${sub}/meson.build _mb)
++  string(REGEX MATCHALL "files\\(([^)]*)\\)" _blocks "${_mb}")
++  foreach(_block IN LISTS _blocks)
++    string(REGEX MATCHALL "'[^']+'" _names "${_block}")
++    foreach(_n IN LISTS _names)
++      string(REPLACE "'" "" _n "${_n}")
++      list(APPEND UAM_SOURCES ${UAM_MESA}/${sub}/${_n})
++    endforeach()
++  endforeach()
++  # a source list change upstream must re-run the configure
++  set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${UAM_MESA}/${sub}/meson.build)
++endforeach()
++
++add_library(uamlib STATIC ${UAM_SOURCES})
++target_include_directories(uamlib PUBLIC ${UAM_DIR})  # uam_api.h
++target_include_directories(uamlib PRIVATE ${UAM_DIR}/source ${UAM_MESA} ${UAM_GEN} ${UAM_GEN}/glsl ${UAM_GEN}/glsl/glcpp)
++# meson.build's project options: c99 / c++11 (flex output uses 'register', gone in C++17), release asserts
++set_target_properties(uamlib PROPERTIES C_STANDARD 99 C_EXTENSIONS OFF CXX_STANDARD 11 CXX_EXTENSIONS OFF
++                                        POSITION_INDEPENDENT_CODE ON)
++target_compile_definitions(uamlib PRIVATE "PACKAGE_STRING=\"uam 1.1.0\"" DESKTOP _USE_MATH_DEFINES
++                                          # always: Mesa's asserts abort, and a Debug game build must not
++                                          NDEBUG)
++# banjo-nx: a Windows host (MinGW) has neither strchrnul (_GNU_SOURCE) nor posix_memalign; Mesa's own fallbacks
++# (util_strchrnul, _aligned_malloc) are used there.
++if(NOT CMAKE_SYSTEM_NAME STREQUAL "Windows")
++  target_compile_definitions(uamlib PRIVATE _GNU_SOURCE HAVE_POSIX_MEMALIGN)
++endif()
++target_compile_options(uamlib PRIVATE -ffunction-sections -fdata-sections -w -O2
++                                      $<$<COMPILE_LANGUAGE:C>:-Werror=implicit-function-declaration>)
++# banjo-nx: also MinGW (a Windows host build of the uam tool): winpthreads
++if((NOT CMAKE_SYSTEM_NAME STREQUAL "Windows" OR MINGW) AND NOT DEFINED NX_ROOT)
++  find_package(Threads REQUIRED)
++  target_link_libraries(uamlib PUBLIC Threads::Threads)  # c11/threads.h: pthread mutexes
++endif()
++
++if(NOT DEFINED NX_ROOT)
++  # the uam command line tool, as upstream (reference outputs, offline DKSH caches)
++  add_executable(uam_tool EXCLUDE_FROM_ALL ${UAM_DIR}/source/main.cpp)
++  target_include_directories(uam_tool PRIVATE ${UAM_DIR}/source ${UAM_MESA} ${UAM_GEN} ${UAM_GEN}/glsl)
++  target_compile_definitions(uam_tool PRIVATE "PACKAGE_STRING=\"uam 1.1.0\"" DESKTOP NDEBUG)
++  set_target_properties(uam_tool PROPERTIES OUTPUT_NAME uam CXX_STANDARD 11)
++  target_compile_options(uam_tool PRIVATE -w)
++  target_link_libraries(uam_tool PRIVATE uamlib)
++endif()
++
++option(WWHD_UAM_TEST "build uam_dksh_test (desktop)" OFF)
++if(WWHD_UAM_TEST AND NOT DEFINED NX_ROOT)
++  add_executable(uam_dksh_test ${UAM_DIR}/test/uam_dksh_test.cpp)
++  set_target_properties(uam_dksh_test PROPERTIES CXX_STANDARD 17)
++  target_link_libraries(uam_dksh_test PRIVATE uamlib)
++endif()
+diff --git a/PATCHES.md b/PATCHES.md
+new file mode 100644
+index 0000000..e867fe9
+--- /dev/null
++++ b/PATCHES.md
+@@ -0,0 +1,62 @@
++# uam in SwitchWakerHD
++
++uam 1.1.0, https://github.com/devkitPro/uam at `5a5afc2` (LICENSE: zlib for uam's own files, MIT for
++mesa-imported/). Built by `CMakeLists.txt` (no meson) as the static library `uamlib`; the renderer uses
++it through `uam_api.h` (init / compile, one thread only). `generated/` holds what meson would produce
++with bison, flex and mako: rerun `tools/generate.sh` (bison, flex, python3-mako; e.g. the `uam-host`
++Docker image) after editing a `.yy`, `.ll`, `.y`, `.l` or `ir_expression_operation.py`.
++
++Every change to upstream files is marked `SwitchWakerHD patch N`.
++
++1. **Real mutexes** (`mesa-imported/c11/threads.h`). Upstream's header is a single-threaded stub; it
++   now maps to pthread mutexes. uam is still NOT reentrant (static `gl_context` in
++   `source/glsl_frontend.cpp`; three threads crash even with these mutexes): compile on one thread.
++2. **DKSH in memory**: `DekoCompiler::WriteDksh(std::vector<uint8_t>&)` next to `OutputDksh`, same
++   bytes without a file (`source/compiler_iface.*`).
++3. **Log callback** (`source/uam_log.h`, `source/mini-os.c`): the frontend's and the compiler
++   interface's `fprintf(stderr)`, Mesa's `_mesa_warning` / out-of-memory messages, `os_log_message`
++   and nv50_ir's `ERROR()` (a no-op in release builds before) go to `uam_set_log_callback` (stderr
++   when unset). `uam::compile` collects them in `Result::log`.
++4. **No exit()/abort() from CompileGlsl**: the `exit(1)` in `st_glsl_to_tgsi.cpp`, the `abort()` in
++   `lower_mat_op_to_vec.cpp` and `nv50_ir_from_tgsi.cpp`, nv50_ir's `FATAL()` and flex's
++   `YY_FATAL_ERROR` (both lexers) call `uam_fatal()`, which logs and `longjmp`s back to
++   `DekoCompiler::CompileGlsl`; the compile returns false and what it had allocated is leaked.
++   Mesa's `assert`/`unreachable` stay compiled out (`NDEBUG` is always defined for `uamlib`); the
++   `abort()`s in `ir_validate.cpp` exist only in `DEBUG` builds.
++5. **Resident frontend** (`DekoCompiler::SetFrontendResident`, `uam::init(true)`): Mesa's built-in
++   GLSL function library and type tables are built on the first compile and kept, instead of being
++   rebuilt and freed around every `DekoCompiler` as the uam tool does. Same bytes; about 20 % less
++   compile time on the host.
++6. **Deterministic scheduling data** (`mesa-imported/codegen/nv50_ir.cpp`, `Instruction::init`):
++   `sched` starts at 0x7e0. `SchedDataCalculatorGM107::setDelay` reads the wait mask of the next
++   block's first instruction before that block is visited, i.e. uninitialised heap memory (valgrind:
++   "Conditional jump or move depends on uninitialised value(s)" in `setDelay`). Upstream uam's stall
++   counts therefore depend on what the heap held: compiled in one process after other shaders, 89 of
++   the prototype's 1561 Cemu shaders came out different from the uam tool's files, and a fresh run of
++   the prototype's own uam binary no longer reproduces 5 of the reference files it wrote. 0x7e0 (no
++   barrier, nothing to wait on) is what the scheduler gives every instruction before it runs.
++
++7. **No dual issue** (`mesa-imported/codegen/nv50_ir_emit_gm107.cpp`, `SchedDataCalculatorGM107::setDelay`):
++   uam's Maxwell dual-issue scheduling (README: "enhanced with new experimental findings"; Mesa 20.1,
++   which gfx/gl runs on, never dual-issues) made 4x8-pixel blocks (one 32-thread fragment warp) of
++   sunlit surfaces flicker with wrong lighting on Outset and in Dragon Roost Cavern. Bisected on the
++   console (2026-10-07) with the renderer's load-time patch of the scheduling words: as compiled =
++   specks, no dual issue = clean, same fps. Every instruction now gets its normal stall count instead
++   of a zero-delay pair.
++
++8. **Stall 2 before a new block** (`mesa-imported/codegen/nv50_ir_emit_gm107.cpp`,
++   `SchedDataCalculatorGM107::setDelay`; found in SwitchWaker, its patch 8, devkitPro/uam#7): Mesa
++   20.1's rule restored. A dependency barrier becomes active one clock after the instruction that
++   sets it, so Mesa gives an instruction that sets one stall 2 when the next instruction is in another
++   block (whose waits are not known yet). uam asked the next block's entry instead, and that entry's
++   "wait on every barrier" is only added when the block is visited: the last instruction of a block
++   got stall 1 and the next block's first one could pass the barrier before it was active. On
++   SwitchWaker's console (2026-10-08) the light volumes' fragment epilogue `MOV R0, 1.0` overwrote
++   `IPA.SAT R3 = a[0x8c] * R0` (R0 = 1/w) before the IPA read it: flickering 4x8-pixel specks on every
++   torch halo. Not seen here yet (latent: same uam, same pattern possible in any shader whose block
++   ends on a barrier-setting instruction). The DKSH compiler name gains "patch 8", so every cached
++   DKSH is rebuilt.
++
++Check: `uam_dksh_test` (`-DWWHD_UAM_TEST=ON`) compiles a directory of GLSL files in one process and
++compares the DKSH bytes with reference files written by the `uam` tool (target `uam_tool`), one
++process per shader.
+diff --git a/source/uam_log.h b/source/uam_log.h
+new file mode 100644
+index 0000000..fdce5dc
+--- /dev/null
++++ b/source/uam_log.h
+@@ -0,0 +1,33 @@
++#pragma once
++// SwitchWakerHD patches 3 and 4 (see PATCHES.md): uam's diagnostics go through one settable callback
++// instead of stderr, and fatal errors reachable from DekoCompiler::CompileGlsl fail the compile
++// (longjmp back to it) instead of calling exit() or abort().
++#include <stdarg.h>
++#include <setjmp.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// receives whole messages (usually newline terminated); NULL restores the default (stderr)
++typedef void (*uam_log_fn)(const char* msg, void* user);
++void uam_set_log_callback(uam_log_fn fn, void* user);
++
++void uam_logf(const char* fmt, ...)
++#if defined(__GNUC__)
++	__attribute__((format(printf, 1, 2)))
++#endif
++	;
++void uam_vlogf(const char* fmt, va_list ap);
++
++// set by CompileGlsl while it runs (NULL otherwise); uam_fatal() logs and jumps there, or aborts
++// when nothing is armed (uam used outside CompileGlsl)
++extern jmp_buf* uam_fatal_jmp;
++#if defined(__GNUC__)
++__attribute__((noreturn, format(printf, 1, 2)))
++#endif
++void uam_fatal(const char* fmt, ...);
++
++#ifdef __cplusplus
++}
++#endif
+diff --git a/test/uam_dksh_test.cpp b/test/uam_dksh_test.cpp
+new file mode 100644
+index 0000000..9e987e4
+--- /dev/null
++++ b/test/uam_dksh_test.cpp
+@@ -0,0 +1,104 @@
++// uam_dksh_test: compiles GLSL files with uamlib (uam_api.h) and checks the DKSH bytes against reference
++// .dksh files written by the uam command line tool for the same inputs (name_vs.glsl -> vertex, else
++// fragment; <ref>/<name>.dksh). Also checks that a broken shader fails with a log and leaves the
++// compiler usable. Exit status 0 only if everything matched.
++//   uam_dksh_test <glsl dir> <reference dksh dir> [--every N] [--transient]
++//   --every N    only every Nth file (by name), plus the 10 largest
++//   --transient  init(false): rebuild Mesa's built-ins around every compile, as the uam tool does
++#include "uam_api.h"
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <iterator>
++#include <string>
++#include <vector>
++
++namespace fs = std::filesystem;
++
++static std::vector<uint8_t> read_file(const fs::path& p) {
++    std::ifstream f(p, std::ios::binary);
++    return std::vector<uint8_t>((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
++}
++
++int main(int argc, char** argv) {
++    if (argc < 3) {
++        fprintf(stderr, "usage: %s <glsl dir> <reference dksh dir> [--every N] [--transient]\n", argv[0]);
++        return 2;
++    }
++    const fs::path glsl_dir = argv[1], ref_dir = argv[2];
++    size_t every = 1;
++    bool resident = true;
++    for (int i = 3; i < argc; i++) {
++        if (!strcmp(argv[i], "--every") && i + 1 < argc) every = std::max(1, atoi(argv[++i]));
++        else if (!strcmp(argv[i], "--transient")) resident = false;
++    }
++
++    std::vector<fs::path> all;
++    for (auto& e : fs::directory_iterator(glsl_dir))
++        if (e.path().extension() == ".glsl" && e.path().filename().string()[0] != '.') all.push_back(e.path());
++    std::sort(all.begin(), all.end());
++    std::vector<fs::path> files;
++    for (size_t i = 0; i < all.size(); i += every) files.push_back(all[i]);
++    if (every > 1) {
++        std::vector<fs::path> by_size = all;
++        std::sort(by_size.begin(), by_size.end(),
++                  [](const fs::path& a, const fs::path& b) { return fs::file_size(a) > fs::file_size(b); });
++        for (size_t i = 0; i < std::min<size_t>(10, by_size.size()); i++)
++            if (std::find(files.begin(), files.end(), by_size[i]) == files.end()) files.push_back(by_size[i]);
++    }
++
++    uam::init(resident);
++    size_t same = 0, differ = 0, failed = 0, no_ref = 0, logged = 0, bytes = 0;
++    double total_ms = 0, max_ms = 0;
++    for (const fs::path& p : files) {
++        const std::string name = p.stem().string();
++        const bool vs = name.size() > 3 && name.compare(name.size() - 3, 3, "_vs") == 0;
++        std::vector<uint8_t> src = read_file(p);
++        src.push_back(0);
++        const auto t0 = std::chrono::steady_clock::now();
++        uam::Result r = uam::compile(vs ? uam::Stage::Vertex : uam::Stage::Fragment, (const char*)src.data());
++        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
++        total_ms += ms;
++        max_ms = std::max(max_ms, ms);
++        if (!r.log.empty()) logged++;
++        if (!r.ok) {
++            failed++;
++            printf("FAIL %s: %s\n", name.c_str(), r.log.c_str());
++            continue;
++        }
++        bytes += r.dksh.size();
++        const fs::path ref = ref_dir / (name + ".dksh");
++        if (!fs::exists(ref)) {
++            no_ref++;
++            printf("NOREF %s\n", name.c_str());
++            continue;
++        }
++        if (read_file(ref) == r.dksh) {
++            same++;
++        } else {
++            differ++;
++            printf("DIFF %s (%zu bytes, reference %zu)\n", name.c_str(), r.dksh.size(), (size_t)fs::file_size(ref));
++        }
++    }
++
++    // the error path: a compile error is reported in the log, and the next compile still works
++    uam::Result bad = uam::compile(uam::Stage::Fragment, "#version 460\nvoid main() { undefined_thing = 1; }\n");
++    const bool bad_ok = !bad.ok && bad.dksh.empty() && bad.log.find("undefined_thing") != std::string::npos;
++    uam::Result good = uam::compile(uam::Stage::Fragment,
++                                    "#version 460\nlayout(location=0) out vec4 c;\nvoid main() { c = vec4(1.0); }\n");
++    const bool recover_ok = good.ok && !good.dksh.empty();
++    printf("error path: %s (log: %s)", bad_ok ? "ok" : "WRONG", bad.log.c_str());
++    printf("compile after the error: %s\n", recover_ok ? "ok" : "WRONG");
++    uam::shutdown();
++
++    printf("%zu shaders (%s frontend): %zu identical, %zu differ, %zu failed, %zu without reference, "
++           "%zu with log output; %zu DKSH bytes; compile %.0f ms total, mean %.1f ms, max %.1f ms\n",
++           files.size(), resident ? "resident" : "transient", same, differ, failed, no_ref, logged, bytes,
++           total_ms, files.empty() ? 0.0 : total_ms / files.size(), max_ms);
++    return (differ || failed || no_ref || !bad_ok || !recover_ok || files.empty()) ? 1 : 0;
++}
+diff --git a/tools/generate.sh b/tools/generate.sh
+new file mode 100644
+index 0000000..6a4ff76
+--- /dev/null
++++ b/tools/generate.sh
+@@ -0,0 +1,14 @@
++#!/bin/bash
++# regenerates uam's bison/flex/mako outputs into generated/ (run from runtime/third_party/uam)
++set -e
++G=generated
++mkdir -p $G/glsl/glcpp
++bison -o $G/glsl/glsl_parser.cpp -p _mesa_glsl_ --defines=$G/glsl/glsl_parser.h mesa-imported/glsl/glsl_parser.yy
++flex -o $G/glsl/glsl_lexer.cpp mesa-imported/glsl/glsl_lexer.ll
++for m in enum constant strings; do
++  case $m in enum) o=ir_expression_operation.h;; constant) o=ir_expression_operation_constant.h;; strings) o=ir_expression_operation_strings.h;; esac
++  python3 mesa-imported/glsl/ir_expression_operation.py $m > $G/glsl/$o
++done
++bison -o $G/glsl/glcpp/glcpp-parse.c -p glcpp_parser_ --defines=$G/glsl/glcpp/glcpp-parse.h mesa-imported/glsl/glcpp/glcpp-parse.y
++flex -o $G/glsl/glcpp/glcpp-lex.c mesa-imported/glsl/glcpp/glcpp-lex.l
++bison --version | head -1; flex --version
+diff --git a/uam_api.cpp b/uam_api.cpp
+new file mode 100644
+index 0000000..22e2d28
+--- /dev/null
++++ b/uam_api.cpp
+@@ -0,0 +1,71 @@
++// uam_api.h on top of uam's DekoCompiler (one thread only, see the header)
++#include "uam_api.h"
++
++#include "compiler_iface.h"
++#include "uam_log.h"
++
++namespace uam {
++namespace {
++
++void append_log(const char* msg, void* user) {
++    static_cast<std::string*>(user)->append(msg);
++}
++
++pipeline_stage to_pipeline_stage(Stage s) {
++    switch (s) {
++        case Stage::Vertex: return pipeline_stage_vertex;
++        case Stage::TessCtrl: return pipeline_stage_tess_ctrl;
++        case Stage::TessEval: return pipeline_stage_tess_eval;
++        case Stage::Geometry: return pipeline_stage_geometry;
++        case Stage::Fragment: return pipeline_stage_fragment;
++        case Stage::Compute: return pipeline_stage_compute;
++    }
++    return pipeline_stage_fragment;
++}
++
++bool g_resident = false;
++
++}  // namespace
++
++void init(bool resident_frontend) {
++    glsl_frontend_init();
++    g_resident = resident_frontend;
++    DekoCompiler::SetFrontendResident(resident_frontend);
++}
++
++void shutdown() {
++    if (g_resident) glsl_frontend_exit();
++    g_resident = false;
++    DekoCompiler::SetFrontendResident(false);
++}
++
++extern "C" void nv50_ir_set_banjo_flags(unsigned flags);
++extern "C" unsigned nv50_ir_get_banjo_flags();
++
++void setBanjoFlags(unsigned flags) {
++    nv50_ir_set_banjo_flags(flags);
++}
++
++Result compile(Stage stage, const char* glsl) {
++    Result r;
++    uam_set_log_callback(append_log, &r.log);
++    {
++        // banjo-nx (2026-10-18): CompileBest, the same choice as the PC tool's (the DKSH cache)
++        std::unique_ptr<DekoCompiler> c = glsl ? DekoCompiler::CompileBest(to_pipeline_stage(stage), glsl, 3) : nullptr;
++        r.ok = c != nullptr;
++        if (r.ok) c->WriteDksh(r.dksh);
++    }
++    uam_set_log_callback(nullptr, nullptr);
++    return r;
++}
++
++// mk9-nx (2026-10-24; port 56): see uam_api.h. The passes' flags are the uam thread's (one compile at a time).
++Result compileFast(Stage stage, const char* glsl) {
++    const unsigned flags = nv50_ir_get_banjo_flags();
++    nv50_ir_set_banjo_flags(flags & ~16u);
++    Result r = compile(stage, glsl);
++    nv50_ir_set_banjo_flags(flags);
++    return r;
++}
++
++}  // namespace uam
+diff --git a/uam_api.h b/uam_api.h
+new file mode 100644
+index 0000000..8bd934f
+--- /dev/null
++++ b/uam_api.h
+@@ -0,0 +1,42 @@
++#pragma once
++// The renderer's view of uam (devkitPro's deko3d shader compiler, vendored here with the patches in
++// PATCHES.md): GLSL source in, DKSH bytes out (the same bytes the uam command line tool writes).
++//
++// NOT thread-safe and NOT reentrant: Mesa's GLSL frontend inside uam keeps one static gl_context and
++// global tables, so init() and every compile() must run on ONE thread (the renderer's compile worker).
++// That thread needs a large stack (Mesa's parser and nv50_ir recurse deeply: 8 MB on the Switch).
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace uam {
++
++enum class Stage { Vertex, TessCtrl, TessEval, Geometry, Fragment, Compute };
++
++struct Result {
++    bool ok = false;
++    std::vector<uint8_t> dksh;  // a whole .dksh file (header, program header, code, constants); empty on failure
++    std::string log;            // everything uam reported for this shader (errors, warnings); may be set when ok
++};
++
++// once, before the first compile(). resident_frontend keeps Mesa's built-in GLSL function library and
++// type tables alive between compiles (built on the first compile, a few MB); false rebuilds and frees
++// them around every compile, as the uam tool does.
++void init(bool resident_frontend = true);
++// frees what init() and the compiles kept; compile() works again after another init()
++void shutdown();
++
++// compiles one stage of a separable program (uam has no linking; every binding must be explicit).
++// A compile error, and any fatal error inside Mesa or nv50_ir, returns ok = false with the reason in
++// log; it never exits the process.
++Result compile(Stage stage, const char* glsl);
++// mk9-nx (2026-10-24; port 56): one back-end pass only (pass 16 off for this compile: no CompileBest alternatives), for
++// a compile something waits on; about a quarter of a pixel shader's full compile time. Vertex shaders are the same.
++Result compileFast(Stage stage, const char* glsl);
++
++// banjo-nx (2026-10-18): banjo-nx's codegen passes (nv50_ir_peephole.cpp): 1 PRMT byte moves, 2 the storage buffer
++// offset fold, 4 the shift distribution, 8 the fragment input interpolation cache, 16 choose per fragment shader
++// whether 8 pays (default all). Before compiling; the DKSH cache must be one made with the same.
++void setBanjoFlags(unsigned flags);
++
++}  // namespace uam

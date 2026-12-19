@@ -18,6 +18,12 @@
 - `logs/` — Switch test run logs and build logs.
 - `RogueSquadron.z64` — game ROM input.
 
+## Goals
+
+- Keep upstream updates easy. Put Switch-only code in `port/switch/` or in patch files under `port/switch/patches/`.
+- Keep shared upstream files mostly clean. A small `#ifdef __SWITCH__` edit needs a matching patch file in `port/switch/patches/`.
+- Update the patch files and upstream base notes when Switch code changes.
+
 ## Work rules
 
 - Do not push commits unless asked.
