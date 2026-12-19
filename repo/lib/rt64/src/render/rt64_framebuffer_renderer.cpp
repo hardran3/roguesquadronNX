@@ -829,9 +829,40 @@ namespace RT64 {
             }
         }
 #endif
+        // ROGUESQ_LOG_RT_TIMING: one GPU timestamp at each draw-type change, so the spans add up per type.
+        uint8_t timingOpen = 0xFF;
+        auto timingSwitch = [&](uint8_t want) {
+            if (timingOpen == want) {
+                return;
+            }
+            if (timingOpen != 0xFF) {
+                rs64TimingMark(worker, timingOpen);
+                timingOpen = 0xFF;
+            }
+            if (want != 0xFF) {
+                rs64TimingMark(worker, want);
+                timingOpen = want;
+            }
+        };
         for (size_t sceneIdx = 0; sceneIdx < rasterScene.instanceIndices.size(); ++sceneIdx) {
             const uint32_t i = rasterScene.instanceIndices[sceneIdx];
             const InstanceDrawCall &drawCall = instanceDrawCallVector[i];
+
+            {
+                uint8_t cls = RS64TimeOther;
+                if ((drawCall.type == InstanceDrawCall::Type::IndexedTriangles) || (drawCall.type == InstanceDrawCall::Type::RawTriangles)) {
+                    cls = drawCall.rs64TerrainAnchor ? RS64TimeOther : RS64TimeTris;
+                }
+                else if ((drawCall.type == InstanceDrawCall::Type::RegularRect) || (drawCall.type == InstanceDrawCall::Type::FillRect)) {
+                    cls = RS64TimeRects;
+                }
+                timingSwitch(cls);
+                if (rs64TimingPool != nullptr) {
+                    if (cls == RS64TimeTris) rs64FrameCounts[0]++;
+                    else if (cls == RS64TimeRects) rs64FrameCounts[1]++;
+                    else rs64FrameCounts[2]++;
+                }
+            }
 
             switch (drawCall.type) {
             case InstanceDrawCall::Type::IndexedTriangles:
@@ -1137,6 +1168,7 @@ namespace RT64 {
                 break;
             }
         }
+        timingSwitch(0xFF);
 
         if (s_log_batch && bDraws >= 100) {
             static std::atomic<int> s_bn{0};
@@ -1154,7 +1186,12 @@ namespace RT64 {
         }
 
         if ((fbStorage->colorTarget != nullptr) && (fbStorage->depthTarget != nullptr)) {
+            rs64TimingMark(worker, RS64TimeEmissive);
+            if (rs64TimingPool != nullptr) {
+                rs64FrameCounts[3]++;
+            }
             submitRS64Emissive(worker, framebuffer, fbStorage, rasterScene, descRealFbSet, depthState);
+            rs64TimingMark(worker, RS64TimeEmissive);
         }
 
         // Mark targets for resolve.

@@ -521,9 +521,11 @@ namespace RT64 {
 
         // GPU time of the RS64 passes (ROGUESQ_LOG_RT_TIMING=1): begin/end timestamp pairs per pass, averaged and logged every 30 workloads.
         // Passes may nest (terrain draws inside the scene): each pass opened with Mark closes on the next Mark with the same pass.
-        enum RS64TimingPass : uint8_t { RS64TimeScene, RS64TimeTerrain, RS64TimeShadows, RS64TimeFog, RS64TimeLights, RS64TimeTrace, RS64TimeTemporal, RS64TimeBlur, RS64TimeCount };
-        static constexpr uint32_t Rs64TimingMaxMarks = 512;
-        static constexpr uint32_t Rs64TimingMaxPairs = 256;
+        enum RS64TimingPass : uint8_t { RS64TimeScene, RS64TimeTerrain, RS64TimeTris, RS64TimeRects, RS64TimeEmissive, RS64TimeOther, RS64TimeShadows, RS64TimeFog, RS64TimeLights, RS64TimeTrace, RS64TimeTemporal, RS64TimeBlur, RS64TimeCount };
+        // Per-workload draw counts by type (tris, rects, other, emissive) for the same log line.
+        uint32_t rs64FrameCounts[4] = {};
+        static constexpr uint32_t Rs64TimingMaxMarks = 1024;
+        static constexpr uint32_t Rs64TimingMaxPairs = 512;
         static constexpr uint32_t Rs64TimingMaxOpen = 8;
         std::unique_ptr<RenderQueryPool> rs64TimingPool;
         uint32_t rs64TimingMarks = 0;
@@ -535,6 +537,7 @@ namespace RT64 {
         uint32_t rs64TimingPairEnd[Rs64TimingMaxPairs] = {};
         uint32_t rs64TimingPairs = 0;
         double rs64TimingSum[RS64TimeCount] = {};
+        double rs64TimingCountSum[4] = {};
         uint32_t rs64TimingFrames = 0;
         void rs64TimingBegin(RenderWorker *worker);
         void rs64TimingMark(RenderWorker *worker, uint8_t pass);

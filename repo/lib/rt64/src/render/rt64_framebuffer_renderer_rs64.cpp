@@ -2685,6 +2685,9 @@ namespace RT64 {
         rs64TimingMarks = 0;
         rs64TimingOpenCount = 0;
         rs64TimingPairs = 0;
+        for (uint32_t &c : rs64FrameCounts) {
+            c = 0;
+        }
         if (!rs64lights::config().logTiming) {
             return;
         }
@@ -2743,15 +2746,22 @@ namespace RT64 {
                 }
             }
         }
+        for (uint32_t i = 0; i < 4; i++) {
+            rs64TimingCountSum[i] += double(rs64FrameCounts[i]);
+        }
         if (++rs64TimingFrames >= 30) {
             const double n = double(rs64TimingFrames);
             const double shadows = rs64TimingSum[RS64TimeShadows] + rs64TimingSum[RS64TimeTrace] + rs64TimingSum[RS64TimeTemporal] + rs64TimingSum[RS64TimeBlur];
-            const double scene = rs64TimingSum[RS64TimeScene] / n;
-            const double terrain = rs64TimingSum[RS64TimeTerrain] / n;
-            std::fprintf(stderr, "[rt-timing] avg ms/workload over %u: scene=%.2f terrain=%.2f scene-other=%.2f shadows=%.2f fog=%.2f lights=%.2f\n", rs64TimingFrames,
-                scene, terrain, (scene > terrain) ? (scene - terrain) : 0.0, shadows / n,
-                rs64TimingSum[RS64TimeFog] / n, rs64TimingSum[RS64TimeLights] / n);
+            std::fprintf(stderr, "[rt-timing] avg ms/workload over %u: scene=%.2f tris=%.2f rects=%.2f other=%.2f emissive=%.2f terrain=%.2f shadows=%.2f fog=%.2f lights=%.2f\n", rs64TimingFrames,
+                rs64TimingSum[RS64TimeScene] / n, rs64TimingSum[RS64TimeTris] / n, rs64TimingSum[RS64TimeRects] / n,
+                rs64TimingSum[RS64TimeOther] / n, rs64TimingSum[RS64TimeEmissive] / n, rs64TimingSum[RS64TimeTerrain] / n,
+                shadows / n, rs64TimingSum[RS64TimeFog] / n, rs64TimingSum[RS64TimeLights] / n);
+            std::fprintf(stderr, "[rt-counts] avg per workload over %u: tris=%.1f rects=%.1f other=%.1f emissive=%.1f\n", rs64TimingFrames,
+                rs64TimingCountSum[0] / n, rs64TimingCountSum[1] / n, rs64TimingCountSum[2] / n, rs64TimingCountSum[3] / n);
             for (double &v : rs64TimingSum) {
+                v = 0.0;
+            }
+            for (double &v : rs64TimingCountSum) {
                 v = 0.0;
             }
             rs64TimingFrames = 0;
