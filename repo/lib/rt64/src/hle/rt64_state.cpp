@@ -2580,7 +2580,7 @@ extern "C" {
             g_rs64_fsync_count += 1;
             static int fspCount = 0;
             static const bool fspLog = rs64env::on("ROGUESQ_LOG_FULLSYNC_PROFILE", false);
-            if (fspLog && (fspTotal >= 8.0) && ((fspCount++ % 4) == 0)) {
+            if (fspLog && (fspTotal >= 2.0) && ((fspCount++ % 4) == 0)) {
                 // tail = the unmeasured remainder
                 fspTail = fspTotal - (fspPrep + fspFill + fspUp + fspPipe + fspTgt + fspAw + fspAddFb + fspTexW + fspGpuT + fspRec + fspUcw + fspGpuW + fspWb + fspTiles + fspEnd);
                 if (fspTail < 0.0) fspTail = 0.0;
