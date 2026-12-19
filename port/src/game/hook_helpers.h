@@ -18,6 +18,14 @@ extern "C" {
     unsigned long long rs64_cine_iter_get(void);
     // Rewrite a matpool-region SET_COLOR_IMAGE to a safe target (FB guard).
     void rs64_neutralize_matpool_cimg(uint8_t* rdram, uint32_t dl_phys);
+    // DRAW DISTANCE multiplier the culls use (setting or ROGUESQ_DRAW_DIST, capped for the legacy terrain).
+    float rs64_draw_dist_setting(void);
+    // The mod ship flying as the craft ("" for a stock craft), and making one fly (0 when no enabled mod has it).
+    const char* rs64_ships_flying_id(void);
+    int rs64_ships_fly(const char* id);
+    int rs64_ships_count(void);
+    // A change on the game's SOUND SETTINGS page goes to roguesq_video.json (called each present).
+    void rs64_sound_settings_sync(const uint8_t* rdram);
 }
 
 #endif // RS64_HOOK_HELPERS_H

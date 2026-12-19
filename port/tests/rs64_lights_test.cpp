@@ -86,6 +86,111 @@ static void testSpriteLightRadiusCap() {
     CHECK(near(c.radius, 1200.0f, 1e-5f));
 }
 
+// Two triangles' first vertices (red at alpha 157, white at 255) averaged into the cutout flags: rgb in bits 8-31, alpha / 4 in bits 2-7, bits 0-1 clear.
+static void testCutoutShadeAlpha() {
+    const std::vector<uint32_t> faces = { 0, 1, 1, 1, 0, 0 };
+    const std::vector<uint8_t> normCol = { 255, 0, 0, 157, 255, 255, 255, 255 };
+    const uint32_t flags = packCutoutShade(faces, normCol, 0, 2);
+    CHECK((flags & 3u) == 0u);
+    CHECK(((flags >> 8) & 0xFFu) == 255u);
+    CHECK(((flags >> 2) & 0x3Fu) == (206u >> 2));
+    CHECK(packCutoutShade(faces, {}, 0, 2) == 0xFFFFFFFCu);
+
+    // A depthless glow has both low bits, which the translucent and sky rays in RS64Trace.hlsli skip, and keeps its shade.
+    CHECK(CutoutGlow == (CutoutTranslucent | CutoutSky));
+    CHECK(((CutoutGlow | flags) & ~3u) == flags);
+}
+
+// Two panels of a dome, the near one listed first: the far one, facing away, must come out first. One call holding both moves its triangles; one call per
+// panel moves the calls, so each panel keeps its own color. One side alone keeps its order.
+static void testFarSideFirst() {
+    const float clip[6][3] = { { -1, -1, 10 }, { 1, -1, 10 }, { 0, 1, 10 }, { -1, -1, 20 }, { 1, -1, 20 }, { 0, 1, 20 } };
+    const auto at = [&](uint32_t v, float out[3]) {
+        std::copy(clip[v], clip[v] + 3, out);
+    };
+    const uint32_t oneCall[1] = { 2 };
+    uint32_t dome[6] = { 0, 1, 2, 3, 5, 4 };
+    std::vector<uint32_t> order = farSideFirst(dome, oneCall, 1, at);
+    CHECK((order.size() == 1) && (dome[0] == 3) && (dome[1] == 5) && (dome[2] == 4) && (dome[3] == 0));
+    farSideFirst(dome, oneCall, 1, at);
+    CHECK(dome[0] == 3);
+
+    const uint32_t twoCalls[2] = { 1, 1 };
+    uint32_t panels[6] = { 0, 1, 2, 3, 5, 4 };
+    order = farSideFirst(panels, twoCalls, 2, at);
+    CHECK((order[0] == 1) && (order[1] == 0) && (panels[0] == 0) && (panels[3] == 3));
+
+    uint32_t oneSide[6] = { 0, 1, 2, 3, 4, 5 };
+    order = farSideFirst(oneSide, twoCalls, 2, at);
+    CHECK((order[0] == 0) && (oneSide[0] == 0) && (oneSide[3] == 3));
+}
+
+// The dome's two draw modes: prim alpha per panel (The Jade Moon) and vertex alpha in one call (CHICKEN). A textured draw in the same mode is not a dome.
+static void testShieldDraw() {
+    CHECK(shieldDraw(0xFCFFFFFFu, 0xFFFE7638u, 0xC8124A50u));
+    CHECK(shieldDraw(0xFCFFFFFFu, 0xFFFE793Cu, 0x00504A50u));
+    CHECK(!shieldDraw(0xFCFFFFFFu, 0xFFFE793Cu, 0xC8124A50u));
+    CHECK(!shieldDraw(0xFC121824u, 0xFF33FFFFu, 0x00504A50u));
+}
+
+// The map's water plane normal: map y under a scale, a quarter turn about x (y -> z), and a shear that leaves the plane's directions alone.
+static void testAffinePlaneNormalY() {
+
+    float n[3];
+    const float scale[3][4] = { { 2, 0, 0, 5 }, { 0, 3, 0, 6 }, { 0, 0, 4, 7 } };
+
+    CHECK(affinePlaneNormalY(scale, n) && (std::fabs(std::fabs(n[1]) - 1.0f) < 1e-6f) && (n[0] == 0.0f) && (n[2] == 0.0f));
+
+    const float turn[3][4] = { { 1, 0, 0, 0 }, { 0, 0, -1, 0 }, { 0, 1, 0, 0 } };
+
+    CHECK(affinePlaneNormalY(turn, n) && (std::fabs(std::fabs(n[2]) - 1.0f) < 1e-6f));
+
+    const float shear[3][4] = { { 25.4f, 0, 0, 0 }, { 0, 25.2f, -2.19f, 0 }, { 0, 3.1f, 17.9f, 0 } };
+
+    CHECK(affinePlaneNormalY(shear, n));
+    CHECK(std::fabs(n[0] * 25.4f) < 1e-4f);
+    CHECK(std::fabs(n[1] * -2.19f + n[2] * 17.9f) < 1e-4f);
+
+    const float flat[3][4] = {};
+
+    CHECK(!affinePlaneNormalY(flat, n));
+}
+
+// White RGBA16 8x8 frame with a half-size I8 mask covering its left half: half the frame shows.
+static void testSpriteEmission() {
+
+    std::vector<uint8_t> tmem(4096, 0);
+    const TmemTile color{ 0, 2, 0, 2, 0, 8, 8 };
+    const TmemTile mask{ 4, 1, 0x100, 1, 0, 4, 4, 1, 1 };
+
+    for (int i = 0; i < 8 * 8 * 2; ++i) {
+        tmem[i] = 0xFF;
+    }
+
+    for (int y = 0; y < 4; ++y) {
+        tmem[0x800 + y * 8 + 0] = 0xFF;
+        tmem[0x800 + y * 8 + 1] = 0xFF;
+    }
+
+    CHECK(near(spriteEmission(tmem.data(), color, &mask), 0.5f, 1e-3f));
+    CHECK(near(spriteEmission(tmem.data(), color, nullptr), 1.0f, 1e-3f));
+    CHECK(near(spriteEmitWeight(0.5f, 0.12f), 1.0f, 1e-5f));
+    CHECK(near(spriteEmitWeight(0.03f, 0.12f), 0.25f, 1e-5f));
+    CHECK(near(spriteEmitWeight(0.03f, 0.0f), 1.0f, 1e-5f));
+
+    for (int y = 0; y < 4; ++y) {
+        tmem[0x800 + y * 8 + 0] = 0;
+        tmem[0x800 + y * 8 + 1] = 0;
+    }
+
+    CHECK(near(spriteEmission(tmem.data(), color, &mask), 0.0f, 1e-5f));
+
+    const TmemTile rgba32{ 0, 3, 0, 4, 0, 8, 8 };
+
+    CHECK(spriteEmission(tmem.data(), rgba32, nullptr) < 0.0f);
+    CHECK(near(spriteEmitWeight(-1.0f, 0.12f), 1.0f, 1e-5f));
+}
+
 static void testSameMatrix() {
     const Mat4 a = perspective(1.0f, 4.0f / 3.0f, 10.0f, 20000.0f);
     Mat4 b = a;
@@ -155,6 +260,12 @@ static void testSunCameraDir() {
     CHECK(near(out[0], 0.0f, 1e-5f) && near(out[2], -1.0f, 1e-5f));
     const float zero[3] = { 0, 0, 0 };
     CHECK(!sunCameraDir(zero, identity, out));
+    // A horizon sun is lifted to the minimum elevation (y-down world); a higher one is left alone.
+    const float tan25 = std::tan(25.0f * 3.14159265f / 180.0f);
+    CHECK(sunCameraDir(L2, identity, out, tan25));
+    CHECK(near(out[1], -std::sin(25.0f * 3.14159265f / 180.0f), 1e-5f) && near(out[0], std::cos(25.0f * 3.14159265f / 180.0f), 1e-5f));
+    CHECK(sunCameraDir(L, identity, out, tan25));
+    CHECK(near(out[1], -0.624f, 1e-3f));
     // Level 6 stores a sun below the horizon (unused by the game); it is mirrored above it (y-down world: negative y is up).
     const float below[3] = { 0.0f, -0.832f, 0.555f };
     CHECK(sunCameraDir(below, identity, out));
@@ -227,6 +338,77 @@ static void testBuildTerrainMesh() {
     m.present[0] = 0;
     buildTerrainMesh(m, 1, pos, idx);
     CHECK(pos.size() == 25 * 3 && pos[0] == 512.0f);
+
+    // A shore cell adds a flat quad just under the drawn water (heights grow downward), facing up like the ground (same winding).
+    m.present = { 1, 1 };
+    m.waterKind = { 0, 2 };
+    m.waterLevel = 10;
+    buildTerrainMesh(m, 1, pos, idx);
+
+    // Every margin cell is water too (the map never ends in a void), row-major from the margin's corner, the outer ring reaching TerrainWaterFarCells
+    // further; the ground cell in the map is not.
+    const size_t spanW = size_t(2 * TerrainWaterMargin + 2);
+    const size_t span = spanW * size_t(2 * TerrainWaterMargin + 1);
+    const size_t shore = 50 + 4 * (size_t(TerrainWaterMargin) * spanW + size_t(TerrainWaterMargin));
+    const size_t shoreIdx = 2 * 16 * 6 + 6 * (shore - 50) / 4;
+
+    CHECK(pos.size() == (2 * 25 + 4 * (span - 1)) * 3);
+    CHECK(pos[50 * 3] == float(-(TerrainWaterMargin + TerrainWaterFarCells) * 512) && pos[50 * 3 + 2] == float(-(TerrainWaterMargin + TerrainWaterFarCells) * 512));
+    // Past the ground cell the margin follows its ground (height 0), as the terrain pass draws it; the shore cell sits just under the drawn water.
+    CHECK(pos[50 * 3 + 1] == TerrainWaterTraceGap);
+    CHECK(pos[53 * 3] == float((1 - TerrainWaterMargin) * 512));
+    CHECK(pos[shore * 3] == 512.0f && pos[shore * 3 + 1] == 160.0f - TerrainWaterLift + TerrainWaterTraceGap && pos[shore * 3 + 2] == 0.0f);
+    CHECK(pos[(shore + 3) * 3] == 1024.0f && pos[(shore + 3) * 3 + 2] == 512.0f);
+    CHECK(idx[shoreIdx] == shore && idx[shoreIdx + 1] == shore + 3 && idx[shoreIdx + 2] == shore + 2);
+}
+
+static void testTerrainSceneLight() {
+
+    CHECK(terrainSceneLight(0.0f, 0.0f) == 1.0f);
+    CHECK(terrainSceneLight(300.0f, 200.0f) == 1.0f);
+    CHECK(near(terrainSceneLight(50.0f, 200.0f), 0.25f, 1e-6f));
+    CHECK(terrainSceneLight(0.0f, 200.0f) == 0.0f);
+}
+
+static void testTerrainHitColors() {
+
+    // Two present cells, the second also water: header, both ground cells in order, then the water quad.
+    TerrainMap m;
+    m.width = 2;
+    m.height = 1;
+    m.heights.assign(2 * 25, 0);
+    m.present = { 1, 1 };
+    m.waterKind = { 0, 2 };
+    m.colors.assign(2 * 75, 255);
+
+    for (int k = 0; k < 25; ++k) {
+        m.colors[75 + k * 3] = 102;
+    }
+
+    const std::vector<uint32_t> texAvg = { 0x00FF8040u, 0x00808080u };
+    std::vector<uint32_t> out;
+
+    terrainHitColors(m, 1, texAvg, out);
+
+    m.waterLevel = 10;
+    terrainHitColors(m, 1, texAvg, out);
+
+    float surfaceY = 0.0f;
+
+    memcpy(&surfaceY, &out[3], sizeof(float));
+    const size_t spanW = size_t(2 * TerrainWaterMargin + 2);
+
+    // The water quads: the margin (each the nearest edge cell's colour) around the shore cell.
+    CHECK(out.size() == 4 + 2 + spanW * size_t(2 * TerrainWaterMargin + 1) - 1);
+    CHECK(out[0] == 32 && out[1] == 64 && out[2] == 2);
+    CHECK(surfaceY == 160.0f - TerrainWaterLift);
+    CHECK(out[4] == 0x00FF8040u);
+    CHECK(out[5] == ((128u * 102u + 127u) / 255u | (128u << 8) | (128u << 16)));
+    CHECK(out[6] == out[4] && out[6 + size_t(TerrainWaterMargin) * spanW + size_t(TerrainWaterMargin)] == out[5]);
+
+    m.waterKind = { 0, 0 };
+    terrainHitColors(m, 1, texAvg, out);
+    CHECK((out.size() == 6) && (out[1] == 0));
 }
 
 static void testSolveTerrainOrigin() {
@@ -281,6 +463,18 @@ static void testTerrainMapKey() {
     CHECK(a != terrainMapKey(tiles, 3, table, sizeof(table), 0x802F3CF4u, 3, 1));
 }
 
+// The opening crawl draws no terrain and keeps the last mission's map pointers over reused memory: the map is read once for the new level, then left alone.
+static void testTerrainMapRead() {
+    const TerrainSource mission{ 0x80250000u, 0x8025CD6Cu, (94u << 16) | 94u, 4 };
+    TerrainSource crawl = mission;
+    crawl.level = 5;
+    CHECK(terrainMapRead(true, true, mission, mission));
+    CHECK(!terrainMapRead(false, true, mission, mission));
+    CHECK(terrainMapRead(false, true, crawl, mission));
+    CHECK(!terrainMapRead(false, true, crawl, crawl));
+    CHECK(terrainMapRead(false, false, crawl, crawl));
+}
+
 static void testSolveTerrainOriginWithPrevious() {
     TerrainMap m;
     m.width = 72;
@@ -333,12 +527,11 @@ static void testSceneCaptureEnabled() {
 }
 
 static void testSceneWanted() {
-    CHECK(sceneWanted(true, false, false, false, false));
-    CHECK(sceneWanted(false, true, true, true, false));
-    CHECK(!sceneWanted(false, true, false, true, false));
-    CHECK(!sceneWanted(false, true, true, false, false));
-    CHECK(!sceneWanted(false, true, true, true, true));
-    CHECK(!sceneWanted(false, false, true, true, false));
+    CHECK(sceneWanted(true, false, false, false));
+    CHECK(sceneWanted(false, true, true, true));
+    CHECK(!sceneWanted(false, true, false, true));
+    CHECK(!sceneWanted(false, true, true, false));
+    CHECK(!sceneWanted(false, false, true, true));
 }
 
 static void testLightRaySpan() {
@@ -364,7 +557,6 @@ static void testSpriteShadowStart() {
     CHECK(c.shadowStart == 120.0f);
     CHECK(c.radius == 360.0f);
     Candidate l;
-    CHECK(laserLight("red_laser#s0.p0.0", 250.0f, l));
     CHECK(l.shadowStart == 0.0f);
 }
 
@@ -406,6 +598,13 @@ static void testMenuSun() {
     CHECK(!introScene(true, 0u, MenuSceneNone));
     CHECK(!introScene(false, 0x8025CAC0u, MenuSceneNone));
     CHECK(!introScene(false, 0u, MenuSceneHangar));
+    // After a pause the light list is gone and the root is 0: the mission keeps its sun, the boot sequence does not.
+    CHECK(keepMissionSun(false, 0u, true, MenuSceneNone, true));
+    CHECK(keepMissionSun(false, 0x803677ECu, false, MenuSceneNone, true));
+    CHECK(!keepMissionSun(false, 0u, false, MenuSceneNone, true));
+    CHECK(!keepMissionSun(false, 0u, true, MenuSceneNone, false));
+    CHECK(!keepMissionSun(false, 0u, true, MenuSceneHangar, true));
+    CHECK(!keepMissionSun(true, 0u, true, MenuSceneNone, true));
     const float* h = hangarSunDir();
     CHECK(h[1] > 0.5f * std::sqrt(h[0] * h[0] + h[1] * h[1] + h[2] * h[2]));
 }
@@ -420,13 +619,128 @@ static void testCasterFragment() {
 static void testLastPassPerTarget() {
     int a = 0, b = 0;
     const void* targets[4] = { &a, &a, &b, &a };
+    const bool same[4] = { false, false, false, false };
     bool on[4] = { true, true, true, false };
-    lastPassPerTarget(targets, on, 4);
+    lastPassPerTarget(targets, same, on, 4);
     CHECK(!on[0] && on[1] && on[2] && !on[3]);
     bool on2[2] = { true, false };
     const void* t2[2] = { &a, &a };
-    lastPassPerTarget(t2, on2, 2);
+    lastPassPerTarget(t2, same, on2, 2);
     CHECK(on2[0] && !on2[1]);
+
+    // The cockpit after a depth clear starts a new view: the world keeps its pass, and the cockpit keeps its own.
+    const void* t3[3] = { &a, &a, &a };
+    const bool cockpit[3] = { false, false, true };
+    bool on3[3] = { true, true, true };
+    lastPassPerTarget(t3, cockpit, on3, 3);
+    CHECK(!on3[0] && on3[1] && on3[2]);
+}
+
+static void testConsensusUp() {
+    // Floor and platform (level) outvote one large tilted prop.
+    const float ups[9] = { 0.0f, -0.96f, -0.28f, 0.0f, -0.89f, -0.457f, 0.0f, -0.96f, -0.28f };
+    const uint32_t weights[3] = { 40, 84, 80 };
+    float up[3];
+    CHECK(consensusUp(ups, weights, 3, 0.9994f, up) && near(up[2], -0.28f, 1e-6f));
+    CHECK(!consensusUp(ups, weights, 0, 0.9994f, up));
+}
+
+static void testDropFarLights() {
+
+    // A 50-unit exhaust 11000 units away goes; the same light at 140 units and a 1200-unit explosion at 20000 stay.
+    Resolved l[3];
+
+    l[0].radius = 50.0f;
+    l[0].pos[2] = 11000.0f;
+    l[1].radius = 50.0f;
+    l[1].pos[2] = 140.0f;
+    l[2].radius = 1200.0f;
+    l[2].pos[0] = 20000.0f;
+    CHECK(dropFarLights(l, 3, 0.01f) == 2);
+    CHECK(near(l[0].pos[2], 140.0f, 1e-6f) && near(l[1].radius, 1200.0f, 1e-6f));
+    CHECK(dropFarLights(l, 2, 0.0f) == 2);
+}
+
+static void testSkyBands() {
+
+    // Dark grey near the horizon, blue overhead, a middle triangle that joins neither band; no dome = no sky.
+    const SkySample s[3] = { { { 0.1f, 0.1f, 0.1f }, 0.1f }, { { 0.2f, 0.3f, 0.9f }, 0.9f }, { { 1.0f, 1.0f, 1.0f }, 0.5f } };
+    float h[3], z[3];
+
+    CHECK(skyBands(s, 3, h, z));
+    CHECK(near(h[0], 0.1f, 1e-6f) && near(z[2], 0.9f, 1e-6f));
+
+    // A dome with no triangle near the horizon takes the whole dome's average there.
+    CHECK(skyBands(s + 1, 2, h, z));
+    CHECK(near(h[0], 0.6f, 1e-6f) && near(z[0], 0.2f, 1e-6f));
+    CHECK(!skyBands(s, 0, h, z));
+}
+
+static void testDedupeLights() {
+    Resolved l[4];
+    for (Resolved& r : l) {
+        r.color[0] = r.color[1] = r.color[2] = 1.0f;
+        r.intensity = 0.8f;
+    }
+    l[1].pos[0] = 0.5f;
+    l[1].intensity = 0.9f;
+    l[2].pos[0] = 50.0f;
+    l[3].color[0] = 0.5f;
+    CHECK(dedupeLights(l, 4, 1.0f) == 3);
+    CHECK(near(l[0].intensity, 0.9f, 1e-6f) && near(l[1].pos[0], 50.0f, 1e-6f) && near(l[2].color[0], 0.5f, 1e-6f));
+
+    // An engine glow's sprite light on an exhaust light goes; a sprite inside a non-engine mesh light's reach (the hologram) stays.
+    Resolved e[3];
+    e[0].kind = KindMesh;
+    e[0].engine = true;
+    e[0].radius = 800.0f;
+    e[1].kind = KindSprite;
+    e[1].pos[0] = 300.0f;
+    e[1].color[0] = 0.5f;
+    e[2].kind = KindSprite;
+    e[2].pos[0] = 500.0f;
+    e[2].color[0] = 0.25f;
+    CHECK(dedupeLights(e, 3, 1.0f) == 2);
+    CHECK(near(e[1].pos[0], 500.0f, 1e-6f));
+    Resolved h[2];
+    h[0].kind = KindMesh;
+    h[0].radius = 20000.0f;
+    h[1].kind = KindSprite;
+    h[1].pos[0] = 300.0f;
+    h[1].color[0] = 0.5f;
+    CHECK(dedupeLights(h, 2, 1.0f) == 2);
+
+    // The pickup's per-part copies, a few units apart, always merge (within 1% of the radius), so it never flips between one and two lights.
+    Resolved p[2];
+    for (Resolved& r : p) {
+        r.kind = KindMesh;
+        r.radius = 1500.0f;
+    }
+
+    p[1].pos[1] = 6.0f;
+    CHECK(dedupeLights(p, 2, 1.0f) == 1);
+}
+
+static void testConsensusCameraDelta() {
+    // Two static objects agree on a 10-unit camera move; the moving ship (same weight as one of them) is outvoted.
+    Mat4 cam = identity();
+    cam.m[3][0] = 10.0f;
+    Mat4 ship = identity();
+    ship.m[3][1] = 40.0f;
+    const Mat4 deltas[3] = { cam, cam, ship };
+    const uint32_t weights[3] = { 50, 30, 50 };
+    Mat4 out;
+    CHECK(consensusCameraDelta(deltas, weights, 3, 0.002f, 2.0f, out) && near(out.m[3][0], 10.0f, 1e-6f) && near(out.m[3][1], 0.0f, 1e-6f));
+
+    // No candidate carries half the weight: no history.
+    const Mat4 split[2] = { cam, ship };
+    const uint32_t even[2] = { 50, 50 };
+    CHECK(consensusCameraDelta(split, even, 2, 0.002f, 2.0f, out));
+    const uint32_t uneven[2] = { 40, 60 };
+    CHECK(consensusCameraDelta(split, uneven, 2, 0.002f, 2.0f, out) && near(out.m[3][1], 40.0f, 1e-6f));
+    const Mat4 three[3] = { cam, ship, identity() };
+    const uint32_t thirds[3] = { 30, 30, 40 };
+    CHECK(!consensusCameraDelta(three, thirds, 3, 0.002f, 2.0f, out));
 }
 
 static void testMenuHoloLight() {
@@ -438,72 +752,62 @@ static void testMenuHoloLight() {
     CHECK(near(c.falloff, 1.0f, 1e-6f));
     // Other lights keep the squared falloff.
     Candidate d;
-    CHECK(laserLight("red_laser#s0.p0.0", 250.0f, d) && near(d.falloff, 2.0f, 1e-6f));
+    CHECK(near(d.falloff, 2.0f, 1e-6f));
     Resolved r;
     CHECK(near(r.falloff, 2.0f, 1e-6f));
     CHECK(near(c.local[1], 22.0f, 1e-5f) && near(c.local[2], 11068.0f, 1e-5f));
 }
 
-static void testMenuRingLights() {
-    const float center[3] = { 0.0f, 1080.0f, 11216.0f };
-    const float axisX[3] = { 1.0f, 0.0f, 0.0f };
-    const float axisD[3] = { 0.0f, -0.139f, 0.990f };
-    const float up[3] = { 0.0f, -0.990f, -0.139f };
-    Candidate out[8];
-    const uint32_t n = menuRingLights(center, axisX, axisD, up, 2900.0f, 150.0f, 6, 2500.0f, 1.5f, out, 8);
-    CHECK(n == 6);
-    for (uint32_t i = 0; i < n; ++i) {
-        CHECK(out[i].kind == KindMesh && out[i].transformIndex == CameraSpace);
-        CHECK(out[i].color[0] > out[i].color[2] && near(out[i].radius, 2500.0f, 1e-5f) && near(out[i].intensity, 1.5f, 1e-5f));
-        // In-plane distance from the centre is the ring radius; the lift is along up.
-        float d[3];
-        for (int k = 0; k < 3; ++k) {
-            d[k] = out[i].local[k] - center[k] - 150.0f * up[k];
-        }
-        CHECK(near(std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]), 2900.0f, 2e-2f));
+static void testFlickerGain() {
+    // No flicker is steady; flicker dims within [1 - flicker, 1], differs per seed, and moves smoothly (no jump within a step).
+    CHECK(flickerGain(0.0f, 7, 1.234) == 1.0f);
+    bool differs = false;
+    for (int k = 0; k < 200; ++k) {
+        const double t = k * 0.013;
+        const float a = flickerGain(0.6f, 7, t), b = flickerGain(0.6f, 8, t);
+        CHECK(a >= 0.4f - 1e-6f && a <= 1.0f + 1e-6f);
+        CHECK(std::fabs(flickerGain(0.6f, 7, t + 0.001) - a) < 0.05f);
+        differs = differs || (std::fabs(a - b) > 1e-3f);
     }
-    CHECK(near(out[0].local[0], 2900.0f, 1e-3f));
-    CHECK(menuRingLights(center, axisX, axisD, up, 2900.0f, 150.0f, 6, 2500.0f, 1.5f, out, 4) == 4);
-    CHECK(menuRingLights(center, axisX, axisD, up, 2900.0f, 150.0f, 6, 2500.0f, 0.0f, out, 8) == 0);
+    CHECK(differs);
+    CHECK(flickerGain(2.0f, 7, 0.5) >= -1e-6f);
 }
 
-static void testTorpedoLight() {
-    Candidate c;
-    CHECK(torpedoLight("ph_torp#s0.p0.0", 750.0f, c));
-    CHECK(c.kind == KindLaser && near(c.radius, 750.0f, 1e-5f) && c.intensity > 0.0f);
-    CHECK(c.color[0] > c.color[1] && c.color[1] > c.color[2]);
-    // The torpedo is a physical body: it glows but still casts.
-    CHECK(!c.emissive);
-    CHECK(!torpedoLight("ph_torpedo_bay#s0.p0.0", 750.0f, c));
-    CHECK(!torpedoLight("red_laser#s0.p0.0", 750.0f, c));
-    CHECK(!torpedoLight(nullptr, 750.0f, c));
+static void testLampMatch() {
+    // A lamp light keeps when a mark's reach (an ellipse, per-axis) covers it, and takes the nearest such mark; none covering drops it.
+    const float marks[3][2] = { { 0.0f, 0.0f }, { 0.5f, 0.5f }, { 0.52f, 0.5f } };
+    const float reach[6] = { 0.1f, 0.2f, 0.1f, 0.1f, 0.1f, 0.1f };
+    size_t best = 99;
+    const float onA[2] = { 0.05f, 0.15f };
+    CHECK(lampMatch(onA, marks, reach, 3, best) && best == 0);
+    const float wideX[2] = { 0.15f, 0.0f };
+    CHECK(!lampMatch(wideX, marks, reach, 3, best));
+    const float nearC[2] = { 0.53f, 0.5f };
+    CHECK(lampMatch(nearC, marks, reach, 3, best) && best == 2);
+    CHECK(!lampMatch(onA, marks, reach, 0, best));
 }
 
-static void testPickupLight() {
-    Candidate c;
-    CHECK(pickupLight("r_pow#s0.p0.0", 600.0f, 3.0f, c));
-    // The mission-select ring's warm yellow from the core; the frame around it is solid and casts the core's light into strut shadows.
-    CHECK(c.color[0] == 1.0f && c.color[1] == 0.8f && c.color[2] == 0.35f);
-    CHECK(near(c.radius, 600.0f, 1e-5f) && c.intensity == 3.0f && c.kind == KindLaser && !c.emissive);
-    CHECK(!pickupLight("r_pow_x#s0.p0.0", 600.0f, 3.0f, c));
-    CHECK(!pickupLight("ph_torp#s0.p0.0", 600.0f, 3.0f, c));
-    CHECK(!pickupLight(nullptr, 600.0f, 3.0f, c));
-    CHECK(!pickupLight("r_pow#s0.p0.0", 600.0f, 0.0f, c));
+static void testMeshKeyName() {
+    // pl_crafts/rmobil's 7-node "vwing" keys as rmobil; the 3-node V-wing and every other object keep their names.
+    CHECK(std::strcmp(meshKeyName("vwing", 7), "rmobil") == 0);
+    CHECK(std::strcmp(meshKeyName("vwing", 3), "vwing") == 0);
+    CHECK(std::strcmp(meshKeyName("xwing", 7), "xwing") == 0);
 }
 
-static void testLaserLight() {
-    Candidate c;
-    CHECK(laserLight("red_laser#s2.p0.0", 400.0f, c));
-    CHECK(c.kind == KindLaser && c.color[0] > c.color[1] && near(c.radius, 400.0f, 1e-5f));
-    CHECK(c.emissive);
-    CHECK(laserLight("green_laser#s0.p0.0", 400.0f, c));
-    CHECK(c.color[1] > c.color[0]);
-    CHECK(!laserLight("red_laser_dst#s0.p0.0", 400.0f, c));
-    CHECK(!laserLight("xwing#s0.p0.0", 400.0f, c));
-    CHECK(!laserLight(nullptr, 400.0f, c));
+static void testLaserBolt() {
+    CHECK(laserBolt("red_laser#s2.p0.0"));
+    CHECK(laserBolt("green_laser#s0.p0.0"));
+    CHECK(laserBolt("ion_laser#s0.p0.0"));
+    CHECK(!laserBolt("red_laser_dst#s0.p0.0"));
+    CHECK(!laserBolt("ph_torp#s0.p0.0"));
+    CHECK(!laserBolt("xwing#s0.p0.0"));
+    CHECK(!laserBolt(nullptr));
 }
 
 static void testSelectLights() {
+    // The scenarios below size their inputs around a 32-slot budget, independent of MaxLights.
+    constexpr size_t kSlots = 32;
+
     CHECK(selectLights(nullptr, 0, nullptr, MaxLights) == 0);
     std::vector<Resolved> in(40);
     for (size_t i = 0; i < in.size(); ++i) {
@@ -512,13 +816,62 @@ static void testSelectLights() {
         in[i].intensity = 1.0f;
     }
     in[39].intensity = 0.0f;
+    in[38].intensity = 0.001f;
     std::vector<Resolved> out(MaxLights);
-    const size_t n = selectLights(in.data(), in.size(), out.data(), MaxLights);
-    CHECK(n == MaxLights);
-    CHECK(near(out[0].pos[2], 200.0f, 1e-5f));
+    const size_t n = selectLights(in.data(), in.size(), out.data(), kSlots);
+    CHECK(n == kSlots);
+    CHECK(near(out[0].pos[2], 300.0f, 1e-5f));
     for (size_t i = 1; i < n; ++i) {
         CHECK(out[i].pos[2] >= out[i - 1].pos[2]);
     }
+
+    // 34 lights for 32 slots: lights well inside the cut keep full strength; one just inside it fades toward 0 so it can drop out unseen.
+    CHECK(near(out[0].intensity, 1.0f, 1e-5f));
+    in.assign(34, Resolved{});
+
+    for (size_t i = 0; i < in.size(); ++i) {
+        in[i].pos[2] = 100.0f * (float)(i + 1);
+        in[i].radius = 1000.0f;
+        in[i].intensity = 1.0f;
+    }
+
+    in[32].pos[2] = 3250.0f;
+    CHECK(selectLights(in.data(), in.size(), out.data(), kSlots) == kSlots);
+    CHECK(near(out[0].intensity, 1.0f, 1e-5f));
+    CHECK(near(out[31].intensity, 0.2f, 1e-4f));
+
+    // 30 regular lights far away and 10 laser lights right at the camera, same priority: lasers keep their share of 4 (priorityShare), the
+    // regular ones take the other 28.
+    in.assign(40, Resolved{});
+
+    for (size_t i = 0; i < in.size(); ++i) {
+        in[i].radius = 100.0f;
+        in[i].intensity = 1.0f;
+        in[i].projectile = (i >= 30);
+        in[i].pos[2] = in[i].projectile ? 50.0f + (float)i : 5000.0f + (float)i;
+    }
+
+    CHECK(selectLights(in.data(), in.size(), out.data(), kSlots) == kSlots);
+    CHECK(!out[27].projectile && out[28].projectile && out[31].projectile);
+
+    // With 10 regular lights and 10 lasers, the lasers stop at their own cap.
+    in.erase(in.begin() + 10, in.begin() + 30);
+    CHECK(selectLights(in.data(), in.size(), out.data(), kSlots, true, 3) == 13);
+
+    // A far higher-priority light (an engine exhaust) is kept over 40 nearer lower-priority ones, and listed first.
+    in.assign(41, Resolved{});
+
+    for (size_t i = 0; i < in.size(); ++i) {
+        in[i].radius = 100.0f;
+        in[i].intensity = 1.0f;
+        in[i].pos[2] = 100.0f + 10.0f * (float)i;
+        in[i].priority = PriorityLevel;
+    }
+
+    in[40].pos[2] = 90000.0f;
+    in[40].priority = 7;
+    CHECK(selectLights(in.data(), in.size(), out.data(), kSlots) == kSlots);
+    CHECK((out[0].priority == 7) && near(out[0].intensity, 1.0f, 1e-5f));
 }
 
 static void testFogFactor() {
@@ -548,6 +901,15 @@ static void testFogFactor() {
         CHECK(std::isfinite(f) && (f >= prev - 1e-6f) && (f >= 0.0f) && (f <= 1.0f));
         prev = f;
     }
+
+    // Fog tail: stock up to the knee, continuous there, full exactly at the tail end, and 0 keeps the stock ramp.
+    CHECK(fogCurve(0.5f, 1.35f) == 0.5f);
+    CHECK(near(fogCurve(0.97f, 1.35f), 0.97f, 1e-6f));
+    CHECK((fogCurve(1.0f, 1.35f) > 0.97f) && (fogCurve(1.0f, 1.35f) < 1.0f));
+    CHECK(near(fogCurve(1.35f, 1.35f), 1.0f, 1e-6f));
+    CHECK(fogCurve(2.0f, 1.35f) == 1.0f);
+    CHECK(fogCurve(1.0f, 0.0f) == 1.0f);
+    CHECK(near(fogCurve(0.9f, 1.0f), 0.9f, 1e-6f));
 }
 
 static void testFogSteps() {
@@ -834,6 +1196,119 @@ static void testPixelsPerUnit() {
     CHECK(near(pixelsPerUnit(proj, 480.0f), 2.0f * 240.0f, 1e-3f));
 }
 
+// Tatooine cell (41, 13) and its neighbours from the PJ64 golden rdram_tatooine_demo_f300; expected = the game's cell+0x54 colours (LOD 1: even samples).
+static void testTerrainCellColorsGolden() {
+
+    static const int8_t kHeights[9][25] = {
+        { -26, -27, -28, -30, -32, -26, -27, -29, -32, -36, -28, -29, -31, -35, -40, -30, -32, -35, -39, -44, -33, -36, -40, -45, -52 },
+        { -32, -36, -39, -44, -48, -36, -39, -44, -50, -55, -40, -43, -49, -56, -63, -44, -49, -56, -64, -72, -52, -59, -67, -77, -85 },
+        { -48, -54, -60, -66, -71, -55, -61, -66, -72, -77, -63, -69, -75, -81, -85, -72, -80, -86, -92, -95, -85, -94, -99, -102, -104 },
+        { -33, -36, -40, -45, -52, -38, -43, -48, -55, -63, -46, -53, -60, -67, -76, -56, -64, -72, -81, -91, -68, -77, -86, -95, -105 },
+        { -52, -59, -67, -77, -85, -63, -72, -81, -91, -100, -76, -86, -97, -105, -112, -91, -101, -109, -116, -120, -105, -113, -119, -123, -125 },
+        { -85, -94, -99, -102, -104, -100, -106, -110, -112, -111, -112, -116, -118, -119, -116, -120, -123, -124, -122, -118, -125, -127, -125, -123, -121 },
+        { -68, -77, -86, -95, -105, -82, -92, -101, -109, -117, -98, -107, -114, -120, -124, -111, -117, -123, -126, -128, -121, -125, -127, -127, -127 },
+        { -105, -113, -119, -123, -125, -117, -122, -126, -128, -127, -124, -127, -127, -127, -127, -128, -127, -127, -127, -127, -127, -127, -127, -127, -127 },
+        { -125, -127, -125, -123, -121, -127, -126, -125, -125, -124, -127, -126, -126, -126, -126, -127, -127, -126, -126, -126, -127, -127, -127, -126, -126 }
+    };
+    static const int kSamples[9] = { 0, 2, 4, 10, 12, 14, 20, 22, 24 };
+    static const uint8_t kExpected[9][3] = { { 255, 255, 236 }, { 255, 255, 235 }, { 255, 255, 235 }, { 255, 255, 234 }, { 255, 255, 234 }, { 255, 255, 236 }, { 255, 255, 235 }, { 255, 255, 235 }, { 255, 255, 215 } };
+
+    TerrainMap m;
+
+    m.width = 3;
+    m.height = 3;
+    m.heights.assign(kHeights[0], kHeights[0] + 9 * 25);
+
+    TerrainShade s;
+    const float ambient[3] = { 117.0f, 96.0f, 74.0f };
+    const float sunRgb[3] = { 203.0f, 190.0f, 163.0f };
+    const float sunDir[3] = { 0.3742697238922119f, 0.6237828731536865f, 0.6861611604690552f };
+
+    std::copy(ambient, ambient + 3, s.ambient);
+    std::copy(sunRgb, sunRgb + 3, s.sunRgb);
+    std::copy(sunDir, sunDir + 3, s.sunDir);
+    s.cellScale = 12.8f;
+
+    uint8_t out[25 * 3];
+
+    terrainCellColors(m, 1, 1, s, nullptr, 0, out);
+
+    for (int i = 0; i < 9; ++i) {
+        for (int c = 0; c < 3; ++c) {
+            CHECK(out[kSamples[i] * 3 + c] == kExpected[i][c]);
+        }
+    }
+}
+
+// Lights add on top of the sun term: a point light only lights receivers it faces within its radius, a box light fades towards its edge.
+static void testTerrainTextureAnims() {
+
+    auto table = [](std::initializer_list<uint16_t> v) {
+
+        std::vector<uint8_t> t;
+
+        for (uint16_t x : v) {
+            t.insert(t.end(), { uint8_t(x >> 8), uint8_t(x), 0, 0 });
+        }
+
+        return t;
+    };
+
+    // Ids 0-1 used by the map; id 2 is a plain entry no cell uses, so the blocks start at 3.
+    const std::vector<uint8_t> t = table({ 0xC8, 0xC9, 0xCA, 0x0001, 3, 8, 0xC9, 0x10, 0x11, 0xFFFF });
+    const std::vector<TerrainTexAnim> a = terrainTextureAnims(t.data(), uint32_t(t.size()), 0x200, 2);
+
+    CHECK(a.size() == 1);
+    CHECK(a[0].id == 1 && a[0].fps == 8);
+    CHECK((a[0].banks == std::vector<uint32_t>{ 0xC9, 0x10, 0x11 }));
+
+    const std::vector<uint8_t> plain = table({ 0xC8, 0xC9, 0xFFFF });
+
+    CHECK(terrainTextureAnims(plain.data(), uint32_t(plain.size()), 0x200, 2).empty());
+    CHECK(terrainTextureAnims(t.data(), uint32_t(t.size()), 0x11, 2).empty());
+}
+
+static void testTerrainVertexColorLights() {
+
+    TerrainShade s;
+
+    s.ambient[0] = s.ambient[1] = s.ambient[2] = 10.0f;
+
+    const float up[3] = { 0.0f, 1.0f, 0.0f };
+    const float p[3] = { 5.0f, 0.0f, 5.0f };
+    TerrainLight point;
+
+    point.rgb[0] = 100.0f;
+    point.pos[0] = 5.0f;
+    point.pos[1] = -1.0f;
+    point.pos[2] = 5.0f;
+    point.radius = 2.0f;
+
+    uint8_t out[3];
+
+    terrainVertexColor(s, up, p, &point, 1, out);
+    CHECK(out[0] == 10 + 50);
+    CHECK(out[1] == 10);
+
+    point.pos[1] = 1.0f;
+    terrainVertexColor(s, up, p, &point, 1, out);
+    CHECK(out[0] == 10);
+
+    TerrainLight box;
+
+    box.box = true;
+    box.rgb[2] = 100.0f;
+    box.pos[0] = 5.0f;
+    box.pos[2] = 6.0f;
+    box.radius = 4.0f;
+    terrainVertexColor(s, up, p, &box, 1, out);
+    CHECK(out[2] == 10 + 86);
+
+    box.pos[2] = 9.0f;
+    terrainVertexColor(s, up, p, &box, 1, out);
+    CHECK(out[2] == 10);
+}
+
 static void testBuildTerrainNormals() {
     std::vector<float> pos;
     std::vector<uint32_t> idx;
@@ -1000,6 +1475,27 @@ static void testTmemAverage() {
     CHECK(tmemAverage(tmem.data(), 2, 0, 0, 1, 8, 2, 1, rgb, cov));
     CHECK(near(rgb[0], 1.0f, 1e-3f) && near(rgb[1], 0.0f, 1e-3f) && near(rgb[2], 0.0f, 1e-3f));
     CHECK(near(cov, 0.5f, 1e-3f));
+    const float behind[3] = { 0.0f, 0.0f, -50.0f };
+    const float side[3] = { 200.0f, 0.0f, 10.0f };
+    const float seen[3] = { 0.0f, 0.0f, 50.0f };
+    const float forward[3] = { 0.0f, 0.0f, 1.0f };
+    const float backward[3] = { 0.0f, 0.0f, -1.0f };
+    const float right[3] = { 1.0f, 0.0f, 0.0f };
+    const float left[3] = { -1.0f, 0.0f, 0.0f };
+    CHECK(casterReachesView(behind, 5.0f, forward, 1.0f, 1.0f));
+    CHECK(!casterReachesView(behind, 5.0f, backward, 1.0f, 1.0f));
+    CHECK(!casterReachesView(side, 5.0f, right, 1.0f, 1.0f));
+    CHECK(casterReachesView(side, 5.0f, left, 1.0f, 1.0f));
+    CHECK(casterReachesView(seen, 5.0f, backward, 1.0f, 1.0f));
+    std::vector<uint8_t> fbA(1000, 7);
+    std::vector<uint8_t> fbB = fbA;
+    CHECK(changedPixels(fbA.data(), fbB.data(), 1000, 2) == 0);
+    fbB[0] = 9;
+    fbB[1] = 9;
+    fbB[501] = 9;
+    fbB[999] = 9;
+    CHECK(changedPixels(fbA.data(), fbB.data(), 1000, 2) == 3);
+    CHECK(changedPixels(fbA.data(), fbB.data(), 1000, 4) == 3);
     // RGBA16 solid opaque green 4x1.
     std::fill(tmem.begin(), tmem.end(), 0);
     for (int i = 0; i < 4; ++i) {
@@ -1016,49 +1512,16 @@ static void testTmemAverage() {
     // Fully transparent: no colour.
     std::fill(tmem.begin(), tmem.end(), 0);
     CHECK(!tmemAverage(tmem.data(), 0, 2, 0, 1, 4, 1, 0, rgb, cov));
-    // RGBA32 is not handled.
-    CHECK(!tmemAverage(tmem.data(), 0, 3, 0, 1, 4, 1, 0, rgb, cov));
-}
-
-static void testExhaustLights() {
-    Candidate out[4];
-    CHECK(exhaustLights("xwing#s0.p1.2", 2000.0f, 0.8f, out, 4) == 2);
-    CHECK((out[0].local[0] == -1093.0f) && (out[0].local[1] == -622.0f) && (out[0].local[2] < -4828.0f));
-    CHECK((out[1].local[0] == 1093.0f) && (out[1].local[1] == 622.0f));
-    CHECK((out[0].radius == 2000.0f) && (out[0].intensity == 0.8f) && (out[0].kind == KindMesh) && !out[0].emissive);
-    CHECK(exhaustLights("xwing#s0.p2.2", 2000.0f, 0.8f, out, 4) == 2);
-    CHECK(exhaustLights("ywing#s0.p0.3", 2000.0f, 0.8f, out, 4) == 2);
-    CHECK((out[0].local[0] == -2393.0f) && (out[1].local[0] == 2393.0f));
-    // A-wing: one nozzle ring per engine part.
-    CHECK(exhaustLights("awing#s0.p4.0", 2000.0f, 0.8f, out, 4) == 1);
-    CHECK((out[0].local[0] == 883.0f) && (out[0].local[1] == 107.0f));
-    CHECK(exhaustLights("awing#s0.p6.0", 2000.0f, 0.8f, out, 4) == 1);
-    CHECK(out[0].local[0] == -883.0f);
-    CHECK(exhaustLights("awing#s0.p0.2", 2000.0f, 0.8f, out, 4) == 0);
-    // Falcon: five lights along the rear exhaust strip (an arc of the hull).
-    Candidate strip[8];
-    CHECK(exhaustLights("falcon#s0.p0.0", 2000.0f, 0.8f, strip, 8) == 5);
-    CHECK((strip[0].local[0] == 0.0f) && (strip[0].local[2] < -7740.0f));
-    CHECK(exhaustLights("vwing#s0.p0.3", 2000.0f, 0.8f, strip, 8) == 2);
-    // Engine lights sit inside the nozzle: never shadowed by it.
-    CHECK(out[0].shadowStart >= out[0].radius);
-    // Other parts of the same craft and prefixes of the names carry no exhaust.
-    CHECK(exhaustLights("xwing#s0.p1.0", 2000.0f, 0.8f, out, 4) == 0);
-    CHECK(exhaustLights("xwing#s0.p1.20", 2000.0f, 0.8f, out, 4) == 0);
-    CHECK(exhaustLights(nullptr, 2000.0f, 0.8f, out, 4) == 0);
-    // Output capacity is respected.
-    CHECK(exhaustLights("xwing#s0.p1.2", 2000.0f, 0.8f, out, 1) == 1);
-}
-
-static void testExhaustKeyForPart() {
-    // Inline draws are identified by the part's node mesh (index 0); its exhaust entry is the glow card in the same part.
-    CHECK(std::strcmp(exhaustKeyForPart("xwing#s0.p1.0"), "xwing#s0.p1.2") == 0);
-    CHECK(std::strcmp(exhaustKeyForPart("xwing#s0.p2.0"), "xwing#s0.p2.2") == 0);
-    CHECK(std::strcmp(exhaustKeyForPart("ywing#s0.p0.0"), "ywing#s0.p0.3") == 0);
-    CHECK(std::strcmp(exhaustKeyForPart("awing#s0.p4.0"), "awing#s0.p4.0") == 0);
-    CHECK(exhaustKeyForPart("xwing#s0.p0.0") == nullptr);
-    CHECK(exhaustKeyForPart("xwing#s0.p10.0") == nullptr);
-    CHECK(exhaustKeyForPart(nullptr) == nullptr);
+    // RGBA32: red and green in the low half of TMEM, blue and alpha in the high half.
+    std::fill(tmem.begin(), tmem.end(), 0);
+    for (int i = 0; i < 4; ++i) {
+        tmem[i * 2] = 0x20;
+        tmem[i * 2 + 1] = 0x40;
+        tmem[0x800 + i * 2] = 0x60;
+        tmem[0x800 + i * 2 + 1] = 0xFF;
+    }
+    CHECK(tmemAverage(tmem.data(), 0, 3, 0, 1, 4, 1, 0, rgb, cov));
+    CHECK(near(rgb[0], 0x20 / 255.0f, 1e-3f) && near(rgb[1], 0x40 / 255.0f, 1e-3f) && near(rgb[2], 0x60 / 255.0f, 1e-3f) && near(cov, 1.0f, 1e-3f));
 }
 
 static void testTransformScale() {
@@ -1073,10 +1536,6 @@ static void testTransformScale() {
     m.m[1][1] = 0.0125f;
     m.m[3][0] = 500.0f;
     CHECK(near(transformScale(m), 0.0125f, 1e-6f));
-    // Exhaust candidates carry model-unit radii.
-    Candidate out[2];
-    CHECK(exhaustLights("ywing#s0.p0.3", 4000.0f, 0.8f, out, 2) == 2);
-    CHECK(out[0].modelUnits);
 }
 
 static void testCosineHemisphereDir() {
@@ -1137,6 +1596,9 @@ static void testHitColorTable() {
     CHECK(movingCraft("snowspeeder#s0.p3.0"));
     CHECK(movingCraft("xwing#s0.p1.2"));
     CHECK(movingCraft("tie_fighter#s1.p0.0"));
+    CHECK(movingCraft("wmvwng#s0.p0.0") && movingCraft("wmxwng#s0.p2.1"));
+    CHECK(movingCraft("t16#s0.p0.0") && movingCraft("c_t16#s0.p1.0"));
+    CHECK(!movingCraft("wmvwngx#s0.p0.0"));
     CHECK(!movingCraft("xwing_hangar#s0.p0.0"));
     CHECK(!movingCraft("platform#s0.p0.0"));
     CHECK(!movingCraft("snowspeeder"));
@@ -1144,6 +1606,11 @@ static void testHitColorTable() {
     // Floor draws keep their colour and carry tag 253 (reflection rays skip them).
     const uint32_t f = markFloor(t[0].rgba);
     CHECK(((f >> 24) == 253) && ((f & 0xFFFFFF) == (t[0].rgba & 0xFFFFFF)));
+
+    // Emissive draws that write no depth (a shuttle's translucent exhaust) keep their colour and carry tag 252.
+    const uint32_t d = markDepthless(t[1].rgba);
+    CHECK(((d >> 24) == 252) && ((d & 0xFFFFFF) == (t[1].rgba & 0xFFFFFF)));
+
     const float up[3] = { 0.0f, -1.0f, 0.0f };
     const float dish[3] = { 0.5f, -9.0f, 0.2f };
     const float hull[3] = { 6.0f, -1.0f, 3.0f };
@@ -1185,12 +1652,18 @@ static void testComposeFactor() {
     const float none[3] = { 0.0f, 0.0f, 0.0f };
     const float big[3] = { 5.0f, 0.2f, 0.0f };
     float f[4];
-    composeFactor(1.0f, 0.0f, none, 0.45f, 0.5f, f);
+    composeFactor(1.0f, 0.0f, none, 0.0f, 0.45f, 0.5f, f);
     CHECK(near(f[3], 0.55f, 1e-6f) && (f[0] == 0.0f));
-    composeFactor(0.0f, 1.0f, big, 0.45f, 0.5f, f);
+    composeFactor(0.0f, 1.0f, big, 0.0f, 0.45f, 0.5f, f);
     CHECK(near(f[3], 0.5f, 1e-6f));
     CHECK(near(f[0], 0.5f, 1e-6f) && near(f[1], 0.1f, 1e-6f));
     CHECK(f[0] <= 1.0f);
+
+    // Water: the factor keeps 1 - F of the drawn water and carries no multiplier, so a bright reflection is never clipped to the water's own colour.
+    const float sky[3] = { 0.9f, 0.95f, 1.0f };
+    composeFactor(0.0f, 0.0f, sky, 0.65f, 0.45f, 0.5f, f);
+    CHECK((f[0] == 0.0f) && (f[1] == 0.0f) && (f[2] == 0.0f));
+    CHECK(near(f[3], 0.35f, 1e-6f));
 }
 
 static void testPassGateAndReflectionReceiver() {
@@ -1216,11 +1689,72 @@ static void testShadowDepthWeight() {
     CHECK(shadowDepthWeight(0.0f, 0.0f, 0.02f) == 0.0f);
 }
 
+static void testTerrainWaterLayers() {
+    const auto word = [](uint32_t layer, uint8_t kind) { return layer | (uint32_t(kind) << 16); };
+    const auto waterLayer = [](uint32_t w) { return w >> 18; };
+
+    // Open water of layer 7 around a stray open-water cell of layer 11, a shore cell and a ground cell.
+    std::vector<uint8_t> kinds(15, 1);
+    std::vector<uint32_t> cells(15, word(7, 1));
+    cells[6] = word(11, 1);
+    kinds[7] = 2;
+    cells[7] = word(20, 2);
+    kinds[8] = 0;
+    cells[8] = word(30, 0);
+    terrainWaterLayers(cells, kinds, 5, 3);
+    CHECK(waterLayer(cells[0]) == 7);
+    CHECK(waterLayer(cells[6]) == 7);
+    CHECK(waterLayer(cells[7]) == 7);
+    CHECK(waterLayer(cells[8]) == 30);
+    CHECK((cells[7] & 0xFFFFu) == 20);
+
+    // With only the stray layer in reach, both take the map's main water texture.
+    std::vector<uint8_t> farKinds(14, 1);
+    std::vector<uint32_t> farCells(14, word(7, 1));
+    for (size_t c = 9; c <= 11; ++c) {
+        farKinds[c] = 0;
+        farCells[c] = word(1, 0);
+    }
+
+    farCells[12] = word(11, 1);
+    farKinds[13] = 2;
+    farCells[13] = word(20, 2);
+    terrainWaterLayers(farCells, farKinds, 14, 1);
+    CHECK(waterLayer(farCells[12]) == 7);
+    CHECK(waterLayer(farCells[13]) == 7);
+
+    // A map with no open water keeps the shore cell's own texture.
+    std::vector<uint8_t> shoreKinds(2, 2);
+    std::vector<uint32_t> shoreCells{ word(20, 2), word(21, 2) };
+    terrainWaterLayers(shoreCells, shoreKinds, 2, 1);
+    CHECK(waterLayer(shoreCells[0]) == 20);
+    CHECK(waterLayer(shoreCells[1]) == 21);
+}
+
+// Mods' runtime presets: taken once per change (or when forced by a light-file reload), and an empty json removes one.
+static void testRuntimePresets() {
+    uint64_t seen = 0;
+    std::map<std::string, std::string> out;
+    CHECK(!rs64lights::takeRuntimePresets(seen, false, out));
+    rs64lights::setRuntimePreset("m.lamp", "{\"lights\":[]}");
+    CHECK(rs64lights::takeRuntimePresets(seen, false, out) && out.size() == 1 && out["m.lamp"] == "{\"lights\":[]}");
+    CHECK(!rs64lights::takeRuntimePresets(seen, false, out));
+    CHECK(rs64lights::takeRuntimePresets(seen, true, out) && out.size() == 1);
+    rs64lights::setRuntimePreset("m.lamp", "");
+    CHECK(rs64lights::takeRuntimePresets(seen, false, out) && out.empty());
+}
+
 int main() {
+    testRuntimePresets();
     testInverse();
     testScreenRoundTrip();
     testSpriteLight();
     testSpriteLightRadiusCap();
+    testCutoutShadeAlpha();
+    testFarSideFirst();
+    testShieldDraw();
+    testAffinePlaneNormalY();
+    testSpriteEmission();
     testSameMatrix();
     testSunCameraDir();
     testModelSunDir();
@@ -1230,10 +1764,13 @@ int main() {
     testTileCells();
     testTerrainTileMesh();
     testBuildTerrainMesh();
+    testTerrainHitColors();
+    testTerrainSceneLight();
     testSolveTerrainOrigin();
     testTerrainInstanceTransform();
     testNoteTerrainTransform();
     testTerrainMapKey();
+    testTerrainMapRead();
     testSolveTerrainOriginWithPrevious();
     testSceneCaptureEnabled();
     testSceneWanted();
@@ -1242,10 +1779,16 @@ int main() {
     testMenuSun();
     testCasterFragment();
     testLastPassPerTarget();
+    testConsensusUp();
+    testConsensusCameraDelta();
+    testDedupeLights();
+    testDropFarLights();
+    testSkyBands();
     testMenuHoloLight();
-    testMenuRingLights();
-    testLaserLight();
-    testTorpedoLight();
+    testFlickerGain();
+    testLampMatch();
+    testLaserBolt();
+    testMeshKeyName();
     testSelectLights();
     testFogFactor();
     testFogSteps();
@@ -1259,7 +1802,6 @@ int main() {
     testCutoutMipGradient();
     testCasterAfterDeny();
     testFogShaftsVisible();
-    testPickupLight();
     testFogSkyDepth();
     testInterleavedNoise();
     testLitInScatter();
@@ -1269,6 +1811,9 @@ int main() {
     testPenumbraPixels();
     testShadowDepthWeight();
     testPixelsPerUnit();
+    testTerrainCellColorsGolden();
+    testTerrainVertexColorLights();
+    testTerrainTextureAnims();
     testBuildTerrainNormals();
     testCofactorNormal();
     testTerminatorShadow();
@@ -1280,9 +1825,7 @@ int main() {
     testFrustumExitT();
     testRaySphereSpan();
     testTmemAverage();
-    testExhaustLights();
     testTransformScale();
-    testExhaustKeyForPart();
     testCosineHemisphereDir();
     testAoWeightAndSchlick();
     testRoughReflectDir();
@@ -1290,6 +1833,7 @@ int main() {
     testDrawAverageColor();
     testComposeFactor();
     testPassGateAndReflectionReceiver();
+    testTerrainWaterLayers();
     std::printf("rs64_lights_test: OK\n");
     return 0;
 }

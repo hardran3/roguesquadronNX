@@ -1,4 +1,4 @@
-#include "mp_core.h"
+#include "core/mp_core.h"
 #include <algorithm>
 #include "check.h"
 #include <cstdio>
@@ -44,6 +44,38 @@ static void test_shared_life_outcomes() {
     CHECK(shared_life(2, true) == LifeOutcome::Ignore);
 }
 
+// Forward and down as buildTransformMatrixFromEulerAngles (heading, pitch) then the roll multiply make them.
+static void glider_axes(float h_deg, float p_deg, float r_deg, Vec3* fwd, Vec3* down) {
+    const float k = 3.14159265f / 180.0f;
+    const float sa = std::sin(h_deg * k), ca = std::cos(h_deg * k), sb = std::sin(p_deg * k), cb = std::cos(p_deg * k), sc = std::sin(r_deg * k), cc = std::cos(r_deg * k);
+    *fwd = {-sa * cb, sb, ca * cb};
+    *down = {sc * ca + cc * sa * sb, cc * cb, sc * sa - cc * ca * sb};
+}
+
+static void test_glider_angles_round_trip() {
+    const float cases[][3] = {{30.0f, 10.0f, -20.0f}, {-150.0f, -5.0f, 45.0f}, {-1.57f, 0.0f, 0.968f}, {0.0f, 0.0f, 0.0f}};
+    for (const auto& c : cases) {
+        Vec3 f, d;
+        glider_axes(c[0], c[1], c[2], &f, &d);
+        const GliderAngles g = glider_angles(f, d);
+        CHECK(std::fabs(g.heading - c[0]) < 0.01f && std::fabs(g.pitch - c[1]) < 0.01f && std::fabs(g.roll - c[2]) < 0.01f);
+    }
+    // The spectating client's craft from a live read: heading -180 and roll 124.4 gave forward (0, 0, -1) and down (-0.825, -0.565, 0).
+    const GliderAngles live = glider_angles({-8.7e-8f, 0.0f, -1.0f}, {-0.824865f, -0.56533f, 7.2e-8f});
+    CHECK(std::fabs(std::fabs(live.heading) - 180.0f) < 0.01f && std::fabs(live.pitch) < 0.01f && std::fabs(live.roll - 124.42f) < 0.05f);
+}
+
+static void test_craft_frame_round_trip() {
+    // The camera of a held Beggar's Canyon frame: about 0.94 behind and 0.72 above the T-16.
+    Vec3 f, d;
+    glider_axes(-29.6f, 1.2f, 41.0f, &f, &d);
+    const Vec3 pos = {137.06f, -3.54f, 88.58f}, cam = {137.01f, -3.94f, 87.46f};
+    const Vec3 local = to_craft_frame(cam, pos, f, d);
+    const Vec3 back = from_craft_frame(local, pos, f, d);
+    CHECK(std::fabs(back.x - cam.x) < 1e-3f && std::fabs(back.y - cam.y) < 1e-3f && std::fabs(back.z - cam.z) < 1e-3f);
+    CHECK(to_craft_frame({1.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {0.0f, 1.0f, 0.0f}).x == 1.0f);
+}
+
 static void test_spectate_pad_keeps_only_start() {
     uint8_t pad[6] = {0xFF, 0xFF, 0x50, 0xB0, 1, 0};
     spectate_pad(pad, 0, 0x2000);
@@ -79,6 +111,16 @@ static void test_interp_puppet_midpoint_and_extrapolation() {
     CHECK(std::fabs(p.sample(5.0).pos.x - (1.0f + 10.0f * (float)kPuppetCoastS)) < 1e-3f);
     // Before the oldest: the oldest.
     CHECK(std::fabs(p.sample(0.1).pos.x - 0.0f) < 1e-4f);
+}
+
+static void test_interp_puppet_extrapolates_the_sent_track_not_the_sent_velocity() {
+    // A sender at 20 fps reporting velocity as if at 30 (15 units/s for a real 10): the coast follows the samples' own slope.
+    Puppet p;
+    p.set_interp(0.05);
+    p.on_state(at_x(0.0f, 15.0f), 0.05, 0.0);
+    p.on_state(at_x(0.5f, 15.0f), 0.10, 0.05);
+    // now 0.2 -> render time 0.2 - 0.05 - 0.05 = 0.1: 0.05 s past the newest.
+    CHECK(std::fabs(p.sample(0.2).pos.x - 1.0f) < 1e-3f);
 }
 
 static void test_interp_puppet_ignores_jitter() {
@@ -155,6 +197,16 @@ static void test_puppet_model() {
     CHECK(puppet_model(-1) == -1);
     CHECK(std::string(wingman_model_name(1)) == "wmywng" && std::string(wingman_model_name(7)) == "t16");
     CHECK(wingman_model_name(8) == nullptr && wingman_model_name(-1) == nullptr);
+}
+
+static void test_level_entry_wire() {
+
+    // Host unlocked to 18 (mod levels from 19), client to 15 (from 16): the first mod level is 19 there, 16 here.
+    CHECK(entry_to_wire(19, 19) == 0x80);
+    CHECK(entry_from_wire(entry_to_wire(19, 19), 16) == 16);
+    CHECK(entry_from_wire(entry_to_wire(20, 19), 16) == 17);
+    CHECK(entry_from_wire(entry_to_wire(12, 19), 16) == 12);
+    CHECK(entry_from_wire(-1, 16) == -1);
 }
 
 static void test_pad2_bytes_idle_when_recording_ends() {
@@ -357,6 +409,23 @@ static void test_imposter_fire_cooldown() {
     CHECK(idle == 2);
 }
 
+static void test_imposter_atst_record() {
+    std::vector<uint8_t> ram(kRdramSpan, 0xCC);
+    build_imposter_atst_record(ram.data(), Vec3{1.0f, 2.0f, 3.0f});
+    auto b = [&](uint32_t a) { return ram[(a - 0x80000000u) ^ 3]; };
+    auto w = [&](uint32_t a) { return (uint32_t)b(a) << 24 | (uint32_t)b(a + 1) << 16 | (uint32_t)b(a + 2) << 8 | b(a + 3); };
+    CHECK(b(kImposterRec + 0x0) == 0x00 && b(kImposterRec + 0x1) == 0x1F);
+    CHECK(w(kImposterRec + 0x10) == 0x3F800000u);
+    CHECK(w(kImposterRec + 0x28) == 0x3CA3D70Au && w(kImposterRec + 0x30) == 0x3CA3D70Au);
+
+    // No path: +0x8C points at the '-' name.
+    CHECK(w(kImposterRec + 0x8C) == 0xF0u && b(kImposterRec + 0xF0) == '-');
+    CHECK(w(kImposterRec + 0x90) == 0x3EC7AE14u);
+    CHECK(w(kImposterRec + 0x6C) == 1000u);
+    CHECK(std::fabs(atst_walk_phase(0.75f, 0.5f, 1.0f) - 0.25f) < 1e-6f);
+    CHECK(atst_walk_phase(0.5f, 3.0f, 0.0f) == 0.5f);
+}
+
 static void test_imposter_record_layout() {
     std::vector<uint8_t> ram(kRdramSpan, 0xCC);
     build_imposter_record(ram.data(), Vec3{1.0f, 2.0f, 3.0f});
@@ -477,51 +546,69 @@ static void test_puppet_blends_small_errors_and_snaps_big_ones() {
     CHECK(p.step(1.0 + 1.0 / 30, 1.0f / 30).pos.x == 100.0f);
 }
 
-static void test_skip_share_sends_local_skips_but_not_its_own_echo() {
+static void test_play_clock_steps_evenly_through_uneven_frames() {
+    PlayClock c;
+    // The first frame starts on wall time.
+    CHECK(c.advance(10.0, 1.0 / 30) == 10.0);
+    // Frames arriving 10 ms early or late still step about one game frame, only easing toward wall time.
+    const double a = c.advance(10.0 + 1.0 / 30 + 0.010, 1.0 / 30);
+    CHECK(a > 10.0 + 1.0 / 30 && a < 10.0 + 1.0 / 30 + 0.002);
+    const double b = c.advance(10.0 + 2.0 / 30 - 0.010, 1.0 / 30);
+    CHECK(b > a + 1.0 / 30 - 0.003 && b < a + 1.0 / 30 + 0.001);
+    // A long gap (a pause) jumps to wall time.
+    CHECK(c.advance(20.0, 1.0 / 30) == 20.0);
+}
+
+static void test_skip_share_stops_once_the_skip_took() {
+    // START keeps pulsing until the skip lands (the game counted it, or one pulse for the launch), then nothing carries into the loading or the next scene.
     SkipShare k;
-    CHECK(!k.on_local(false, 0.0));
-    CHECK(k.on_local(true, 0.0));
-    // A skip this side made by pressing START for the other player is not sent back.
-    k.on_remote(1.0);
-    CHECK(k.press(1.0, true));
-    CHECK(!k.on_local(true, 1.2));
-    CHECK(!k.press(1.3, false));
-    CHECK(k.on_local(true, 1.0 + SkipShare::kEchoS + 0.5));
+    k.on_remote(0x0101);
+    CHECK(k.press(1.0, true, 0x0101));
+    CHECK(!k.pulsed(1.0 + SkipShare::kPulseS * 0.5));
+    CHECK(k.pulsed(1.0 + SkipShare::kPulseS * 1.5));
+    CHECK(k.press(1.0 + SkipShare::kPulseS * 4.5, true, 0x0101));
+    k.landed();
+    CHECK(!k.press(1.0 + SkipShare::kPulseS * 6.5, true, 0x0101));
+    CHECK(!k.pulsed(2.0));
 }
 
 static void test_skip_share_presses_start_until_the_cinematic_ends() {
     SkipShare k;
-    CHECK(!k.press(0.0, true));
-    k.on_remote(1.0);
+    CHECK(!k.press(0.0, true, 0x0101));
+    k.on_remote(0x0101);
     // Not in a cutscene yet (still loading): no press, but the skip waits.
-    CHECK(!k.press(1.5, false));
+    CHECK(!k.press(1.5, false, 0x0100));
     // The cutscene starts: START pulses (pressed, then released, then pressed again) so the game sees fresh presses.
-    CHECK(k.press(2.0, true));
-    CHECK(!k.press(2.0 + SkipShare::kPulseS * 1.5, true));
-    CHECK(k.press(2.0 + SkipShare::kPulseS * 2.5, true));
+    CHECK(k.press(2.0, true, 0x0101));
+    CHECK(!k.press(2.0 + SkipShare::kPulseS * 1.5, true, 0x0101));
+    CHECK(k.press(2.0 + SkipShare::kPulseS * 2.5, true, 0x0101));
     // The cutscene ended: the skip is used up and a later cutscene plays.
-    CHECK(!k.press(3.0, false));
-    CHECK(!k.press(4.0, true));
+    CHECK(!k.press(3.0, false, 0x0101));
+    CHECK(!k.press(4.0, true, 0x0102));
 }
 
-static void test_skip_share_ends_with_its_scene() {
-    // A skip that pressed through one scene (the hangar launch) does not carry into the next (the crawl).
+static void test_skip_share_lands_on_its_own_scene() {
+    // A skip for a later scene waits however long this side takes to reach it, and skips nothing before it.
     SkipShare k;
-    k.on_remote(0.0);
-    CHECK(k.press(0.5, true));
-    k.end_scene();
-    CHECK(!k.press(0.6, true));
-    // A skip still waiting for its scene (not pressed yet) survives a scene change.
-    SkipShare w;
-    w.on_remote(0.0);
-    w.end_scene();
-    CHECK(w.press(0.5, true));
-}
-
-static void test_skip_share_expires() {
-    SkipShare k;
-    k.on_remote(0.0);
-    CHECK(!k.press(SkipShare::kWaitS + 0.1, true));
+    k.on_remote(0x0203);
+    CHECK(!k.press(0.0, true, 0x0201));
+    CHECK(!k.press(60.0, true, 0x0202));
+    CHECK(k.press(61.0, true, 0x0203));
+    // A skip for a scene this side already finished is dropped, not carried into the next one.
+    SkipShare late;
+    late.on_remote(0x0201);
+    CHECK(!late.press(0.0, true, 0x0202));
+    CHECK(!late.press(1.0, true, 0x0201));
+    // A skip for this scene that arrives after it ended waits, then drops when the next scene starts.
+    SkipShare ended;
+    ended.on_remote(0x0105);
+    CHECK(!ended.press(0.0, false, 0x0105));
+    CHECK(!ended.press(1.0, true, 0x0106));
+    // A new phase (mission init) passes every scene of the last one; the phase byte wraps.
+    SkipShare wrap;
+    wrap.on_remote(0x0001);
+    CHECK(!wrap.press(0.0, true, 0xFF05));
+    CHECK(wrap.press(1.0, true, 0x0001));
 }
 
 static void test_puppet_axes_stay_orthonormal_through_a_reversal() {
@@ -680,6 +767,32 @@ static void test_hash_reads_relocated_objective_counts() {
     const FrameHash c = hash_frame(ram.data());
     CHECK(b.combined == c.combined);
 }
+static void test_objective_ledger_settles_only_unconfirmed_writes() {
+    ObjectiveLedger l;
+    int32_t counts[ObjectiveLedger::kSlots] = {};
+    uint8_t bools[ObjectiveLedger::kSlots] = {};
+    l.snapshot(counts, bools, 0.0);
+    // A client kill the host then counts: nothing owed.
+    l.dropped_count(3, 1, 1.0);
+    counts[3] = 1;
+    l.snapshot(counts, bools, 1.2);
+    // A host kill whose snapshot came before the mirrored death: the credit pays it.
+    counts[3] = 2;
+    l.snapshot(counts, bools, 2.0);
+    l.dropped_count(3, 1, 2.1);
+    // A write the host never showed within the window is its call, not owed.
+    l.dropped_count(4, 1, 2.5);
+    l.snapshot(counts, bools, 6.0);
+    // The host goes silent right after two kills and a boolean.
+    l.dropped_count(3, 1, 6.1);
+    l.dropped_count(3, 2, 6.2);
+    l.dropped_bool(7, 1, 6.2);
+    l.dropped_count(5, -1, 6.2);
+    const ObjectiveLedger::Owed o = l.settle();
+    CHECK(o.counts.size() == 1 && o.counts.at(3) == 3);
+    CHECK(o.bools.size() == 1 && o.bools.at(7) == 1);
+    CHECK(l.settle().counts.empty());
+}
 int main() {
     // The relocation tests use the mod's table, as rs64_mp_register installs it.
     set_moved_ranges({std::begin(kMovedRanges), std::end(kMovedRanges)});
@@ -688,6 +801,7 @@ int main() {
     test_poison_covers_only_moved_ranges();
     test_first_unpoisoned_reports_lowest_write();
     test_hash_reads_relocated_objective_counts();
+    test_objective_ledger_settles_only_unconfirmed_writes();
 #ifdef _WIN32
     // Report failed checks on stderr instead of the Debug CRT's modal dialog.
     _set_error_mode(_OUT_TO_STDERR);
@@ -708,6 +822,7 @@ int main() {
     test_imposter_stays_above_ground();
     test_imposter_fire_cooldown();
     test_imposter_record_layout();
+    test_imposter_atst_record();
     test_clear_imposter_record_zeroes_only_the_record();
     test_imposter_spawn_pos_is_unfused();
     test_imposter_spawn_ok_rejects_failed_spawns();
@@ -717,22 +832,26 @@ int main() {
     test_puppet_blends_small_errors_and_snaps_big_ones();
     test_puppet_axes_stay_orthonormal_through_a_reversal();
     test_puppet_turns_smoothly_for_small_heading_changes();
-    test_skip_share_sends_local_skips_but_not_its_own_echo();
+    test_skip_share_stops_once_the_skip_took();
+    test_play_clock_steps_evenly_through_uneven_frames();
     test_skip_share_presses_start_until_the_cinematic_ends();
-    test_skip_share_ends_with_its_scene();
-    test_skip_share_expires();
+    test_skip_share_lands_on_its_own_scene();
     test_mesh_loaded_walks_the_name_hash();
     test_puppet_snap_jumps_to_target();
     test_pad2_bytes_masks_start_and_marks_connected();
     test_pad2_bytes_idle_when_recording_ends();
     test_shared_life_outcomes();
     test_spectate_pad_keeps_only_start();
+    test_glider_angles_round_trip();
+    test_craft_frame_round_trip();
     test_craft_barrier();
     test_browse_report();
     test_hud_message();
     test_interp_puppet_midpoint_and_extrapolation();
+    test_interp_puppet_extrapolates_the_sent_track_not_the_sent_velocity();
     test_interp_puppet_ignores_jitter();
     test_puppet_model();
+    test_level_entry_wire();
     test_team_triggers_first_enter_last_exit();
     test_team_triggers_ignore_repeats_and_strays();
     test_team_triggers_forget_and_reset();

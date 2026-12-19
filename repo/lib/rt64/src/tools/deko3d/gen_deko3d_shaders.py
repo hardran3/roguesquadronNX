@@ -798,8 +798,8 @@ def main():
 
             spv = debug_dir / "spirv" / (name + ".spv")
             extra = list(call["extra"])
-            if name.startswith("RasterPS") and "RT64_SINGLE_OUTPUT" not in extra:
-                extra += ["-D", "RT64_SINGLE_OUTPUT"]
+            if name.startswith("RasterPS") and "NO_DUAL_SRC_BLEND" not in extra:
+                extra += ["-D", "NO_DUAL_SRC_BLEND"]
             dxc_cmd = [args.dxc, "-spirv", "-fspv-target-env=vulkan1.0", "-fvk-use-dx-layout"]
             dxc_cmd += OPT_SETS[kind] + ["-I", str((rt64 / "src").resolve())] + extra
             dxc_cmd += [str(rt64 / call["source"]), "-Fo", str(spv)]

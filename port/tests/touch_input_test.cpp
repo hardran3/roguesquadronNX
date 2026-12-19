@@ -6,9 +6,26 @@
 #include "input/touch_input.h"
 #include "input/touch_menu.h"
 #include "input/touch_config.h"
+#include "game/menus/menu_layout.h"
 #include <string>
 
 using namespace rs64::touch;
+
+// menu_config.cpp's pause array lookup: with no mod pause pages the game reads its own arrays.
+extern "C" unsigned rs64_pause_array_for(uint8_t*, unsigned, unsigned native) {
+    return native;
+}
+
+// The text field the front-end test puts at entry 1; none elsewhere.
+static int g_field_w = 0;
+
+extern "C" int rs64_menu_input_box(int slot, int* x)
+{
+
+    *x = 100;
+
+    return slot == 1 ? g_field_w : 0;
+}
 
 static int g_fail = 0;
 #define CHECK(cond) do { if (!(cond)) { ++g_fail; std::fprintf(stderr, "FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond); } } while (0)
@@ -499,20 +516,37 @@ static void test_list_horizontal_fine_drag() {
     e.finger(1, FingerEvent::Up, 0.30f + 0.016f / 2.0f, 0.50f, 1100);
 }
 
-// Vertical drags in lists move between entries: one step at 0.08, then one per 0.05.
+// Vertical drags in the pause menu move between entries: one step at 0.08, then one per 0.05.
 static void test_list_vertical_drag_steps() {
-    Engine e = make_engine(Context::ListMenu);
+    Engine e = make_engine(Context::PauseMenu);
     e.finger(1, FingerEvent::Down, 0.30f, 0.30f, 0);
     e.finger(1, FingerEvent::Move, 0.30f, 0.30f + 0.19f, 900);
     int presses = 0;
     bool was = false;
     for (int i = 0; i < 40; ++i) {
-        const bool now = e.poll(Context::ListMenu, 901 + i).y < -0.9f;
+        const bool now = e.poll(Context::PauseMenu, 901 + i).y < -0.9f;
         if (now && !was) ++presses;
         was = now;
     }
     CHECK(presses == 3);
     e.finger(1, FingerEvent::Up, 0.30f, 0.49f, 1000);
+}
+
+// Vertical drags on list pages do nothing (their scrollbar scrolls them) and never count as a tap.
+static void test_list_vertical_drag_inert() {
+    Engine e = make_engine(Context::ListMenu);
+    e.finger(1, FingerEvent::Down, 0.30f, 0.30f, 0);
+    e.finger(1, FingerEvent::Move, 0.30f, 0.30f + 0.19f, 100);
+    bool any = false;
+    for (int i = 0; i < 40; ++i) {
+        const Pad o = e.poll(Context::ListMenu, 101 + i);
+        any = any || o.y != 0.0f || o.buttons != 0;
+    }
+    e.finger(1, FingerEvent::Up, 0.30f, 0.49f, 200);
+    for (int i = 0; i < 10; ++i) {
+        any = any || e.poll(Context::ListMenu, 201 + i).buttons != 0;
+    }
+    CHECK(!any);
 }
 
 static void test_pause_drag_scrubs_and_tap_confirms() {
@@ -531,6 +565,24 @@ static void test_pause_drag_scrubs_and_tap_confirms() {
     e.finger(3, FingerEvent::Down, 0.50f, 0.70f, 600);
     e.finger(3, FingerEvent::Up, 0.50f, 0.70f, 640);
     CHECK((e.poll(Context::PauseMenu, 641).buttons & A) != 0);
+}
+
+// A tap's press waits for the game to read the pad; if the page changed by then (a slow page load), it is dropped, not pressed on the new page.
+static void test_tap_dropped_when_page_changes() {
+    Engine e = make_engine(Context::ListMenu);
+    uint64_t page = 1;
+    e.set_menu_page([&] { return page; });
+    e.set_menu_tap([&](float, float) { return TapAction::Confirm; });
+    e.tap(Context::ListMenu, 0.50f, 0.50f);
+    CHECK((e.poll(Context::ListMenu, 41).buttons & A) != 0);
+    for (int i = 0; i < 10; ++i) {
+        e.poll(Context::ListMenu, 42 + i);
+    }
+    e.tap(Context::ListMenu, 0.50f, 0.50f);
+    page = 2;
+    for (int i = 0; i < 20; ++i) {
+        CHECK((e.poll(Context::ListMenu, 541 + i).buttons & A) == 0);
+    }
 }
 
 static void test_pause_touch_highlights_directly() {
@@ -679,6 +731,21 @@ static void test_inject_one_poll() {
     CHECK(NEAR(e.poll(Context::ListMenu, 2).x, 0.0f));
 }
 
+// With a frame count, a press holds through the frame it starts in plus its polls in whole game frames, however often the host polls.
+static void test_inject_counts_game_frames() {
+    Engine e = make_engine(Context::ListMenu);
+    e.set_frame(10);
+    e.poll(Context::ListMenu, 1);
+    e.inject(A, 0.0f, 0.0f, 1);
+    CHECK(e.poll(Context::ListMenu, 2).buttons & A);
+    CHECK(e.poll(Context::ListMenu, 3).buttons & A);
+    e.set_frame(11);
+    CHECK(e.poll(Context::ListMenu, 4).buttons & A);
+    CHECK(e.poll(Context::ListMenu, 5).buttons & A);
+    e.set_frame(12);
+    CHECK((e.poll(Context::ListMenu, 6).buttons & A) == 0);
+}
+
 // Horizontal fine-drag nudges are single-poll presses (one game frame = one slider unit).
 static void test_fine_nudge_is_one_poll() {
     Engine e = make_engine(Context::ListMenu);
@@ -756,6 +823,17 @@ static void test_disabled_does_nothing() {
     CHECK(!p.has_input && p.buttons == 0);
 }
 
+// The gamepad gyro uses the same mouse-like curve: zero under the noise floor, pitch_min + gain past it, capped at full.
+static void test_gyro_stick_curve() {
+
+    const Config c;
+
+    CHECK(gyro_stick(0.01f, c) == 0.0f);
+    CHECK(NEAR(gyro_stick(0.5f, c), c.pitch_min + c.pitch_gain * 0.5f));
+    CHECK(NEAR(gyro_stick(-0.5f, c), -(c.pitch_min + c.pitch_gain * 0.5f)));
+    CHECK(gyro_stick(10.0f, c) == 1.0f);
+}
+
 static void test_gyro_off_is_neutral() {
     Engine e = make_engine();
     e.tilt(0.5f, true);
@@ -794,8 +872,8 @@ static void setup_menu(uint8_t count, uint8_t current, uint16_t active) {
     for (int i = 0; i < count; ++i) {
         wstr(0x80300000 + i * 0x40, labels[i]);
         ww(G + 0x08 + 4 * i, 0x80300000 + i * 0x40);
-        wh(G + 0x30 + 4 * i, 0);
-        wh(G + 0x32 + 4 * i, 0);
+        wh(G + rs64::menu::kRowPos + 4 * i, 0);
+        wh(G + rs64::menu::kRowPos + 2 + 4 * i, 0);
         float one = 1.0f;
         uint32_t bits;
         std::memcpy(&bits, &one, 4);
@@ -895,8 +973,8 @@ static void test_main_menu_calibration() {
     setup_menu(2, 0, 0x03);
     wb(0x800CE730 + 0x04, 0);
     wh(0x800CE730 + 0x96, 165);
-    wh(0x800CE730 + 0x30, -156);
-    wh(0x800CE730 + 0x34, -143);
+    wh(0x800CE730 + rs64::menu::kRowPos, -156);
+    wh(0x800CE730 + rs64::menu::kRowPos + 4, -143);
     MenuSnapshot s{};
     std::vector<Box> bx;
     CHECK(read_menu(g_ram.data(), &s, &bx, 2340, 1080));
@@ -909,12 +987,31 @@ static void test_controller_settings_back() {
     setup_menu(1, 0, 0x01);
     wb(0x800CE730 + 0x04, 5);
     wh(0x800CE730 + 0x96, -90);
-    wh(0x800CE730 + 0x32, 283);
+    wh(0x800CE730 + rs64::menu::kRowPos + 2, 283);
     MenuSnapshot s{};
     std::vector<Box> bx;
     CHECK(read_menu(g_ram.data(), &s, &bx, 2340, 1080));
     const float top = bx.empty() ? -1.0f : bx[0].y0 * 240.0f + g_menu_layout.line_h * 0.2f;
     CHECK(std::fabs(top - 216.3f) < 1.0f);
+}
+
+// A text field is tapped and drawn over its whole box (center 100, width 300 in menu units), whatever is typed in it.
+static void test_text_field_box() {
+    setup_menu(3, 0, 0x07);
+    wb(0x800CE730 + 0x04, 13);
+    MenuSnapshot s{};
+    std::vector<Box> bx;
+
+    g_field_w = 300;
+    CHECK(read_menu(g_ram.data(), &s, &bx, 1280, 960));
+    g_field_w = 0;
+
+    const float unit = g_menu_layout.x_scale;
+    float x0, x1, y;
+
+    n64_to_window(g_menu_layout.center_x - 50 * unit, 0, 1280, 960, &x0, &y);
+    n64_to_window(g_menu_layout.center_x + 250 * unit, 0, 1280, 960, &x1, &y);
+    CHECK(bx.size() == 3 && NEAR(bx[1].x0, x0) && NEAR(bx[1].x1, x1) && !NEAR(bx[0].x0, x0));
 }
 
 // SELECT GAME: the side save slots (320x240: x 35..92 and 229..287, y 165..215) step left/right; elsewhere no action.
@@ -950,21 +1047,23 @@ static void test_craft_select_taps() {
 }
 
 // Front-end screen u16 @0x800CFF50 (menu overlay main loop): 2 = menu tree, 1 = SELECT LEVEL, 0 = SELECT YOUR CRAFT.
-// SELECT GAME is the menu tree with menu id 1 and entry 0 typed as a save slot (type byte 0x800CE758 == 3).
+// SELECT GAME is the menu tree with menu id 1 and entry 0 typed as a save slot (type byte 3).
 static void test_account_screen() {
+    const uint32_t type0 = 0x800CE730 + rs64::menu::kRowType;
+
     setup_menu(4, 0, 0x0F);
     wb(0x800CE730 + 0x04, 1);
-    wb(0x800CE758, 3);
+    wb(type0, 3);
     wh(0x800CFF50, 2);
     CHECK(account_screen(g_ram.data()) == AccountScreen::SelectGame);
-    wb(0x800CE758, 0);
+    wb(type0, 0);
     CHECK(account_screen(g_ram.data()) == AccountScreen::NotAccount);   // ENTER NAME / erase confirm: normal list handling
     wh(0x800CFF50, 1);
     CHECK(account_screen(g_ram.data()) == AccountScreen::Levels);
     wh(0x800CFF50, 0);
     CHECK(account_screen(g_ram.data()) == AccountScreen::Craft);
     wh(0x800CFF50, 2);
-    wb(0x800CE758, 3);
+    wb(type0, 3);
     wb(0x800CE730 + 0x04, 2);
     CHECK(account_screen(g_ram.data()) == AccountScreen::NotAccount);
 }
@@ -982,7 +1081,7 @@ static void test_level_select_arrows() {
 static void test_sound_slider_bar() {
     setup_menu(4, 1, 0x0F);
     wb(0x800CE730 + 0x04, 6);
-    wb(0x800CE730 + 0x28 + 1, 22);
+    wb(0x800CE730 + rs64::menu::kRowType + 1, 22);
     SliderBar bar{};
     CHECK(!sound_slider(g_ram.data(), 0, 2340, 1080, &bar));
     CHECK(sound_slider(g_ram.data(), 1, 2340, 1080, &bar));
@@ -996,6 +1095,14 @@ static void test_sound_slider_bar() {
     CHECK(std::abs(slider_value_at(bar, (lx + rx) / 2) - 64) <= 1);
     CHECK(slider_value_at(bar, lx - 0.05f) == 0);
     CHECK(bar.y0 < my && my < bar.y1);
+
+    // A mod page can fill all 12 rows (DRAW DISTANCE on Display Settings) and still has its bar.
+    wb(0x800CE730 + 0x95, rs64::menu::kMenuRows);
+    CHECK(sound_slider(g_ram.data(), 1, 2340, 1080, &bar));
+    wb(0x800CE730 + 0x95, rs64::menu::kMenuRows + 1);
+    CHECK(!sound_slider(g_ram.data(), 1, 2340, 1080, &bar));
+    wb(0x800CE730 + 0x95, 4);
+
     write_volume(g_ram.data(), 1, 77);
     CHECK(read_volume(g_ram.data(), 1) == 77);
     CHECK(g_ram[(0x80130B61 - 0x80000000) ^ 3] == 77);
@@ -1176,6 +1283,49 @@ static void test_fill_width_screen() {
     CHECK(std::fabs(fill_w / fit_w - 2.1667f / 1.446f) < 0.02f);
 }
 
+// Mod pages (menu ids 13+, menu_config.cpp FIRST_PAGE_ID) are drawn in the menu tree, so their boxes fit the image like OPTIONS (id 2).
+static void test_mod_page_fits() {
+    setup_menu(3, 0, 0x07);
+    wb(0x800CE730 + 0x04, 2);
+    MenuSnapshot s{};
+    std::vector<Box> fit;
+    CHECK(read_menu(g_ram.data(), &s, &fit, 1920, 1080));
+    std::vector<Box> page;
+    wb(0x800CE730 + 0x04, 14);
+    CHECK(read_menu(g_ram.data(), &s, &page, 1920, 1080));
+    CHECK(!fit.empty() && !page.empty() && NEAR(fit[0].y0, page[0].y0) && NEAR(fit[0].x0, page[0].x0));
+}
+
+// With the entry's laid-out text element readable (font group 5 slot i: table 0x8009FC10), the box spans its drawn glyphs: element x plus the
+// first glyph's x to the last glyph's x plus one advance, times the element's scale, whatever the label's length or tab stops.
+static void test_box_from_text_element() {
+    setup_menu(3, 0, 0x07);
+    const uint32_t rec = 0x80400000, elem = 0x80400100, xy = 0x80400200;
+    ww(0x8009FC10 + 5 * 4, rec);
+    ww(rec + 0x34 + 4 * 1, elem);
+    wh(elem + 8, 3);
+    ww(elem + 0x10, xy);
+    float f = -200.0f;
+    uint32_t bits;
+    std::memcpy(&bits, &f, 4);
+    ww(elem + 0x18, bits);
+    f = 0.5f;
+    std::memcpy(&bits, &f, 4);
+    ww(elem + 0x24, bits);
+    wh(xy + 0, 100);
+    wh(xy + 4, 120);
+    wh(xy + 8, 140);
+    MenuSnapshot s{};
+    std::vector<Box> bx;
+    CHECK(read_menu(g_ram.data(), &s, &bx, 1920, 1080));
+    float x0 = 0.0f, x1 = 0.0f, unused = 0.0f;
+    const float L = 160.0f + (-200.0f + 100.0f * 0.5f) * g_menu_layout.x_scale, R = 160.0f + (-200.0f + 160.0f * 0.5f) * g_menu_layout.x_scale;
+    n64_to_window(L, 100.0f, 1920, 1080, &x0, &unused);
+    n64_to_window(R, 100.0f, 1920, 1080, &x1, &unused);
+    CHECK(bx.size() == 3 && NEAR(bx[1].x0, x0) && NEAR(bx[1].x1, x1));
+    ww(0x8009FC10 + 5 * 4, 0);
+}
+
 // The screen var goes stale outside the pilot flow: after an attract demo the main menu reads 4 and OPTIONS reads 0.
 // Menu ids decide instead: fill only for the media hub (id 10+), account screens only under the account menu (id 1).
 static void test_stale_screen_var() {
@@ -1225,8 +1375,8 @@ static void test_classify() {
     CHECK(classify(1, "menu.biographies", false, false) == Context::ListMenu);
     CHECK(classify(1, "menu.elite_rogues", false, false) == Context::ListMenu);
     CHECK(classify(1, "menu.passcodes", false, false) == Context::Wheel);
-    CHECK(classify(1, "menu.media", false, false) == Context::ListMenu);
-    CHECK(classify(1, "menu.account.level_select", false, false) == Context::Carousel);
+    CHECK(classify(1, "menu.showroom", false, false) == Context::ListMenu);
+    CHECK(classify(1, "menu.level_select", false, false) == Context::Carousel);
     CHECK(classify(1, "mission", false, false) == Context::Carousel);
     CHECK(classify(0, "mission", false, false) == Context::Flight);
     CHECK(classify(0, "mission", true, false) == Context::PauseMenu);
@@ -1234,6 +1384,7 @@ static void test_classify() {
     CHECK(classify(2, "cinematic", false, false) == Context::Cutscene);
     CHECK(classify(-1, "unknown", false, false) == Context::Cutscene);
     CHECK(classify(1, nullptr, false, false) == Context::Carousel);
+    CHECK(classify(1, "attribution", false, false) == Context::Cutscene);
 }
 
 static void test_config_roundtrip() {
@@ -1262,10 +1413,13 @@ int main() {
     test_hitbox_widescreen();
     test_classify();
     test_fill_width_screen();
+    test_mod_page_fits();
+    test_box_from_text_element();
     test_stale_screen_var();
     test_heap_label_entry();
     test_main_menu_calibration();
     test_controller_settings_back();
+    test_text_field_box();
     test_select_game_slots();
     test_level_select_arrows();
     test_account_screen();
@@ -1281,6 +1435,7 @@ int main() {
     test_pause_slider_value();
     test_sound_slider_bar();
     test_gyro_off_is_neutral();
+    test_gyro_stick_curve();
     test_gyro_only_in_flight();
     test_stick_center_deflect_release();
     test_stick_defaults();
@@ -1296,13 +1451,16 @@ int main() {
     test_wheel_side_hold();
     test_list_horizontal_fine_drag();
     test_list_vertical_drag_steps();
+    test_list_vertical_drag_inert();
     test_pause_drag_scrubs_and_tap_confirms();
+    test_tap_dropped_when_page_changes();
     test_pause_touch_highlights_directly();
     test_list_tap_calls_menu_and_pulses_a();
     test_carousel_tap_offers_menu_then_a();
     test_taps_outside_picture_ignored();
     test_carousel_tap_direction();
     test_inject_one_poll();
+    test_inject_counts_game_frames();
     test_fine_nudge_is_one_poll();
     test_cutscene_tap_is_start_and_back_is_b();
     test_arbitration();

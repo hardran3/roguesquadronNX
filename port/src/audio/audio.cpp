@@ -1,19 +1,39 @@
 #include "audio/audio.h"
+#include "audio/surround.h"
 
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 #include "os_compat.h"
 #include "ultramodern/ultra64.h"
+#include "ultramodern/ultramodern.hpp"
 #include "util/debug_logs.h"
+#include "video/video_config.h"
+
+#if defined(RS64_OPENXR)
+#include "video/vr_openxr.h"
+#endif
+
 #ifdef _WIN32
 #include "SDL.h"
 #else
 #include "SDL2/SDL.h"
+#endif
+
+#if defined(__EMSCRIPTEN__)
+#include "audio/audio_web.h"
+#endif
+
+#if defined(__ANDROID__)
+#include <aaudio/AAudio.h>
+#include <algorithm>
+#include <mutex>
 #endif
 
 using recomp::dbg::env_on;
@@ -23,13 +43,6 @@ static inline uint32_t rdram_be32(const uint8_t* rdram, uint32_t off)
 {
     return (uint32_t(rdram[(off + 0) ^ 3]) << 24) | (uint32_t(rdram[(off + 1) ^ 3]) << 16) | (uint32_t(rdram[(off + 2) ^ 3]) << 8) | uint32_t(rdram[(off + 3) ^ 3]);
 }
-static inline void rdram_wr32(uint8_t* rdram, uint32_t off, uint32_t v) {
-
-    rdram[(off + 0) ^ 3] = (uint8_t)(v >> 24);
-    rdram[(off + 1) ^ 3] = (uint8_t)(v >> 16);
-    rdram[(off + 2) ^ 3] = (uint8_t)(v >> 8);
-    rdram[(off + 3) ^ 3] = (uint8_t)v;
-}
 
 static unsigned g_rs64_audio_underruns = 0;
 
@@ -37,6 +50,74 @@ static unsigned g_rs64_audio_underruns = 0;
 extern RspExitReason factor5_boot (uint8_t* rdram, uint32_t ucode_addr);
 extern RspExitReason musyx_audio  (uint8_t* rdram, uint32_t ucode_addr);
 extern uint8_t dmem[];
+
+namespace rs64::audio {
+    static RearBlocks g_rears;
+    static std::array<int32_t, kRearSamples> g_mix_rear{};
+    static std::array<int16_t, kRearSamples> g_fold_rear{};
+    static std::atomic<bool> g_surround_active{ false };
+    static std::atomic<const uint8_t*> g_rdram{ nullptr };
+
+    bool surround_active()
+    {
+        return g_surround_active.load(std::memory_order_relaxed);
+    }
+}
+
+// The mixer's left and rear (S) buffers in DMEM, 192 samples each. Left is the first sample of each output pair.
+static constexpr uint32_t kMixLeftDmem = 0x3F0;
+static constexpr uint32_t kMixRearDmem = 0xCC0;
+
+// The ucode's DMA write of one 768-byte stereo output buffer passes length - 1.
+static constexpr uint32_t kOutputWriteLen = 0x2FF;
+
+// Called by the per-voice mix loop for each 8 samples it adds to S, with that voice's S contribution and L/R gains (RSP lane order, lane 0 last) and its left-buffer pointer, already advanced past them.
+void rs64_musyx_rear_mix(const int16_t* rear, const int16_t* gain_l, const int16_t* gain_r, uint32_t left_end)
+{
+
+    using namespace rs64::audio;
+
+    const uint32_t first = (left_end - 0x10 - kMixLeftDmem) / 2;
+
+    if (!surround_active() || (first + 8 > kSurroundBlock))
+    {
+        return;
+    }
+
+    for (uint32_t lane = 0; lane < 8; lane++) {
+        const uint32_t at = (first + lane) * 2;
+
+        split_rear(rear[7 - lane], gain_l[7 - lane], gain_r[7 - lane], g_mix_rear[at], g_mix_rear[at + 1]);
+    }
+}
+
+// The fold runs before a pass's voices mix, on the S of the pass before: with the rear going to its own speakers it adds nothing to L/R.
+void rs64_musyx_surround_fold()
+{
+
+    using namespace rs64::audio;
+
+    if (surround_active()) {
+        std::memset(dmem + kMixRearDmem, 0, kSurroundBlock * sizeof(int16_t));
+    }
+}
+
+// A pass's output write: the rear pair its voices just mixed goes with this buffer. Taken at the fold it played a block late, and that lag put every
+// sound on the front speakers whenever both played (the ear places a sound at the speaker it hears first).
+void rs64_musyx_surround_write(uint32_t dram, uint32_t len)
+{
+
+    using namespace rs64::audio;
+
+    if (len != kOutputWriteLen) return;
+
+    for (uint32_t i = 0; i < kRearSamples; i++) {
+        g_fold_rear[i] = clamp_s16(g_mix_rear[i]);
+    }
+
+    g_mix_rear.fill(0);
+    g_rears.put(dram & 0x00FFFFFFu, g_fold_rear.data());
+}
 
 extern "C" uint32_t g_audio_ucode_data_addr;
 extern "C" uint32_t g_audio_ucode_data_size;
@@ -115,6 +196,7 @@ static RspExitReason musyx_audio_runner(uint8_t* rdram, uint32_t ucode_addr)
         if (hitsS || hitsR) s_samp_found = 1;
     }
 
+    g_rdram = rdram;
     std::memset(dmem, 0, 0xFC0);
     uint32_t ud  = g_audio_ucode_data_addr & 0x00FFFFFFu;
     uint32_t uds = g_audio_ucode_data_size;
@@ -142,21 +224,6 @@ static RspExitReason musyx_audio_runner(uint8_t* rdram, uint32_t ucode_addr)
 
     static int s_n = 0;
     ++s_n;
-
-    // Compare the LIVE synth ucode (RAM at OSTask.ucode) vs what the recomp decoded (ROM 0x9ABE0).
-    // IMEM 0x3E8 (jal target of the header DMA) is nop+COP2 in ROM; if live RAM shows mtc0/DMA here
-    // the recomp decoded the WRONG source (toml text_offset stale) — that's the synth-silence root.
-    if (recomp::os::getenv("ROGUESQ_LOG_UCODESRC") && s_n <= 2)
-    {
-        uint32_t uc = (uint32_t)g_audio_task.t.ucode & 0x00FFFFFFu;
-        auto dump = [&](uint32_t off){ char b[80]; int o=0;
-            for(int k=0;k<16;k++) o+=snprintf(b+o,sizeof(b)-o,"%s%02X",(k%4==0)?" ":"",rdram[(uc+off+k)^3]);
-
-            fprintf(stderr,"[ucodesrc] live RAM ucode(0x%06X)+0x%X:%s\n", uc, off, b); };
-        dump(0x3E8);  // ROM = 00000000 4B271094 C9231800 4B070850 (nop+vector)
-        dump(0x3B0);  // ROM = 40850800 03E00008 40871000 400A3000 (mtc0 DMA)
-        fflush(stderr);
-    }
 
     // Probe the command list the synth will process — does it actually contain voice commands?
     static int s_log_cmdlist = -1;
@@ -268,17 +335,6 @@ static RspExitReason musyx_audio_runner(uint8_t* rdram, uint32_t ucode_addr)
         fflush(stderr);
     }
 
-    // EXPERIMENT (ROGUESQ_BRIDGE_WORD2): the CPU pipeline writes the synth voice data to
-    // data_ptr+0x100, but sets word2 (data_ptr+0x8) to the separate, unfilled -0x689C buffer.
-    // Point word2 back at data_ptr so the synth reads the real voice data it wrote.
-    if (recomp::os::getenv("ROGUESQ_BRIDGE_WORD2")) {
-        uint32_t dp = (uint32_t)g_audio_task.t.data_ptr;
-        uint32_t dpp = dp & 0x00FFFFFFu;
-
-        if (dpp && dpp + 0xC <= 0x800000u)
-            rdram_wr32(rdram, dpp + 8, dp);
-    }
-
     // Run the shared Factor5 boot ucode first — it's the SAME ucode at 0x800825D0
     // that the GFX task uses (rsp/factor5_boot_rsp.toml), and it initializes the DMEM
     // state the synth depends on (beyond just the ucode_data DMA). Reading the
@@ -292,16 +348,13 @@ static RspExitReason musyx_audio_runner(uint8_t* rdram, uint32_t ucode_addr)
     // Writes <PATH>.bin (plain big-endian image, file[i]=rdram[i^3]) + <PATH>.task (OSTask, 0x40 BE bytes).
     static int s_tgt = -2;
 
-    if (s_tgt == -2) {
-        const char* e = recomp::os::getenv("ROGUESQ_DUMP_SYNTH_FRAME");
-        s_tgt = e ? atoi(e) : -1;
-    }
+    if (s_tgt == -2) s_tgt = env_int("ROGUESQ_DUMP_SYNTH_FRAME", -1);
 
     if (s_tgt >= 0 && s_n == s_tgt)
     {
-        const char* base = recomp::os::getenv("ROGUESQ_DUMP_SYNTH_PATH");
+        const char* base = recomp::dbg::env_str("ROGUESQ_DUMP_SYNTH_PATH");
 
-        if (!base || !base[0]) base = "dumps/synth_frame";
+        if (!base) base = "dumps/synth_frame";
 
         char pb[512];
         snprintf(pb, sizeof(pb), "%s.bin", base);
@@ -551,6 +604,155 @@ RspUcodeFunc* get_rsp_microcode(const OSTask* task) {
 // ---------------------------------------------------------------------------
 // Audio (SDL2)
 // ---------------------------------------------------------------------------
+
+#if defined(__EMSCRIPTEN__)
+
+// The browser build sends the same calls to its own output: SDL2's web audio reads its AudioContext from the calling thread, and the game runs on a worker.
+#define SDL_OpenAudioDevice(device, capture, desired, obtained, changes) ::rs64::audio::web::open((desired)->freq)
+#define SDL_CloseAudioDevice(id) ::rs64::audio::web::close()
+#define SDL_PauseAudioDevice(id, paused) ((void)0)
+#define SDL_QueueAudio(id, data, bytes) ::rs64::audio::web::queue((data), (bytes))
+#define SDL_GetQueuedAudioSize(id) ::rs64::audio::web::queued_bytes()
+
+#endif
+
+#if defined(__ANDROID__)
+
+// SDL2's Android outputs drop audio (AAudio writes with a 1 ms timeout) or land on the low-latency mixer, which underruns on Samsung phones.
+// This stream pulls from the game's queue at normal latency instead.
+namespace aaudio {
+
+    static constexpr size_t kRingSamples = 1u << 18;
+
+    static std::mutex s_lock;
+    static std::vector<int16_t> s_ring(kRingSamples);
+    static size_t s_head = 0;
+    static size_t s_count = 0;
+    static AAudioStream* s_stream = nullptr;
+    static std::atomic<bool> s_lost{false};
+
+    static aaudio_data_callback_result_t on_data(AAudioStream*, void*, void* out, int32_t frames)
+    {
+
+        int16_t* dst = static_cast<int16_t*>(out);
+        const size_t want = (size_t)frames * 2;
+        std::lock_guard<std::mutex> lk(s_lock);
+        const size_t n = std::min(want, s_count);
+
+        for (size_t i = 0; i < n; i++) {
+            dst[i] = s_ring[(s_head + i) % kRingSamples];
+        }
+
+        s_head = (s_head + n) % kRingSamples;
+        s_count -= n;
+        std::fill(dst + n, dst + want, (int16_t)0);
+
+        return AAUDIO_CALLBACK_RESULT_CONTINUE;
+    }
+
+    // Headphones plugged or pulled disconnect the stream; the next buffer reopens it.
+    static void on_error(AAudioStream*, void*, aaudio_result_t)
+    {
+        s_lost.store(true);
+    }
+
+    static uint32_t open(int freq)
+    {
+
+        AAudioStreamBuilder* builder = nullptr;
+
+        if (AAudio_createStreamBuilder(&builder) != AAUDIO_OK)
+        {
+            return 0;
+        }
+
+        AAudioStreamBuilder_setFormat(builder, AAUDIO_FORMAT_PCM_I16);
+        AAudioStreamBuilder_setChannelCount(builder, 2);
+        AAudioStreamBuilder_setSampleRate(builder, freq);
+        AAudioStreamBuilder_setPerformanceMode(builder, AAUDIO_PERFORMANCE_MODE_NONE);
+        AAudioStreamBuilder_setUsage(builder, AAUDIO_USAGE_GAME);
+        AAudioStreamBuilder_setDataCallback(builder, on_data, nullptr);
+        AAudioStreamBuilder_setErrorCallback(builder, on_error, nullptr);
+
+        const aaudio_result_t result = AAudioStreamBuilder_openStream(builder, &s_stream);
+
+        AAudioStreamBuilder_delete(builder);
+
+        if (result != AAUDIO_OK)
+        {
+            SDL_SetError("AAudio: %s", AAudio_convertResultToText(result));
+            s_stream = nullptr;
+
+            return 0;
+        }
+
+        s_lost.store(false);
+        AAudioStream_requestStart(s_stream);
+
+        return 1;
+    }
+
+    static void clear()
+    {
+
+        std::lock_guard<std::mutex> lk(s_lock);
+
+        s_count = 0;
+    }
+
+    // Closing waits for a running data callback, so it must not hold s_lock.
+    static void close()
+    {
+
+        if (s_stream != nullptr) {
+            AAudioStream_close(s_stream);
+            s_stream = nullptr;
+        }
+
+        clear();
+    }
+
+    static int queue(const void* data, uint32_t bytes)
+    {
+
+        const int16_t* src = static_cast<const int16_t*>(data);
+        std::lock_guard<std::mutex> lk(s_lock);
+        const size_t n = std::min((size_t)bytes / 2, kRingSamples - s_count);
+
+        for (size_t i = 0; i < n; i++) {
+            s_ring[(s_head + s_count + i) % kRingSamples] = src[i];
+        }
+
+        s_count += n;
+
+        return 0;
+    }
+
+    static uint32_t queued_bytes()
+    {
+
+        std::lock_guard<std::mutex> lk(s_lock);
+
+        return (uint32_t)(s_count * 2);
+    }
+
+    static bool lost()
+    {
+        return s_lost.load();
+    }
+
+}
+
+#define SDL_OpenAudioDevice(device, capture, desired, obtained, changes) ::rs64::audio::aaudio::open((desired)->freq)
+#define SDL_CloseAudioDevice(id) ::rs64::audio::aaudio::close()
+#define SDL_PauseAudioDevice(id, paused) ((void)0)
+#define SDL_QueueAudio(id, data, bytes) ::rs64::audio::aaudio::queue((data), (bytes))
+#define SDL_GetQueuedAudioSize(id) ::rs64::audio::aaudio::queued_bytes()
+#define SDL_ClearQueuedAudio(id) ::rs64::audio::aaudio::clear()
+#define SDL_GetCurrentAudioDriver() "aaudio"
+
+#endif
+
 static SDL_AudioDeviceID audio_device = 0;
 
 #ifdef __ANDROID__
@@ -566,19 +768,129 @@ static std::atomic<bool> g_android_audio_reopen{false};
 
 static uint32_t audio_sample_rate = 48000;
 
+// The rate the output device was opened at. It stays open through the game's rate changes (48000, 22050, 32000 within one boot): closing and
+// reopening it clicks, in this game's sound and in other programs'. Sound at another rate goes through audio_resampler.
+static uint32_t audio_device_rate = 0;
+
+// Samples per frame the device takes: 2, or with SURROUND 4 (L, R, rear left, rear right) or 6 (5.1 with silent center and LFE).
+static uint32_t audio_device_channels = 2;
+static bool audio_device_for_surround = false;
+
+static bool wants_surround()
+{
+    return rs64::audio::kSurroundOutput && rs64::video::surround() && rs64::video::stereo();
+}
+
 static void open_audio_device(uint32_t freq);
+
+#if !defined(__EMSCRIPTEN__)
+
+static SDL_AudioStream* audio_resampler = nullptr;
+
+static void set_resampler(uint32_t freq)
+{
+
+    if (audio_resampler != nullptr) {
+        SDL_FreeAudioStream(audio_resampler);
+        audio_resampler = nullptr;
+    }
+
+    if (freq != audio_device_rate) {
+        const Uint8 ch = (Uint8)audio_device_channels;
+
+        audio_resampler = SDL_NewAudioStream(AUDIO_S16SYS, ch, (int)freq, AUDIO_S16SYS, ch, (int)audio_device_rate);
+    }
+}
+
+#endif
+
+// Hands frames of audio_device_channels samples at the game's rate to the device.
+static void queue_device(const int16_t* data, size_t frames)
+{
+
+    const size_t bytes = frames * audio_device_channels * sizeof(int16_t);
+
+#if !defined(__EMSCRIPTEN__)
+
+    if (audio_resampler != nullptr) {
+        static std::vector<int16_t> s_converted;
+
+        SDL_AudioStreamPut(audio_resampler, data, (int)bytes);
+
+        const int ready = SDL_AudioStreamAvailable(audio_resampler);
+
+        if (ready > 0) {
+            s_converted.resize((size_t)ready / sizeof(int16_t));
+
+            const int got = SDL_AudioStreamGet(audio_resampler, s_converted.data(), ready);
+
+            if (got > 0) SDL_QueueAudio(audio_device, s_converted.data(), (Uint32)got);
+        }
+
+        return;
+    }
+
+#endif
+
+    SDL_QueueAudio(audio_device, data, (Uint32)bytes);
+}
 
 void set_frequency(uint32_t freq)
 {
-    // Don't churn the device when the rate hasn't changed — each close/reopen
-    // flushes the SDL queue and clicks. The game re-sets the same AI rate
-    // repeatedly (observed 22050 set 3x), so this removes those pops.
+
     if (audio_device && freq == audio_sample_rate)
     {
         return;
     }
 
+#if !defined(__EMSCRIPTEN__)
+
+    if (audio_device) {
+        audio_sample_rate = freq;
+        set_resampler(freq);
+
+        return;
+    }
+
+#endif
+
     open_audio_device(freq);
+}
+
+// VR on Meta's runtime: the Link headset's playback device instead of the PC default; null (the default) otherwise, since SteamVR makes its headset the default itself.
+static const char* vr_audio_device()
+{
+
+#if !defined(RS64_OPENXR)
+    return nullptr;
+#else
+
+    static constexpr const char* kHeadsetNames[] = { "Oculus", "Rift" };
+    static std::string s_name;
+
+    // The Meta virtual device exists whenever its software is installed, so a VR launch that fell back to flat keeps the PC output.
+    if (!rs64::vr::has_session() || !rs64::vr::meta_runtime())
+    {
+        return nullptr;
+    }
+
+    const int count = SDL_GetNumAudioDevices(0);
+
+    for (int i = 0; i < count; i++) {
+        const char* name = SDL_GetAudioDeviceName(i, 0);
+
+        for (const char* headset : kHeadsetNames) {
+            if ((name != nullptr) && (std::strstr(name, headset) != nullptr)) {
+                s_name = name;
+
+                return s_name.c_str();
+            }
+        }
+    }
+
+    return nullptr;
+
+#endif
 }
 
 static void open_audio_device(uint32_t freq)
@@ -590,6 +902,9 @@ static void open_audio_device(uint32_t freq)
     }
 
     audio_sample_rate = freq;
+    rs64::audio::g_surround_active.store(false, std::memory_order_relaxed);
+    audio_device_channels = 2;
+    audio_device_for_surround = wants_surround();
 
     SDL_AudioSpec desired{};
     desired.freq     = (int)freq;
@@ -597,7 +912,35 @@ static void open_audio_device(uint32_t freq)
     desired.channels = 2;
     desired.samples  = 1024;
 
-    audio_device = SDL_OpenAudioDevice(nullptr, 0, &desired, nullptr, 0);
+    const char* device = vr_audio_device();
+
+    // A device with fewer than 4 speakers keeps the stereo fold. A 4-speaker one takes 4.0, and one with 6 or more takes 5.1 frames we build (silent
+    // center and LFE), since SDL's own 4.0 upmix feeds the center the front pair's average and narrows the front.
+    uint32_t native_channels = 2;
+
+    if (audio_device_for_surround) {
+        SDL_AudioSpec obtained{};
+
+        desired.channels = 4;
+        audio_device = SDL_OpenAudioDevice(device, 0, &desired, &obtained, SDL_AUDIO_ALLOW_CHANNELS_CHANGE);
+        native_channels = audio_device ? obtained.channels : 2;
+
+        if (audio_device && (obtained.channels != 4))
+        {
+            SDL_CloseAudioDevice(audio_device);
+            audio_device = 0;
+        }
+
+        if (!audio_device) desired.channels = native_channels >= 6 ? 6 : 2;
+    }
+
+    if (!audio_device) {
+        audio_device = SDL_OpenAudioDevice(device, 0, &desired, nullptr, 0);
+    }
+
+    if (!audio_device && (device != nullptr)) {
+        audio_device = SDL_OpenAudioDevice(nullptr, 0, &desired, nullptr, 0);
+    }
 
     if (!audio_device)
     {
@@ -606,9 +949,17 @@ static void open_audio_device(uint32_t freq)
         return;
     }
 
+    audio_device_rate = freq;
+    audio_device_channels = desired.channels;
+    rs64::audio::g_surround_active.store(audio_device_channels >= 4, std::memory_order_relaxed);
+
+#if !defined(__EMSCRIPTEN__)
+    set_resampler(freq);
+#endif
+
     SDL_PauseAudioDevice(audio_device, 0);
 
-    fprintf(stderr, "[Audio] device OPENED freq=%u (output path live)\n", freq);
+    fprintf(stderr, "[Audio] device OPENED freq=%u channels=%u (device has %u) on %s, %s driver (output path live)\n", freq, audio_device_channels, native_channels, (device != nullptr) ? device : "the default output", SDL_GetCurrentAudioDriver());
     fflush(stderr);
 }
 
@@ -621,6 +972,8 @@ void queue_samples(int16_t* samples, size_t num_samples)
     // buffers; SDL was getting 384) — the dominant cause of the underrun/crackle.
     const size_t num_bytes = num_samples * sizeof(int16_t);
 
+    rs64::audio::swap_stereo(samples, num_samples / 2);
+
 #ifdef __ANDROID__
 
     if (!g_android_foreground.load())
@@ -630,7 +983,7 @@ void queue_samples(int16_t* samples, size_t num_samples)
 
     static uint32_t s_probe_until = 0;
 
-    if (g_android_audio_reopen.exchange(false))
+    if (g_android_audio_reopen.exchange(false) || rs64::audio::aaudio::lost())
     {
         open_audio_device(audio_sample_rate);
         s_probe_until = SDL_GetTicks() + 10000;
@@ -652,12 +1005,26 @@ void queue_samples(int16_t* samples, size_t num_samples)
 
 #endif
 
+    // SURROUND chosen or dropped (or MONO set): the device reopens with the other channel count, and the next mixer task folds or not to match.
+    if (audio_device && (wants_surround() != audio_device_for_surround)) {
+        open_audio_device(audio_sample_rate);
+    }
+
     if (audio_device)
     {
         // Underrun gauge: the device queue was already dry when this buffer arrived (audible gap).
         static int warm = 0;
 
-        if (++warm > 64 && SDL_GetQueuedAudioSize(audio_device) == 0) ++g_rs64_audio_underruns;
+        const bool dry = (++warm > 64) && (SDL_GetQueuedAudioSize(audio_device) == 0);
+
+        // The AI clock drops the time of a long audio-thread stall, so the queue never refills by itself: pad it with silence or every later jitter pops.
+        if (dry) {
+            static std::vector<int16_t> s_pad;
+
+            ++g_rs64_audio_underruns;
+            s_pad.assign((size_t)audio_sample_rate * 40 / 1000 * audio_device_channels, 0);
+            queue_device(s_pad.data(), s_pad.size() / audio_device_channels);
+        }
 
         // Diagnostic (ROGUESQ_LOG_AUDIO_OUT=1): confirm PCM flows + silence vs content.
         static int s_lo = -1;
@@ -733,15 +1100,31 @@ void queue_samples(int16_t* samples, size_t num_samples)
             }
         }
 
-        // Optional PCM->WAV capture for offline music encoding (ROGUESQ_DUMP_PCM=path or 1).
+        // SURROUND: the rear pair the mixer split out of this buffer, taken before the dump so a capture holds all four channels.
+        const size_t frames = num_bytes / 4;
+        const bool quad = audio_device_channels >= 4;
+        std::array<int16_t, rs64::audio::kRearSamples> rear{};
+
+        if (quad)
+        {
+            const uint8_t* base = rs64::audio::g_rdram;
+            const uint32_t key = (uint32_t)((const uint8_t*)samples - base);
+
+            if ((base == nullptr) || (frames != rs64::audio::kSurroundBlock) || !rs64::audio::g_rears.take(key, rear.data())) {
+                rear.fill(0);
+            }
+        }
+
+        // Optional PCM->WAV capture for offline music encoding (ROGUESQ_DUMP_PCM=path or 1), 4 channels (L, R, rear L, rear R) when SURROUND is open at its start.
         // Header sizes are patched each buffer so the file stays valid if the run is killed.
         static FILE* s_wav = nullptr;
         static int s_wav_init = -1;
         static uint32_t s_wav_bytes = 0;
+        static uint16_t s_wav_channels = 2;
 
         if (s_wav_init < 0) {
-            const char* e = recomp::os::getenv("ROGUESQ_DUMP_PCM");
-            s_wav_init = (e && e[0] && e[0] != '0') ? 1 : 0;
+            const char* e = recomp::dbg::env_str("ROGUESQ_DUMP_PCM");
+            s_wav_init = (e && e[0] != '0') ? 1 : 0;
 
             if (s_wav_init)
             {
@@ -753,7 +1136,9 @@ void queue_samples(int16_t* samples, size_t num_samples)
 
                 if (s_wav)
                 {
-                    uint16_t ch = 2, bps = 16;
+                    s_wav_channels = quad ? 4 : 2;
+
+                    uint16_t ch = s_wav_channels, bps = 16;
                     uint32_t sr = audio_sample_rate;
                     uint32_t br = sr * ch * bps / 8;
                     uint16_t ba = ch * bps / 8;
@@ -766,15 +1151,28 @@ void queue_samples(int16_t* samples, size_t num_samples)
                     memcpy(hdr + 36, "data", 4);
                     fwrite(hdr, 1, 44, s_wav);
                     fflush(s_wav);
-                    fprintf(stderr, "[pcm-dump] writing %s @ %uHz stereo s16\n", path, sr);
+                    fprintf(stderr, "[pcm-dump] writing %s @ %uHz %u channels s16\n", path, sr, ch);
                     fflush(stderr);
                 }
             }
         }
 
         if (s_wav) {
-            fwrite(samples, 1, num_bytes, s_wav);
-            s_wav_bytes += (uint32_t)num_bytes;
+            static std::vector<int16_t> s_wav_quad;
+            const int16_t* rec = samples;
+            size_t rec_bytes = num_bytes;
+
+            // A 4-channel capture keeps its layout if SURROUND closes mid-run: the rear is then silent.
+            if (s_wav_channels == 4)
+            {
+                s_wav_quad.resize(frames * 4);
+                rs64::audio::build_quad(samples, rear.data(), (uint32_t)frames, s_wav_quad.data());
+                rec = s_wav_quad.data();
+                rec_bytes = frames * 8;
+            }
+
+            fwrite(rec, 1, rec_bytes, s_wav);
+            s_wav_bytes += (uint32_t)rec_bytes;
             uint32_t riff = 36 + s_wav_bytes;
             fseek(s_wav, 4, SEEK_SET);
             fwrite(&riff, 4, 1, s_wav);
@@ -786,24 +1184,56 @@ void queue_samples(int16_t* samples, size_t num_samples)
 
         // Speaker-safety master gain: the MusyX mix clips hard (peaks slam the int16 rail)
         // during busy cinematic SFX. Scale down before SDL so it doesn't blast/distort.
-        // Tunable via ROGUESQ_AUDIO_GAIN (0.0-1.0); default 0.5. Applied after the raw WAV dump.
-        static float s_gain = -1.0f;
+        // 0.35 at the masterVolume setting's 100%; ROGUESQ_AUDIO_GAIN (0.0-1.0) replaces it. Applied after the raw WAV dump.
+        static float s_env_gain = -2.0f;
 
-        if (s_gain < 0.0f) {
-            const char* e = recomp::os::getenv("ROGUESQ_AUDIO_GAIN");
-            s_gain = (e && e[0]) ? (float)atof(e) : 0.35f;
+        if (s_env_gain == -2.0f) {
+            const char* e = recomp::dbg::env_str("ROGUESQ_AUDIO_GAIN");
+            s_env_gain = e ? (float)atof(e) : -1.0f;
 
-            if (s_gain < 0.0f || s_gain > 1.0f) s_gain = 0.35f;
+            if (e && (s_env_gain < 0.0f || s_env_gain > 1.0f)) s_env_gain = 0.35f;
         }
 
-        if (s_gain < 0.999f)
+        const float gain = s_env_gain >= 0.0f ? s_env_gain : 0.35f * rs64::video::master_volume() / 100.0f;
+
+        if (gain < 0.999f)
         {
             size_t n = num_bytes / 2;
 
-            for (size_t i = 0; i < n; ++i) samples[i] = (int16_t)((float)samples[i] * s_gain);
+            for (size_t i = 0; i < n; ++i) samples[i] = (int16_t)((float)samples[i] * gain);
         }
 
-        SDL_QueueAudio(audio_device, samples, (Uint32)num_bytes);
+        // The game clock can run faster or slower than real time (ROGUESQ_SPEED, the MCP speed tool). The game's demand-paced audio loop has to drain at that
+        // rate too, or everything that waits on sound (cutscene speech and music) stays at 1x: SDL gets one stereo frame for every `rate` the game made.
+        const double rate = ultramodern::get_speed();
+        const int16_t* out = samples;
+
+        // SURROUND: the rear pair goes to the rear speakers.
+        if (quad) {
+            static std::vector<int16_t> s_quad;
+
+            for (int16_t& s : rear) {
+                s = (int16_t)((float)s * gain);
+            }
+
+            s_quad.resize(frames * audio_device_channels);
+            rs64::audio::build_quad(samples, rear.data(), (uint32_t)frames, s_quad.data(), audio_device_channels);
+            out = s_quad.data();
+        }
+
+        if (rate != 1.0)
+        {
+            static double s_owed = 0.0;
+            static std::vector<int16_t> s_out;
+
+            rs64::audio::speed_frames(out, frames, audio_device_channels, rate, s_owed, s_out);
+
+            if (!s_out.empty()) queue_device(s_out.data(), s_out.size() / audio_device_channels);
+
+            return;
+        }
+
+        queue_device(out, frames);
     }
 }
 
@@ -812,7 +1242,12 @@ size_t get_frames_remaining()
 
     if (!audio_device) return 0;
 
-    size_t frames = SDL_GetQueuedAudioSize(audio_device) / 4;  // 4 bytes/stereo frame
+    // Frames queued at the device's rate, counted at the game's.
+    size_t frames = SDL_GetQueuedAudioSize(audio_device) / (audio_device_channels * sizeof(int16_t));
+
+    if ((audio_device_rate != 0) && (audio_device_rate != audio_sample_rate)) {
+        frames = (size_t)((uint64_t)frames * audio_sample_rate / audio_device_rate);
+    }
 
     // Deepen the game's audio target. ultramodern feeds this to the demand-paced game
     // audio loop, which keeps producing small (~96-frame) buffers until the reported
@@ -824,15 +1259,25 @@ size_t get_frames_remaining()
     // audibly late against the picture (2026-09-08); the synth now runs on the retrace thread each VI.
     static int ms = -1;
 
+    // The browser's threads stall longer than a desktop's (shader compiles, main-thread waits), so it keeps a deeper queue.
+#if defined(__EMSCRIPTEN__)
+    static constexpr int kDefaultLatencyMs = 150;
+#else
+    static constexpr int kDefaultLatencyMs = 60;
+#endif
+
     if (ms < 0) {
-        ms = env_int("ROGUESQ_AUDIO_LATENCY_MS", 60);
+        ms = env_int("ROGUESQ_AUDIO_LATENCY_MS", kDefaultLatencyMs);
 
         if (ms < 0) ms = 0;
     }
 
     size_t cushion = (size_t)audio_sample_rate * (unsigned)ms / 1000u;
 
-    return frames > cushion ? frames - cushion : 0;
+    // In game frames: at a game clock `rate` times real time, each queued SDL frame stands for `rate` of them (queue_samples).
+    const double rate = ultramodern::get_speed();
+
+    return frames > cushion ? (size_t)((double)(frames - cushion) * rate) : 0;
 }
 
 #ifdef __ANDROID__

@@ -1,40 +1,43 @@
 diff --git a/librecomp/include/librecomp/addresses.hpp b/librecomp/include/librecomp/addresses.hpp
-index 2633b08..9c28ab5 100644
+index 84fb44c..3fb539c 100644
 --- a/librecomp/include/librecomp/addresses.hpp
 +++ b/librecomp/include/librecomp/addresses.hpp
-@@ -6,10 +6,17 @@
+@@ -6,6 +6,12 @@
  #include "recomp.h"
  
  namespace recomp {
-+#ifdef __SWITCH__
++#if defined(__SWITCH__)
 +    // Horizon commits memory eagerly: 16MB (rdram + patch area) plus a 48MB recomp heap,
 +    // and no 4GB guard reservation.
 +    constexpr size_t mem_size = 64ULL * 1024ULL * 1024ULL;
 +    constexpr size_t allocation_size = mem_size;
 +#else
-     // 512GB (kseg0 size)
-     constexpr size_t mem_size = 512ULL * 1024ULL * 1024ULL;
-     // 4GB (the full address space); 32-bit hosts reserve only mem_size and mask guest addresses instead (RDRAM_OFFSET).
-     constexpr size_t allocation_size = sizeof(void*) == 4 ? mem_size : (size_t)(4096ULL * 1024ULL * 1024ULL);
+     // 512MB (kseg0 size); 64MB in the browser, matching RDRAM_OFFSET's mask there.
+ #if defined(__EMSCRIPTEN__)
+     constexpr size_t mem_size = 64ULL * 1024ULL * 1024ULL;
+@@ -14,6 +20,7 @@ namespace recomp {
+ #endif
+     // 4GB (the full address space) plus a guard for an access straddling its last byte; 32-bit hosts reserve only mem_size and mask guest addresses instead (RDRAM_OFFSET).
+     constexpr size_t allocation_size = sizeof(void*) == 4 ? mem_size : (size_t)(4096ULL * 1024ULL * 1024ULL + 64ULL * 1024ULL);
 +#endif
      // We need a place in rdram to hold the PI handles, so pick an address in extended rdram
      constexpr int32_t cart_handle = 0x80800000;
      constexpr int32_t drive_handle = (int32_t)(cart_handle + sizeof(OSPiHandle));
 diff --git a/librecomp/src/fault_guard.cpp b/librecomp/src/fault_guard.cpp
-index ea0eb6f..36d5ad1 100644
+index d017b12..9f60403 100644
 --- a/librecomp/src/fault_guard.cpp
 +++ b/librecomp/src/fault_guard.cpp
 @@ -1,6 +1,12 @@
  #include "librecomp/fault_guard.hpp"
  
--#ifndef _WIN32
+-#if !defined(_WIN32) && !defined(__EMSCRIPTEN__)
 +#if defined(__SWITCH__)
 +// No POSIX signals on Horizon: a guest fault reaches the process crash handler (switch/crash_switch.c).
 +bool recomp::fault_guard::run(void (*fn)(void*), void* arg, Info*) {
 +    fn(arg);
 +    return true;
 +}
-+#elif !defined(_WIN32)
++#elif !defined(_WIN32) && !defined(__EMSCRIPTEN__)
  #include <atomic>
  #include <csetjmp>
  #include <csignal>
@@ -63,12 +66,12 @@ index af6f18d..d2fe729 100644
          std::filesystem::copy_file(filepath, backup_path, std::filesystem::copy_options::overwrite_existing, ec);
          if (ec) {
 diff --git a/librecomp/src/mods.cpp b/librecomp/src/mods.cpp
-index 1385e2d..8d14fc1 100644
+index a22dd4d..47896d3 100644
 --- a/librecomp/src/mods.cpp
 +++ b/librecomp/src/mods.cpp
-@@ -611,10 +611,23 @@ recomp::mods::GenericFunction recomp::mods::LiveRecompilerCodeHandle::get_functi
-     return GenericFunction{ recompiler_output->functions[func_index] };
+@@ -696,6 +696,12 @@ recomp::mods::GenericFunction recomp::mods::LiveRecompilerCodeHandle::get_functi
  }
+ #endif
  
 +#ifdef __SWITCH__
 +// Horizon never makes a code page executable again once it was writable: the jump goes in through a second,
@@ -77,6 +80,9 @@ index 1385e2d..8d14fc1 100644
 +#endif
 +
  void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replacement_func) {
+ #if defined(IS_WASM)
+     (void)target_func;
+@@ -706,6 +712,13 @@ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replac
      uint8_t* target_func_u8 = reinterpret_cast<uint8_t*>(target_func);
      size_t offset = 0;
  
@@ -90,7 +96,7 @@ index 1385e2d..8d14fc1 100644
      auto write_bytes = [&](const void* bytes, size_t count) {
          memcpy(target_func_u8 + offset, bytes, count);
          offset += count;
-@@ -622,6 +635,7 @@ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replac
+@@ -713,6 +726,7 @@ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replac
  
      uint64_t old_flags;
      unprotect(target_func_u8, &old_flags);
@@ -98,7 +104,7 @@ index 1385e2d..8d14fc1 100644
  
  #if defined(IS_X86_64)
      static const uint8_t movabs_rax[] = {0x48, 0xB8};
-@@ -664,14 +678,22 @@ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replac
+@@ -756,14 +770,22 @@ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replac
  #   error "Unsupported architecture"
  #endif
  
@@ -122,12 +128,12 @@ index 1385e2d..8d14fc1 100644
  
  void recomp::mods::ModContext::add_opened_mod(ModManifest&& manifest, ConfigStorage&& config_storage, std::vector<size_t>&& game_indices, std::vector<ModContentTypeId>&& detected_content_types, std::vector<char>&& thumbnail) {
 diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
-index e6c40f9..37c30e5 100644
+index c013afd..4378446 100644
 --- a/librecomp/src/recomp.cpp
 +++ b/librecomp/src/recomp.cpp
-@@ -544,8 +544,13 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
-     }, &call, &fault);
+@@ -655,8 +655,13 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
      if (!completed) {
+         s_faults_caught.fetch_add(1, std::memory_order_relaxed);
          // pc_off is the offset into the faulting library, for addr2line on its unstripped build.
 +#ifdef __SWITCH__
 +        struct { const char* dli_fname; const char* dli_sname; uintptr_t dli_fbase; } dl{};
@@ -139,7 +145,7 @@ index e6c40f9..37c30e5 100644
          fprintf(stderr, "[recomp] fault caught: thread_entry=0x%08X sig=%d addr=0x%p pc=0x%p pc_off=0x%llX lib=%s sym=%s\n", (uint32_t)addr, fault.signo, (void*)fault.addr, (void*)fault.pc,
                  have_dl ? (unsigned long long)(fault.pc - (uintptr_t)dl.dli_fbase) : 0ull, (have_dl && dl.dli_fname) ? dl.dli_fname : "?", (have_dl && dl.dli_sname) ? dl.dli_sname : "?");
          fflush(stderr);
-@@ -936,6 +941,11 @@ void recomp::start(const recomp::Configuration& cfg) {
+@@ -1083,6 +1088,11 @@ void recomp::start(const recomp::Configuration& cfg) {
      ultramodern::join_event_threads();
      ultramodern::join_thread_cleaner_thread();
      ultramodern::join_saving_thread();
@@ -248,23 +254,23 @@ index 41ba094..ef90c2b 100644
  //---------------------------------------------------------
  // Semaphore (POSIX, Linux)
 diff --git a/ultramodern/include/ultramodern/renderer_context.hpp b/ultramodern/include/ultramodern/renderer_context.hpp
-index f43e843..933860f 100644
+index b93c612..278dbf1 100644
 --- a/ultramodern/include/ultramodern/renderer_context.hpp
 +++ b/ultramodern/include/ultramodern/renderer_context.hpp
 @@ -54,7 +54,7 @@ namespace ultramodern {
              auto operator<=>(const WindowHandle&) const = default;
          };
  // TODO add a native window handle option here (Display/Window for x11 and ANativeWindow for Android) as a compile-time option.
--#elif defined(__linux__) || defined(__ANDROID__)
-+#elif defined(__linux__) || defined(__ANDROID__) || defined(__SWITCH__)
+-#elif defined(__linux__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__)
++#elif defined(__linux__) || defined(__ANDROID__) || defined(__EMSCRIPTEN__) || defined(__SWITCH__)
          using WindowHandle = SDL_Window*;
  #elif defined(__APPLE__)
          struct WindowHandle {
 diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
-index 9b8b9dd..4c5984f 100644
+index 639f5e9..a4e8f41 100644
 --- a/ultramodern/include/ultramodern/ultramodern.hpp
 +++ b/ultramodern/include/ultramodern/ultramodern.hpp
-@@ -164,6 +164,14 @@ void quit();
+@@ -173,6 +173,14 @@ void quit();
  void join_event_threads();
  void join_thread_cleaner_thread();
  void join_saving_thread();
@@ -293,10 +299,10 @@ index 8ca779e..f415d72 100644
  #else
      std::quick_exit(exit_status);
 diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
-index ad66a01..8d1f41f 100644
+index be0c2e7..f7444c0 100644
 --- a/ultramodern/src/events.cpp
 +++ b/ultramodern/src/events.cpp
-@@ -61,9 +61,18 @@ extern "C" int rs64_gfx_parse_inflight_wait(int ms) {
+@@ -61,9 +61,22 @@ extern "C" int rs64_gfx_parse_inflight_wait(int ms) {
  
  #include "ultramodern/rsp.hpp"
  #include "ultramodern/renderer_context.hpp"
@@ -310,12 +316,16 @@ index ad66a01..8d1f41f 100644
 +// Progress counters for the Switch log heartbeat (switch/main_switch.cpp).
 +extern "C" {
 +    std::atomic<uint32_t> cvnx_hb_gfx_submit{0}, cvnx_hb_gfx_parsed{0}, cvnx_hb_sp_submit{0}, cvnx_hb_sp_done{0}, cvnx_hb_vi{0}, cvnx_hb_screen{0};
++#ifdef __SWITCH__
++    // Waits for the display's vblank at 60 fps (interpolated); false when the timer paces the VI (switch/vsync_switch.cpp).
++    bool cvnx_wait_vsync();
++#endif
 +}
 +
  void ultramodern::events::set_callbacks(const ultramodern::events::callbacks_t& callbacks) {
      events_callbacks = callbacks;
  }
-@@ -228,6 +237,9 @@ static struct {
+@@ -303,6 +316,9 @@ static struct {
      std::mutex message_mutex;
      uint8_t* rdram;
      moodycamel::BlockingConcurrentQueue<Action> action_queue{};
@@ -325,61 +335,26 @@ index ad66a01..8d1f41f 100644
      moodycamel::BlockingConcurrentQueue<OSTask*> sp_task_queue{};
      moodycamel::ConcurrentQueue<OSThread*> deleted_threads{};
  } events_context{};
-@@ -316,6 +328,36 @@ void ai_thread_func() {
-     }
- }
- 
-+// ScreenUpdateActions enqueued but not yet taken by the gfx thread (Switch present skipping).
-+static std::atomic_int pending_screen_updates{0};
-+// Updates skipped that way since the start: VIs that showed nothing new (NX Options performance overlay).
-+std::atomic<int> cvnx_dropped_screen_updates{0};
-+
+@@ -484,11 +500,18 @@ void vi_thread_func() {
+             if (std::chrono::floor<std::chrono::seconds>(next - std::chrono::high_resolution_clock::now()) > 1s) {
+                 next = std::chrono::high_resolution_clock::now();
+             }
 +#ifdef __SWITCH__
-+// Waits for the display's vblank at 60 fps (interpolated); false when the timer paces the VI (switch/vsync_switch.cpp).
-+extern "C" bool cvnx_wait_vsync();
-+
-+// A 60 fps display list is drawn twice (switch/render_gliden64.cpp). When the two passes outlast a VI, the screen
-+// updates of the VIs that went by waited behind them and were presented back to back once both passes were done:
-+// the display shows the last image presented before its vblank, so the first of the two was never seen (measured
-+// in DK Isles at 1020 MHz: an in-between at 1353.2 ms, the real image at 1354.0, one vblank for both). Between the
-+// passes the renderer presents the update that is due (cvnx_claim_screen_update); the queued action it stood for
-+// is then skipped.
-+static std::mutex latest_screen_regs_mutex;
-+static ultramodern::renderer::ViRegs latest_screen_regs;
-+static std::atomic_int screen_updates_presented_early{0};
-+
-+extern "C" bool cvnx_claim_screen_update() {
-+    if (pending_screen_updates.load() <= screen_updates_presented_early.load()) return false;
-+    {
-+        std::lock_guard lock{latest_screen_regs_mutex};
-+        events_context.vi.update_screen_regs = latest_screen_regs;
-+    }
-+    screen_updates_presented_early.fetch_add(1);
-+    return true;
-+}
-+#endif
-+
- void vi_thread_func() {
-     ultramodern::set_native_thread_name("VI Thread");
-     // This thread should be prioritized over every other thread in the application, as it's what allows
-@@ -341,9 +383,16 @@ void vi_thread_func() {
-             // printf("Skipping the next VI wait\n");
-             next = std::chrono::high_resolution_clock::now();
-         }
-+#ifdef __SWITCH__
-+        if (!cvnx_wait_vsync()) {
-+            ultramodern::sleep_until(next);
-+        }
++            if (!cvnx_wait_vsync()) {
++                ultramodern::sleep_until(next);
++            }
 +#else
-         ultramodern::sleep_until(next);
+             ultramodern::sleep_until(next);
 +#endif
-         auto time_now = ultramodern::time_since_start();
-         // Calculate how many VIs have passed
+             auto time_now = ultramodern::game_time_since_start();
+             // Calculate how many VIs have passed
+             total_vis = (time_now * vi_rate / 1000ms) + 1;
+         }
 +        cvnx_hb_vi.fetch_add(1);
-         uint64_t new_total_vis = (time_now * (60 * ultramodern::get_speed_multiplier()) / 1000ms) + 1;
-         if (new_total_vis > total_vis + 1) {
-             //printf("Skipped % " PRId64 " frames in VI interupt thread!\n", new_total_vis - total_vis - 1);
-@@ -356,13 +405,38 @@ void vi_thread_func() {
+ 
+         // If the game hasn't started yet, set a dummy VI mode and origin.
+         if (!ultramodern::is_game_started()) {
+@@ -496,13 +519,30 @@ void vi_thread_func() {
              set_dummy_vi(odd);
              odd = !odd;
          }
@@ -395,22 +370,14 @@ index ad66a01..8d1f41f 100644
 +#endif
  
 +#ifdef __SWITCH__
-+        // Switch: the screen update carries the registers of this VI (the buffer the N64 shows until the next one),
-+        // queued before the display list the game builds after this retrace. Queued before the VI update, it showed
-+        // each buffer one VI late, and DK64 (no RDP freeze) had already drawn its next frame into that buffer for the
-+        // second VI: at 60 fps the real image of each frame was lost or its in-between came too early.
++        // Switch: the screen update carries the registers of this VI, queued after the VI update (the buffer shown
++        // until the next one) and before the display list the game builds after this retrace.
 +        events_context.vi.update_vi();
-+        {
-+            std::lock_guard lock{latest_screen_regs_mutex};
-+            latest_screen_regs = events_context.vi.regs;
-+        }
-+        pending_screen_updates.fetch_add(1);
-+        events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
++        events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs, 0 });
 +#else
          // Queue a screen update for the graphics thread with the current VI register state.
          // Doing this before the VI update is equivalent to updating the screen after the previous frame's scanout finished.
-+        pending_screen_updates.fetch_add(1);
-         events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs });
+         events_context.action_queue.enqueue(ScreenUpdateAction{ events_context.vi.regs, on_vsync ? vsync_seen : 0 });
  
          // Update VI registers and swap VI modes.
          events_context.vi.update_vi();
@@ -418,7 +385,7 @@ index ad66a01..8d1f41f 100644
  
          // DIAG-3: read first 4 bytes at VI ORIGIN to distinguish black/white/content
          // framebuffers. If fb_first == 0x00010001, the VI is pointing at a
-@@ -500,7 +574,9 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
+@@ -668,7 +708,9 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
              sp_complete();
          }
  
@@ -429,7 +396,7 @@ index ad66a01..8d1f41f 100644
              fprintf(stderr, "Failed to execute task type: %" PRIu32 "\n", task->t.type);
              ULTRAMODERN_QUICK_EXIT();
          }
-@@ -585,7 +661,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -753,7 +795,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
      while (!exited) {
          // Try to pull an action from the queue
          Action action;
@@ -438,50 +405,33 @@ index ad66a01..8d1f41f 100644
              // Determine the action type and act on it
              if (const auto* task_action = std::get_if<SpTaskAction>(&action)) {
                  // Turn on instant present if the game has been started and it hasn't been turned on yet.
-@@ -650,6 +726,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
- 
-                 if (s_sp_after) sp_complete();
-                 dp_complete();
+@@ -818,6 +860,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+                     dp_complete();
+                 }
+                 t_gfx_completed_early = false;
 +                cvnx_hb_gfx_parsed.fetch_add(1);
                  { std::lock_guard<std::mutex> plock{ g_gfx_parse_mutex }; if (g_gfx_parse_inflight.load(std::memory_order_acquire) > 0) g_gfx_parse_inflight.fetch_sub(1, std::memory_order_acq_rel); }
                  g_gfx_parse_cv.notify_all();
                  if (s_log_task) { fprintf(stderr, "[gfx-task #%u] done sp+dp signaled parse=%lld us pdl=%lld us hops=%u faces=%u req=%u inflight=%d\n", s_task_n, (long long)std::chrono::duration_cast<std::chrono::microseconds>(renderer_end - renderer_start).count(), g_rs64_pdl_us, g_f5_task_hops, g_f5_task_faces, g_rs64_gfx_requests, g_gfx_parse_inflight.load(std::memory_order_acquire)); fflush(stderr); }
-@@ -661,7 +738,24 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
-             }
-             else if (const auto* screen_update_action = std::get_if<ScreenUpdateAction>(&action)) {
+@@ -830,6 +873,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                  events_context.vi.update_screen_regs = screen_update_action->regs;
-+#ifdef __SWITCH__
-+                // GLideN64 presents on this thread and blocks on vsync, so presenting every update drains
-+                // this queue at exactly the VI rate: a backlog built during one slow display list (shader
-+                // compiles) never shrinks, and moodycamel keeps serving the fuller VI producer while gfx
-+                // tasks starve. Skip an
-+                // update when a newer one is already queued behind it.
-+                if (screen_updates_presented_early.load() > 0) {
-+                    screen_updates_presented_early.fetch_sub(1);
-+                    pending_screen_updates.fetch_sub(1);
-+                    continue;
-+                }
-+                if (pending_screen_updates.fetch_sub(1) > 1) {
-+                    cvnx_dropped_screen_updates.fetch_add(1);
-+                    continue;
-+                }
-+#endif
+                 g_screen_vsync.store(screen_update_action->vsync, std::memory_order_relaxed);
                  renderer_context->update_screen();
 +                cvnx_hb_screen.fetch_add(1);
                  display_refresh_rate = renderer_context->get_display_framerate();
                  resolution_scale = renderer_context->get_resolution_scale();
              }
-@@ -884,7 +978,8 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+@@ -1045,7 +1089,8 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
      // processDisplayLists(isHLE=true). Non-GFX tasks (audio, etc.) still go
      // to sp_task_queue → task_thread_func → rsp::run_task (LLE).
      if (task->t.type == M_GFXTASK) {
 -        events_context.action_queue.enqueue(SpTaskAction{ *task, parse_snapshot_enabled() ? take_rdram_snapshot(rdram) : nullptr });
 +        cvnx_hb_gfx_submit.fetch_add(1);
 +        events_context.gfx_task_queue.enqueue(SpTaskAction{ *task, parse_snapshot_enabled() ? take_rdram_snapshot(rdram) : nullptr });
-         // RogueSquadron64Recomp (2026-09-07): ROGUESQ_GFX_SYNC_SUBMIT=1 waits until the gfx thread has
-         // parsed this list (send_dl + dp_complete). On hardware the RSP consumes the list before the game
-         // can recycle its DL chunks; otherwise the game thread runs ahead and reuses chunks the HLE is
-@@ -897,6 +992,7 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+     }
+     else {
+         // Track in-flight async audio synth tasks so osAiSetNextBuffer can wait
+@@ -1053,6 +1098,7 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
          if (audio_async_enabled() && task->t.type == M_AUDTASK) {
              g_pending_audio_synth.fetch_add(1, std::memory_order_acq_rel);
          }
@@ -510,7 +460,7 @@ index ff27cd1..bfd0eb9 100644
              external_messages.enqueue(to_send);
          }
 diff --git a/ultramodern/src/threads.cpp b/ultramodern/src/threads.cpp
-index 4b5fdb6..22ec934 100644
+index c9c5589..eaa030b 100644
 --- a/ultramodern/src/threads.cpp
 +++ b/ultramodern/src/threads.cpp
 @@ -1,7 +1,10 @@
@@ -524,7 +474,7 @@ index 4b5fdb6..22ec934 100644
  #if defined(__GLIBC__)
  #include <cxxabi.h>
  #endif
-@@ -173,6 +176,78 @@ void ultramodern::set_native_thread_name(const std::string& name) {
+@@ -173,6 +176,18 @@ void ultramodern::set_native_thread_name(const std::string& name) {
  }
  
  void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
@@ -540,8 +490,13 @@ index 4b5fdb6..22ec934 100644
 +void ultramodern::set_native_thread_priority(ThreadPriority pri) {
 +    cvnx_set_thread_priority(static_cast<int>(pri));
 +}
-+#endif
-+
+ #elif defined(__EMSCRIPTEN__)
+ // Browser workers have no settable name or priority.
+ void ultramodern::set_native_thread_name(const std::string&) {}
+@@ -180,6 +195,66 @@ void ultramodern::set_native_thread_name(const std::string&) {}
+ void ultramodern::set_native_thread_priority(ThreadPriority) {}
+ #endif
+ 
 +#if defined(__SWITCH__)
 +#include <pthread.h>
 +
@@ -600,10 +555,12 @@ index 4b5fdb6..22ec934 100644
 +static void track_context(UltraThreadContext*) {}
 +static void untrack_context(UltraThreadContext*) {}
 +void ultramodern::exit_thread_if_stopping() {}
- #endif
- 
++#endif
++
  [[noreturn]] static void end_deleted_thread(UltraThreadContext* cur_context);
-@@ -183,6 +258,7 @@ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
+ 
+ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
+@@ -188,6 +263,7 @@ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
          std::abort();
      }
      thread_context->running.wait();
@@ -611,7 +568,7 @@ index 4b5fdb6..22ec934 100644
      // If this thread's context was replaced/deleted by another thread destroying
      // us, terminate this host thread directly. The old path called
      // osDestroyThread(NULL), which throws thread_terminated to unwind out to
-@@ -418,6 +494,7 @@ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_f
+@@ -423,6 +499,7 @@ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_f
      UltraThreadContext* context = new UltraThreadContext{};
      t->context = context;
      context->host_thread = std::thread{_thread_func, PASS_RDRAM t_, entrypoint, arg, t->context};
@@ -619,7 +576,7 @@ index 4b5fdb6..22ec934 100644
  
      // Wait until the thread is initialized to indicate that it's ready to be started.
      context->initialized.wait();
-@@ -516,6 +593,7 @@ void thread_cleaner_func() {
+@@ -527,6 +604,7 @@ void thread_cleaner_func() {
              debug_printf("[Cleanup] Deleting thread context %p\n", to_delete);
  
              to_delete->host_thread.join();
@@ -628,10 +585,10 @@ index 4b5fdb6..22ec934 100644
          }
      }
 diff --git a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
-index 1a81693..6e471ec 100644
+index bd7e2ca..a1520d6 100644
 --- a/ultramodern/src/timer.cpp
 +++ b/ultramodern/src/timer.cpp
-@@ -99,6 +99,7 @@ void timer_thread(RDRAM_ARG1) {
+@@ -111,6 +111,7 @@ void timer_thread(RDRAM_ARG1) {
      
      // Lambda to process a timer action to handle adding and removing timers
      auto process_timer_action = [&](const Action& action) {
@@ -639,7 +596,7 @@ index 1a81693..6e471ec 100644
          // Determine the action type and act on it
          if (const auto* add_action = std::get_if<AddTimerAction>(&action)) {
              active_timers.insert(add_action->timer);
-@@ -152,9 +153,21 @@ void timer_thread(RDRAM_ARG1) {
+@@ -164,9 +165,21 @@ void timer_thread(RDRAM_ARG1) {
  
  void ultramodern::init_timers(RDRAM_ARG1) {
      timer_context.thread = std::thread{ timer_thread, PASS_RDRAM1 };
@@ -658,6 +615,6 @@ index 1a81693..6e471ec 100644
 +}
 +#endif
 +
- uint32_t ultramodern::get_speed_multiplier() {
-     return speed_multiplier();
- }
+ double ultramodern::get_speed() {
+     std::lock_guard<std::mutex> lock(game_clock_mutex);
+     return game_clock.rate;

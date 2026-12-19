@@ -32,6 +32,16 @@
 #include "shaders/RasterPSSpecConstantSlotsMS.hlsl.spirv.h"
 #include "shaders/RasterPSSpecConstantSlotsFlat.hlsl.spirv.h"
 #include "shaders/RasterPSSpecConstantSlotsFlatMS.hlsl.spirv.h"
+#include "shaders/RasterPSDynamicSingle.hlsl.spirv.h"
+#include "shaders/RasterPSDynamicMSSingle.hlsl.spirv.h"
+#include "shaders/RasterPSSpecConstantSingle.hlsl.spirv.h"
+#include "shaders/RasterPSSpecConstantMSSingle.hlsl.spirv.h"
+#include "shaders/RasterPSSpecConstantFlatSingle.hlsl.spirv.h"
+#include "shaders/RasterPSSpecConstantFlatMSSingle.hlsl.spirv.h"
+#include "shaders/RasterPSSpecConstantSlotsSingle.hlsl.spirv.h"
+#include "shaders/RasterPSSpecConstantSlotsMSSingle.hlsl.spirv.h"
+#include "shaders/RasterPSSpecConstantSlotsFlatSingle.hlsl.spirv.h"
+#include "shaders/RasterPSSpecConstantSlotsFlatMSSingle.hlsl.spirv.h"
 #ifdef _WIN32
 #   include "shaders/RasterPSLibrary.hlsl.dxil.h"
 #   include "shaders/RasterPSLibraryMS.hlsl.dxil.h"
@@ -85,11 +95,23 @@ namespace RT64 {
 
     // OptimizerCacheSPIRV
 
-    void OptimizerCacheSPIRV::initialize(bool textureSlots) {
+    void OptimizerCacheSPIRV::initialize(bool textureSlots, bool singleSourceBlend) {
 #ifndef __SWITCH__
         rasterVS.parse(RasterVSSpecConstantBlobSPIRV, std::size(RasterVSSpecConstantBlobSPIRV));
         rasterVSFlat.parse(RasterVSSpecConstantFlatBlobSPIRV, std::size(RasterVSSpecConstantFlatBlobSPIRV));
-        if (textureSlots) {
+        if (textureSlots && singleSourceBlend) {
+            rasterPS.parse(RasterPSSpecConstantSlotsSingleBlobSPIRV, std::size(RasterPSSpecConstantSlotsSingleBlobSPIRV));
+            rasterPSMS.parse(RasterPSSpecConstantSlotsMSSingleBlobSPIRV, std::size(RasterPSSpecConstantSlotsMSSingleBlobSPIRV));
+            rasterPSFlat.parse(RasterPSSpecConstantSlotsFlatSingleBlobSPIRV, std::size(RasterPSSpecConstantSlotsFlatSingleBlobSPIRV));
+            rasterPSFlatMS.parse(RasterPSSpecConstantSlotsFlatMSSingleBlobSPIRV, std::size(RasterPSSpecConstantSlotsFlatMSSingleBlobSPIRV));
+        }
+        else if (singleSourceBlend) {
+            rasterPS.parse(RasterPSSpecConstantSingleBlobSPIRV, std::size(RasterPSSpecConstantSingleBlobSPIRV));
+            rasterPSMS.parse(RasterPSSpecConstantMSSingleBlobSPIRV, std::size(RasterPSSpecConstantMSSingleBlobSPIRV));
+            rasterPSFlat.parse(RasterPSSpecConstantFlatSingleBlobSPIRV, std::size(RasterPSSpecConstantFlatSingleBlobSPIRV));
+            rasterPSFlatMS.parse(RasterPSSpecConstantFlatMSSingleBlobSPIRV, std::size(RasterPSSpecConstantFlatMSSingleBlobSPIRV));
+        }
+        else if (textureSlots) {
             rasterPS.parse(RasterPSSpecConstantSlotsBlobSPIRV, std::size(RasterPSSpecConstantSlotsBlobSPIRV));
             rasterPSMS.parse(RasterPSSpecConstantSlotsMSBlobSPIRV, std::size(RasterPSSpecConstantSlotsMSBlobSPIRV));
             rasterPSFlat.parse(RasterPSSpecConstantSlotsFlatBlobSPIRV, std::size(RasterPSSpecConstantSlotsFlatBlobSPIRV));
@@ -110,6 +132,7 @@ namespace RT64 {
         assert(!rasterPSFlatMS.empty());
 #else
         (void)textureSlots;
+        (void)singleSourceBlend;
 #endif
     }
 
@@ -293,6 +316,7 @@ namespace RT64 {
         creation.cvgAdd = (desc.otherMode.cvgDst() == CVG_DST_WRAP) || (desc.otherMode.cvgDst() == CVG_DST_SAVE);
         creation.NoN = desc.flags.NoN;
         creation.usesHDR = desc.flags.usesHDR;
+        creation.singleSourceBlend = UsesSingleSourceBlend(shaderFormat, device->getCapabilities());
         creation.specConstants = specConstants;
         creation.multisampling = multisampling;
         pipeline = createPipeline(creation);
@@ -414,8 +438,8 @@ namespace RT64 {
 #   endif
         if (dualSourceBlend) {
             targetBlend.blendEnabled = true;
-            targetBlend.srcBlend = RenderBlend::SRC1_ALPHA;
-            targetBlend.dstBlend = RenderBlend::INV_SRC1_ALPHA;
+            targetBlend.srcBlend = c.singleSourceBlend ? RenderBlend::SRC_ALPHA : RenderBlend::SRC1_ALPHA;
+            targetBlend.dstBlend = c.singleSourceBlend ? RenderBlend::INV_SRC_ALPHA : RenderBlend::INV_SRC1_ALPHA;
             targetBlend.blendOp = RenderBlendOperation::ADD;
         }
 #endif
@@ -510,6 +534,7 @@ namespace RT64 {
         uint32_t VSBlobSize = 0;
         uint32_t PSBlobSize = 0;
         const bool useMSAA = (multisampling.sampleCount > 1);
+        const bool singleSourceBlend = UsesSingleSourceBlend(shaderFormat, device->getCapabilities());
         switch (shaderFormat) {
 #   ifdef _WIN32
         case RenderShaderFormat::DXIL:
@@ -522,9 +547,16 @@ namespace RT64 {
 #ifndef __SWITCH__
         case RenderShaderFormat::SPIRV:
             VSBlob = RasterVSDynamicBlobSPIRV;
-            PSBlob = useMSAA ? RasterPSDynamicMSBlobSPIRV : RasterPSDynamicBlobSPIRV;
             VSBlobSize = uint32_t(std::size(RasterVSDynamicBlobSPIRV));
-            PSBlobSize = uint32_t(useMSAA ? std::size(RasterPSDynamicMSBlobSPIRV) : std::size(RasterPSDynamicBlobSPIRV));
+            if (singleSourceBlend) {
+                PSBlob = useMSAA ? RasterPSDynamicMSSingleBlobSPIRV : RasterPSDynamicSingleBlobSPIRV;
+                PSBlobSize = uint32_t(useMSAA ? std::size(RasterPSDynamicMSSingleBlobSPIRV) : std::size(RasterPSDynamicSingleBlobSPIRV));
+            }
+            else {
+                PSBlob = useMSAA ? RasterPSDynamicMSBlobSPIRV : RasterPSDynamicBlobSPIRV;
+                PSBlobSize = uint32_t(useMSAA ? std::size(RasterPSDynamicMSBlobSPIRV) : std::size(RasterPSDynamicBlobSPIRV));
+            }
+
             break;
 #else
         case RenderShaderFormat::DEKO3D:
@@ -585,6 +617,7 @@ namespace RT64 {
         creation.culling = false;
         creation.NoN = true;
         creation.usesHDR = shaderLibrary->usesHDR;
+        creation.singleSourceBlend = singleSourceBlend;
         creation.multisampling = multisampling;
 
         uint32_t threadIndex = 0;
@@ -597,7 +630,8 @@ namespace RT64 {
             threadIndex = (threadIndex + 1) % threadCount;
         }
 
-        for (uint32_t i = 0; (pipelineCount > 0) && (i < 2); i++) {
+        // The HDR emissive replay blends by the second output, so single source blending goes without it.
+        for (uint32_t i = 0; (pipelineCount > 0) && !singleSourceBlend && (i < 2); i++) {
             creation.zCmp = (i != 0);
             creation.zUpd = false;
             creation.cvgAdd = false;

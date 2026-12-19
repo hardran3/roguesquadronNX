@@ -4,18 +4,30 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <mutex>
+#include <vector>
 #include "os_compat.h"
+#include "SDL.h"
 #include "imgui/imgui.h"
+#include "imgui/imgui_impl_sdl2_custom.h"
+#include "imgui/backends/imgui_impl_sdlrenderer2.h"
 #include "rhi/rt64_render_hooks.h"
 #include "gui/rt64_file_dialog.h"
 #include "librecomp/mods.hpp"
 #include "input/input_host.h"
 #include "input/rumble.h"
 #include "input/touch_config.h"
+#include "game/banner.h"
 #include "game/game_state.h"
+#include "game/menus/menu_config.h"
+#include "game/upstream_compat.h"
 #include "util/debug_logs.h"
 #include "host_api/host_api.h"
 #include "main/main.h"
+#include "main/renderdoc_capture.h"
 #include "video/rt64_render_context.h"
 #include "video/video_config.h"
 
@@ -23,6 +35,21 @@ using recomp::dbg::env_on;
 using recomp::dbg::env_int;
 
 namespace rs64::app {
+
+// The action the in-game Controls page shows for a target; Start has no row there.
+static const char* action_name(rs64::input::Target t)
+{
+
+    static const std::vector<rs64::input::ControlRow> s_rows = rs64::input::control_rows(rs64::input::Device::Joystick);
+
+    for (const auto& r : s_rows)
+    {
+        if (r.target == t) return r.action;
+    }
+
+    return t == rs64::input::Target::Start ? "PAUSE" : rs64::input::target_label(t);
+}
+
 static void draw_controls_ui()
 {
 
@@ -32,13 +59,6 @@ static void draw_controls_ui()
 
     static int capture_target = -1;                 // Target awaiting a new bind
     static bool capture_append = false;             // Add (keep existing binds) vs Rebind (replace)
-    static bool capture_snap = false;               // joystick baseline not taken yet
-    static uint8_t prev_keys[SDL_NUM_SCANCODES] = {0};
-    static uint32_t prev_pad = 0, prev_mouse = 0;
-
-    // Joystick state when the rebind started; a button/hat press or an axis moved >50% from here is captured.
-    struct JoySnap { SDL_JoystickID id; std::vector<float> axes; std::vector<uint8_t> buttons, hats; };
-    static std::vector<JoySnap> joy_snap;
 
     ImGui::SetNextWindowSize(ImVec2(560, 560), ImGuiCond_FirstUseEver);
     bool open = true;
@@ -68,7 +88,7 @@ static void draw_controls_ui()
         if (ImGui::Button("Close")) g_show_controls.store(false);
 
         ImGui::Separator();
-        ImGui::TextWrapped("Click Rebind (replace) or Add, then press a key, gamepad button, mouse button, joystick button or hat, or move a joystick axis. Esc cancels.");
+        ImGui::TextWrapped("To change a control, click Rebind next to it, then press the button or move the stick you want. Add keeps the old one too. Esc cancels.");
 
         std::unique_lock<std::mutex> mouse_lock(g_bindings_mtx);
         ImGui::SliderFloat("Mouse sensitivity", &g_bindings.mouse_sensitivity, 0.005f, 0.30f, "%.3f");
@@ -79,7 +99,7 @@ static void draw_controls_ui()
         ImGui::Checkbox("Invert Y", &g_bindings.mouse_invert_y);
         mouse_lock.unlock();
 
-        ImGui::TextDisabled("Mouse-steering is automatic while the window is focused; F6 or Esc closes this.");
+        ImGui::TextDisabled("F6 or Esc closes this window.");
         bool fs = rs64_get_fullscreen() != 0;
 
         if (ImGui::Checkbox("Fullscreen", &fs)) rs64_set_fullscreen(fs);
@@ -92,9 +112,9 @@ static void draw_controls_ui()
             std::lock_guard<std::mutex> lk(g_bindings_mtx);
             ImGui::Checkbox("Joystick input", &g_bindings.joystick_enabled);
             ImGui::SameLine();
-            ImGui::TextDisabled("(untick to ignore connected joysticks)");
+            ImGui::TextDisabled("(untick to ignore joysticks)");
             ImGui::SliderFloat("Analog stick range", &g_bindings.stick_range, 60.0f, 127.0f, "%.0f");
-            ImGui::TextDisabled("Full gamepad/joystick deflection. The N64 stick reaches ~80 and the game saturates there.");
+            ImGui::SetItemTooltip("How far the stick turns the ship at full tilt. 80 is the N64 stick.");
 
             if (g_bindings.joy_devices.empty()) ImGui::TextDisabled("No joysticks seen yet.");
 
@@ -128,13 +148,23 @@ static void draw_controls_ui()
                 ImGui::PopID();
             }
 
-            const float tp = g_throttle.load();
+            ri::RawState lever;
+            lever.pad = controller;
+            lever.joys = g_joy_by_dev.data();
+            lever.joys_len = (int)g_joy_by_dev.size();
+
+            // Read here: the input poll stops updating g_throttle while this window is open.
+            const float tp = ri::throttle_position(g_bindings, lever);
 
             if (tp >= 0.0f) ImGui::ProgressBar(tp, ImVec2(220, 0), "Throttle");
-            else ImGui::TextDisabled("Throttle: not bound (pull the lever back, click Rebind on Throttle, then push it forward).");
 
-            ImGui::SliderFloat("Cruise at", &g_bindings.throttle_cruise, 0.05f, 0.95f, "%.2f");
-            ImGui::TextDisabled("Lever back = slowest, forward = fastest; the \"Cruise at\" position gives the craft's normal speed.");
+            ImGui::TextUnformatted("To set up a throttle lever:");
+            ImGui::TextUnformatted("  1. Pull the lever all the way back.");
+            ImGui::TextUnformatted("  2. Click Rebind next to THROTTLE in the list below.");
+            ImGui::TextUnformatted("  3. Push the lever all the way forward.");
+
+            ImGui::SliderFloat("Normal speed at", &g_bindings.throttle_cruise, 0.05f, 0.95f, "%.2f");
+            ImGui::SetItemTooltip("Lever position for normal speed. 0 is all the way back, 1 is all the way forward.");
         }
 
         if (ImGui::CollapsingHeader("Rumble"))
@@ -223,142 +253,58 @@ static void draw_controls_ui()
 
         ImGui::Separator();
 
-        // Edge-detect a captured input while a rebind is pending.
-        if (capture_target >= 0 && capture_snap) {
-            std::lock_guard<std::mutex> lk(g_bindings_mtx);
-            joy_snap.clear();
+        if (capture_target >= 0)
+        {
+            ri::Source got;
+            const int r = capture_poll(&got);
 
-            for (const OpenJoy& oj : g_open_joys)
-            {
-                JoySnap s{ oj.id, {}, {}, {} };
-
-                for (int a = 0; a < SDL_JoystickNumAxes(oj.joy); ++a) s.axes.push_back(SDL_JoystickGetAxis(oj.joy, a) / 32767.0f);
-                for (int b = 0; b < SDL_JoystickNumButtons(oj.joy); ++b) s.buttons.push_back(SDL_JoystickGetButton(oj.joy, b));
-                for (int h = 0; h < SDL_JoystickNumHats(oj.joy); ++h) s.hats.push_back(SDL_JoystickGetHat(oj.joy, h));
-
-                joy_snap.push_back(std::move(s));
-            }
-
-            capture_snap = false;
-        } else if (capture_target >= 0) {
-            int nk = 0;
-            const uint8_t* ks = SDL_GetKeyboardState(&nk);
-
-            if (ks[SDL_SCANCODE_ESCAPE])
-            {
-                capture_target = -1;
-            } else {
-                ri::Source got;
-                bool have = false;
-
-                for (int sc = 0; sc < nk && !have; ++sc)
-                    if (sc != SDL_SCANCODE_ESCAPE && ks[sc] && !prev_keys[sc]) { got = { ri::SourceKind::Key, sc, 0 }; have = true; }
-
-                if (!have && controller)
-                    for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX && !have; ++b)
-                    {
-                        bool now = SDL_GameControllerGetButton(controller, (SDL_GameControllerButton)b);
-
-                        if (now && !((prev_pad >> b) & 1)) { got = { ri::SourceKind::PadButton, b, 0 }; have = true; }
-                    }
-
-                if (!have)
-                {
-                    uint32_t mb = SDL_GetMouseState(nullptr, nullptr);
-
-                    for (int b = 1; b <= 5 && !have; ++b)
-                        if ((mb & SDL_BUTTON(b)) && !(prev_mouse & SDL_BUTTON(b))) { got = { ri::SourceKind::MouseButton, b, 0 }; have = true; }
-                }
-
+            if (r == 1) {
                 std::lock_guard<std::mutex> lk(g_bindings_mtx);
 
-                for (const OpenJoy& oj : g_open_joys) {
-                    if (have) break;
+                if (!capture_append) g_bindings.targets[capture_target].clear();
 
-                    const int dev = joy_dev_locked(oj);
-                    const JoySnap* s = nullptr;
-
-                    for (const JoySnap& js : joy_snap) {
-                        if (js.id == oj.id) s = &js;
-                    }
-
-                    if (dev < 0 || !s) continue;
-
-                    for (int b = 0; b < (int)s->buttons.size() && !have; ++b)
-                    {
-                        if (SDL_JoystickGetButton(oj.joy, b) && !s->buttons[b]) { got = { ri::SourceKind::JoyButton, b, 0, (int8_t)dev }; have = true; }
-                    }
-
-                    for (int h = 0; h < (int)s->hats.size() && !have; ++h)
-                    {
-                        const uint8_t now_bits = SDL_JoystickGetHat(oj.joy, h) & (uint8_t)~s->hats[h];
-
-                        for (int bit = 0; bit < 4 && !have; ++bit)
-                        {
-                            if (now_bits & (1u << bit)) { got = { ri::SourceKind::JoyHat, h, (int8_t)(1 << bit), (int8_t)dev }; have = true; }
-                        }
-                    }
-
-                    for (int a = 0; a < (int)s->axes.size() && !have; ++a)
-                    {
-                        const float delta = SDL_JoystickGetAxis(oj.joy, a) / 32767.0f - s->axes[a];
-
-                        if (std::fabs(delta) < 0.5f) continue;
-
-                        int dir = delta > 0.0f ? 1 : -1;
-
-                        if (a < 32 && ((g_bindings.joy_devices[dev].invert_axes >> a) & 1u)) dir = -dir;
-
-                        got = { ri::SourceKind::JoyAxis, a, (int8_t)dir, (int8_t)dev };
-                        have = true;
-                    }
-                }
-
-                if (have) {
-                    if (!capture_append) g_bindings.targets[capture_target].clear();
-
-                    g_bindings.targets[capture_target].push_back(got);
-                    capture_target = -1;
-                }
+                g_bindings.targets[capture_target].push_back(got);
             }
+
+            if (r != 0) capture_target = -1;
         }
 
-        int nk = 0;
-        const uint8_t* ks = SDL_GetKeyboardState(&nk);
-        int n = nk < (int)SDL_NUM_SCANCODES ? nk : (int)SDL_NUM_SCANCODES;
-        memcpy(prev_keys, ks, n);
-        prev_pad = 0;
-
-        if (controller) for (int b = 0; b < SDL_CONTROLLER_BUTTON_MAX; ++b)
-            if (SDL_GameControllerGetButton(controller, (SDL_GameControllerButton)b)) prev_pad |= (1u << b);
-
-        prev_mouse = SDL_GetMouseState(nullptr, nullptr);
-
-        ImGui::BeginChild("binds", ImVec2(0, 0), true);
+        ImGui::BeginChild("binds", ImVec2(0, std::max(ImGui::GetContentRegionAvail().y, 240.0f)), true);
         std::unique_lock<std::mutex> binds_lock(g_bindings_mtx);
 
-        for (int t = 0; t < ri::target_count(); ++t) {
+        const bool table = ImGui::BeginTable("bind_rows", 3, ImGuiTableFlags_RowBg);
+
+        if (table) {
+            ImGui::TableSetupColumn("input", ImGuiTableColumnFlags_WidthFixed);
+            ImGui::TableSetupColumn("bound", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("edit", ImGuiTableColumnFlags_WidthFixed);
+        }
+
+        for (int t = 0; table && t < ri::target_count(); ++t) {
             ImGui::PushID(t);
-            ImGui::Text("%s", ri::target_label((ri::Target)t));
-            ImGui::SameLine(120);
+            ImGui::TableNextColumn();
+            ImGui::TextUnformatted(action_name((ri::Target)t));
+            ImGui::TableNextColumn();
 
             if (capture_target == t)
             {
-                ImGui::TextColored(ImVec4(1, 1, 0, 1), "[press an input...]");
+                ImGui::TextColored(ImVec4(1, 1, 0, 1), t == (int)ri::Target::Throttle ? "Push the lever forward..." : "Press or move it now...");
             } else {
                 std::string b;
 
-                for (const auto& s : g_bindings.targets[t]) { if (!b.empty()) b += ", "; b += ri::source_label(s); }
+                for (const auto& s : g_bindings.targets[t]) { if (!b.empty()) b += ", "; b += ri::menu_source_name(s); }
 
-                ImGui::TextUnformatted(b.empty() ? "(unbound)" : b.c_str());
+                ImGui::TextWrapped("%s", b.empty() ? "(unbound)" : b.c_str());
             }
 
-            ImGui::SameLine(330);
+            ImGui::TableNextColumn();
 
             if (ImGui::SmallButton("Rebind")) {
                 capture_target = t;
                 capture_append = false;
-                capture_snap = true;
+                binds_lock.unlock();
+                capture_begin({ .lever = t == (int)ri::Target::Throttle });
+                binds_lock.lock();
             }
 
             ImGui::SameLine();
@@ -366,7 +312,9 @@ static void draw_controls_ui()
             if (ImGui::SmallButton("Add")) {
                 capture_target = t;
                 capture_append = true;
-                capture_snap = true;
+                binds_lock.unlock();
+                capture_begin({ .lever = t == (int)ri::Target::Throttle });
+                binds_lock.lock();
             }
 
             ImGui::SameLine();
@@ -375,6 +323,8 @@ static void draw_controls_ui()
 
             ImGui::PopID();
         }
+
+        if (table) ImGui::EndTable();
 
         binds_lock.unlock();
         ImGui::EndChild();
@@ -385,8 +335,7 @@ static void draw_controls_ui()
     if (!open) g_show_controls.store(false);
 }
 
-extern "C" void rs64_menu_config_mark_dirty(void);   // menu_config.cpp
-extern "C" void rs64_menu_config_init(void);         // menu_config.cpp
+extern "C" void rs64_menu_config_init(void);        // menu_config.cpp
 
 // Render one mod config-schema option as an ImGui widget and persist edits.
 static void draw_mod_config_option(const std::string& mod_id, const recomp::mods::ConfigOption& opt)
@@ -394,7 +343,6 @@ static void draw_mod_config_option(const std::string& mod_id, const recomp::mods
 
     using namespace recomp::mods;
     ConfigValueVariant v = get_mod_config_value(mod_id, opt.id);
-    bool changed = false;
 
     switch (opt.type) {
         case ConfigOptionType::Enum: {
@@ -407,7 +355,6 @@ static void draw_mod_config_option(const std::string& mod_id, const recomp::mods
 
             if (ImGui::Combo(opt.name.c_str(), &cur, items.data(), (int)items.size())) {
                 set_mod_config_value(mod_id, opt.id, (uint32_t)cur);
-                changed = true;
             }
             break;
         }
@@ -418,7 +365,6 @@ static void draw_mod_config_option(const std::string& mod_id, const recomp::mods
 
             if (ImGui::SliderFloat(opt.name.c_str(), &f, (float)n.min, (float)n.max)) {
                 set_mod_config_value(mod_id, opt.id, (double)f);
-                changed = true;
             }
             break;
         }
@@ -430,7 +376,6 @@ static void draw_mod_config_option(const std::string& mod_id, const recomp::mods
 
             if (ImGui::InputText(opt.name.c_str(), buf, sizeof buf)) {
                 set_mod_config_value(mod_id, opt.id, std::string(buf));
-                changed = true;
             }
             break;
         }
@@ -438,7 +383,6 @@ static void draw_mod_config_option(const std::string& mod_id, const recomp::mods
     }
 
     if (!opt.description.empty() && ImGui::IsItemHovered()) ImGui::SetTooltip("%s", opt.description.c_str());
-    if (changed) rs64_menu_config_mark_dirty();
 }
 
 // A "Mods" panel: lists loaded mods, an enable toggle, and each mod's
@@ -447,6 +391,8 @@ static void draw_mods_ui() {
 
     if (!g_show_controls.load()) return;
 
+    // Right of the Controls window, which opens at 60,60 and is 560 wide.
+    ImGui::SetNextWindowPos(ImVec2(640, 60), ImGuiCond_FirstUseEver);
     ImGui::SetNextWindowSize(ImVec2(460, 380), ImGuiCond_FirstUseEver);
 
     if (ImGui::Begin("Mods"))
@@ -469,7 +415,8 @@ static void draw_mods_ui() {
 
             if (ImGui::Checkbox("##enabled", &enabled)) {
                 recomp::mods::enable_mod(d.mod_id, enabled);
-                rs64_menu_config_mark_dirty();
+
+                fprintf(stderr, "[mods] %s %s (panel)%s\n", d.mod_id.c_str(), enabled ? "on" : "off", d.runtime_toggleable ? "" : ", applies after a restart");
             }
 
             ImGui::SameLine();
@@ -592,6 +539,35 @@ static void draw_touch_glyph(ImDrawList* dl, const rs64::touch::ButtonDef& b, fl
     draw_touch_text(dl, b.label, c, word ? r * 0.55f : r * 1.1f, ink);
 }
 
+// The boxes of a mod page's text fields, the highlighted one in the menu's gold.
+static void draw_menu_fields(ImDrawList* dl, float W, float H)
+{
+
+    uint8_t* r = touch_rdram();
+    std::vector<rs64::touch::Box> boxes;
+    rs64::touch::MenuSnapshot snap{};
+
+    if (!r || !rs64::touch::read_menu(r, &snap, &boxes, W, H))
+    {
+        return;
+    }
+
+    for (const rs64::touch::Box& b : boxes)
+    {
+        int x = 0;
+
+        if (rs64_menu_input_box(b.entry, &x) == 0) continue;
+
+        const bool on = b.entry == snap.current;
+        // The glyphs sit low in an entry's tap box, so the drawn box reaches further down.
+        const ImVec2 p0{ b.x0 * W, b.y0 * H };
+        const ImVec2 p1{ b.x1 * W, (b.y1 + 0.2f * (b.y1 - b.y0)) * H };
+
+        dl->AddRectFilled(p0, p1, IM_COL32(255, 255, 255, on ? 36 : 20));
+        dl->AddRect(p0, p1, on ? IM_COL32(232, 184, 74, 255) : IM_COL32(255, 255, 255, 130), 0.0f, 0, std::max(1.0f, H / 360.0f));
+    }
+}
+
 // Touch controls over the game (or the layout editor); with debug_hitboxes, the menu entries' tap boxes.
 static void draw_touch_overlay()
 {
@@ -662,6 +638,20 @@ static void draw_touch_overlay()
         }
     }
 
+    if (!ds.editing && g_active_overlay == 1) {
+        draw_menu_fields(dl, W, H);
+    }
+
+    ListBar bar{};
+
+    if (!ds.editing && list_scrollbar(W, H, &bar))
+    {
+        const float round = (bar.x1 - bar.x0) * W / 2.0f;
+
+        dl->AddRectFilled({ bar.x0 * W, bar.y0 * H }, { bar.x1 * W, bar.y1 * H }, IM_COL32(255, 255, 255, 50), round);
+        dl->AddRectFilled({ bar.x0 * W, bar.t0 * H }, { bar.x1 * W, bar.t1 * H }, IM_COL32(255, 255, 255, 200), round);
+    }
+
     if (!ds.visible)
     {
         return;
@@ -712,6 +702,9 @@ static void draw_touch_overlay()
     }
 }
 
+// Height of the compile indicator this frame, so notices stack above it.
+static float s_compile_height = 0.0f;
+
 // Bottom-right "Compiling shaders" panel while draws wait for their shader (D3D11/D3D10 have no ubershader to draw them meanwhile).
 static void draw_shader_compile_indicator()
 {
@@ -725,6 +718,7 @@ static void draw_shader_compile_indicator()
 
     if (!draws_wait || (pending == 0)) {
         s_active = false;
+        s_compile_height = 0.0f;
 
         return;
     }
@@ -747,12 +741,131 @@ static void draw_shader_compile_indicator()
     {
         ImGui::Text("Compiling shaders  %u / %u", done, total);
         ImGui::ProgressBar(float(done) / float(total), ImVec2(220.0f, 0.0f), "");
+        s_compile_height = ImGui::GetWindowHeight() + 6.0f;
     }
 
     ImGui::End();
 }
 
-// The single ImGui render hook draws the touch overlay, both dev panels and the shader compile indicator.
+// Top-left frame rates (F7): ImGui runs once per game frame, so its rate is the game's; RT64's present profiler gives the display's.
+static void draw_fps_counter()
+{
+
+    // A replay starts with it shown, so the frame numbers to pause on are on screen (F7 still hides it).
+    static std::once_flag s_replay_once;
+
+    std::call_once(s_replay_once, [] {
+        if (recomp::dbg::env_str("ROGUESQ_LS_REPLAY")) {
+            g_show_fps.store(true);
+        }
+    });
+
+    if (!g_show_fps.load())
+    {
+        return;
+    }
+
+    const ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(12.0f, 12.0f), ImGuiCond_Always);
+    ImGui::SetNextWindowBgAlpha(0.6f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
+
+    if (ImGui::Begin("##fps", nullptr, flags))
+    {
+        const double present_ms = rs64_rt64_present_ms();
+
+        ImGui::Text("Game     %3.0f FPS  %5.1f ms", io.Framerate, io.Framerate > 0.0f ? 1000.0f / io.Framerate : 0.0f);
+        ImGui::Text("Display  %3.0f FPS  %5.1f ms", present_ms > 0.0 ? 1000.0 / present_ms : 0.0, present_ms);
+
+        // The running clock's frame (ingame-618, cutscene-412_ingame-30, menu.main-15), the numbers MCP pause_at and capture names use.
+        const std::string clocks = rs64_clock_label();
+
+        if (clocks.rfind("cutscene-", 0) == 0) {
+            ImGui::Text("Clocks   %s  (level %u %s)", clocks.c_str(), rs64_state_cutscene_level(), rs64_state_cutscene_kind());
+        } else if (!clocks.empty()) {
+            ImGui::Text("Clocks   %s", clocks.c_str());
+        }
+    }
+
+    ImGui::End();
+}
+
+struct Notice {
+    std::string key;
+    std::string text;
+    double until = 0.0;
+};
+
+static std::mutex s_notice_mutex;
+static std::vector<Notice> s_notices;
+
+static double notice_clock() {
+    return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+void notify(const char* key, const std::string& text, float seconds)
+{
+
+    std::lock_guard<std::mutex> lock(s_notice_mutex);
+
+    std::erase_if(s_notices, [key](const Notice& n) { return n.key == key; });
+    s_notices.push_back({ key, text, notice_clock() + seconds });
+}
+
+static std::vector<std::string> live_notices()
+{
+
+    const double now = notice_clock();
+    std::lock_guard<std::mutex> lock(s_notice_mutex);
+
+    std::erase_if(s_notices, [now](const Notice& n) { return n.until <= now; });
+
+    std::vector<std::string> out;
+
+    for (const Notice& n : s_notices) {
+        out.push_back(n.text);
+    }
+
+    return out;
+}
+
+// Bottom-right notices (captures, dumps), above the compile indicator.
+static void draw_notices()
+{
+
+    const std::vector<std::string> lines = live_notices();
+
+    if (lines.empty())
+    {
+        return;
+    }
+
+    const ImGuiIO& io = ImGui::GetIO();
+    const float margin = 12.0f;
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - margin, io.DisplaySize.y - margin - s_compile_height), ImGuiCond_Always, ImVec2(1.0f, 1.0f));
+    ImGui::SetNextWindowBgAlpha(0.7f);
+    const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
+        ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoMove;
+
+    if (ImGui::Begin("##notices", nullptr, flags))
+    {
+        for (const std::string& line : lines) {
+            ImGui::TextUnformatted(line.c_str());
+        }
+    }
+
+    ImGui::End();
+}
+
+static std::atomic<bool> s_imgui_keyboard{false};
+
+bool imgui_wants_keyboard()
+{
+    return s_imgui_keyboard.load();
+}
+
+// The single ImGui render hook draws the touch overlay, both dev panels, the shader compile indicator, the notices and the mod banners.
 void draw_dev_ui()
 {
 
@@ -760,6 +873,16 @@ void draw_dev_ui()
     draw_controls_ui();
     draw_mods_ui();
     draw_shader_compile_indicator();
+    draw_notices();
+    rs64::banner::draw();
+    draw_fps_counter();
+
+    // RT64's ImGui backend shows the OS cursor every frame unless ImGui asks for none.
+    if (g_window_focused.load() && g_cursor_hidden.load()) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+    }
+
+    s_imgui_keyboard.store(ImGui::GetIO().WantCaptureKeyboard);
 
     // Text input is off by default (see create_gfx); an ImGui text box needs it while focused.
     static bool s_imgui_text = false;
@@ -767,12 +890,156 @@ void draw_dev_ui()
 
     if (want_text != s_imgui_text) {
         s_imgui_text = want_text;
+        rs64::app::request_text_input(rs64::app::TextInputUser::ImGui, want_text);
+    }
+}
 
-        if (want_text) {
-            SDL_StartTextInput();
-        } else {
-            SDL_StopTextInput();
+// RT64's SDL2 ImGui backend has its controller code removed, so the prompt feeds the buttons it needs itself.
+static ImGuiKey pad_key(Uint8 button)
+{
+
+    switch (button) {
+        case SDL_CONTROLLER_BUTTON_A:          return ImGuiKey_GamepadFaceDown;
+        case SDL_CONTROLLER_BUTTON_B:          return ImGuiKey_GamepadFaceRight;
+        case SDL_CONTROLLER_BUTTON_DPAD_UP:    return ImGuiKey_GamepadDpadUp;
+        case SDL_CONTROLLER_BUTTON_DPAD_DOWN:  return ImGuiKey_GamepadDpadDown;
+        case SDL_CONTROLLER_BUTTON_DPAD_LEFT:  return ImGuiKey_GamepadDpadLeft;
+        case SDL_CONTROLLER_BUTTON_DPAD_RIGHT: return ImGuiKey_GamepadDpadRight;
+        default:                               return ImGuiKey_None;
+    }
+}
+
+int rom_prompt(const RomPrompt& p)
+{
+
+    SDL_Window* window = SDL_CreateWindow(p.title, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 540, SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI);
+    SDL_Renderer* renderer = window ? SDL_CreateRenderer(window, -1, SDL_RENDERER_PRESENTVSYNC) : nullptr;
+
+    if (!renderer)
+    {
+        fprintf(stderr, "[ROM] prompt window not available: %s\n", SDL_GetError());
+
+        if (window) {
+            SDL_DestroyWindow(window);
+        }
+
+        return -1;
+    }
+
+    ImGuiContext* ctx = ImGui::CreateContext();
+    ImGuiIO& io = ImGui::GetIO();
+
+    io.IniFilename = nullptr;
+    io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard | ImGuiConfigFlags_NavEnableGamepad;
+    io.BackendFlags |= ImGuiBackendFlags_HasGamepad;
+
+    ImFontConfig font;
+    font.SizePixels = 24.0f;
+    io.Fonts->AddFontDefault(&font);
+
+    ImGui_ImplSDL2_InitForSDLRenderer(window, renderer);
+    ImGui_ImplSDLRenderer2_Init(renderer);
+
+    std::vector<SDL_GameController*> pads;
+    std::string problem;
+    Uint32 next_scan = 0;
+    int result = -1;
+
+    while (result < 0)
+    {
+        SDL_Event e;
+
+        while (SDL_PollEvent(&e))
+        {
+            ImGui_ImplSDL2_ProcessEvent(&e);
+
+            if (e.type == SDL_QUIT) {
+                result = 0;
+            } else if (e.type == SDL_CONTROLLERDEVICEADDED) {
+                if (SDL_GameController* pad = SDL_GameControllerOpen(e.cdevice.which)) {
+                    pads.push_back(pad);
+                }
+            } else if ((e.type == SDL_CONTROLLERBUTTONDOWN) || (e.type == SDL_CONTROLLERBUTTONUP)) {
+                const ImGuiKey key = pad_key(e.cbutton.button);
+
+                if (key != ImGuiKey_None) {
+                    io.AddKeyEvent(key, e.type == SDL_CONTROLLERBUTTONDOWN);
+                }
+            }
+        }
+
+        if ((result < 0) && SDL_TICKS_PASSED(SDL_GetTicks(), next_scan))
+        {
+            next_scan = SDL_GetTicks() + 1000;
+
+            if (p.rescan()) {
+                result = 1;
+            }
+        }
+
+        ImGui_ImplSDLRenderer2_NewFrame();
+        ImGui_ImplSDL2_NewFrame();
+        ImGui::NewFrame();
+
+        ImGui::SetNextWindowPos(ImVec2(0.0f, 0.0f));
+        ImGui::SetNextWindowSize(io.DisplaySize);
+
+        bool choose = false;
+        const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove;
+
+        if (ImGui::Begin("##rom_prompt", nullptr, flags))
+        {
+            ImGui::TextWrapped("%s%s", problem.c_str(), p.text.c_str());
+            ImGui::Spacing();
+            ImGui::TextUnformatted("Put it in this folder as rogue_squadron.z64:");
+            ImGui::TextWrapped("%s", p.folder.c_str());
+            ImGui::Spacing();
+            ImGui::TextWrapped("The game starts as soon as the file is there.");
+            ImGui::Spacing();
+
+            if (p.can_choose) {
+                choose = ImGui::Button("Choose ROM...");
+                ImGui::SetItemDefaultFocus();
+                ImGui::SameLine();
+            }
+
+            if (ImGui::Button("Quit")) {
+                result = 0;
+            }
+
+            if (!p.can_choose) {
+                ImGui::SetItemDefaultFocus();
+            }
+        }
+
+        ImGui::End();
+        ImGui::Render();
+
+        SDL_SetRenderDrawColor(renderer, 0, 0, 0, 255);
+        SDL_RenderClear(renderer);
+        ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData());
+        SDL_RenderPresent(renderer);
+
+        if (choose)
+        {
+            problem = p.choose();
+
+            if (p.rescan()) {
+                result = 1;
+            }
         }
     }
+
+    for (SDL_GameController* pad : pads) {
+        SDL_GameControllerClose(pad);
+    }
+
+    ImGui_ImplSDLRenderer2_Shutdown();
+    ImGui_ImplSDL2_Shutdown();
+    ImGui::DestroyContext(ctx);
+    SDL_DestroyRenderer(renderer);
+    SDL_DestroyWindow(window);
+
+    return result;
 }
 }

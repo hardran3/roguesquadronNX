@@ -7,8 +7,18 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <thread>
 
 #include "util/debug_logs.h"
+#include "input/input_host.h"
+#include "game/game_state.h"
+#include "lockstep/lockstep_core.h"
+
+extern "C" int rs64_ls_replaying(void);
+
+#if defined(RS64_OPENXR)
+#include "video/vr_openxr.h"
+#endif
 
 namespace rs64::rumble {
 namespace {
@@ -276,3 +286,297 @@ Output tick(const rs64::input::RumbleConfig& cfg, const uint8_t* rd, bool in_mis
     return out;
 }
 } // namespace rs64::rumble
+
+extern "C" volatile uint8_t* volatile g_recomp_rdram_for_wp_raw;
+
+namespace rs64::app {
+
+struct LightRgb { float r, g, b; };
+
+static LightRgb light_rgb(uint32_t c)
+{
+    return { ((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f, (c & 0xFF) / 255.0f };
+}
+
+static LightRgb light_mix(LightRgb a, LightRgb b, float t)
+{
+    return { a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t };
+}
+
+// Set once quit or a crash has reset the pads; no lightbar or trigger effect is sent after it.
+static std::atomic<bool> s_pad_effects_released{false};
+
+// DualShock 4 / DualSense lightbar: state colors crossfade; in a mission the color follows health, pulses when critical,
+// flashes on hits, and strobes through the death spiral. Pads without an LED (XInput, Steam/DS4Windows virtual pads) are skipped.
+static void lightbar_tick(const rs64::input::LightbarConfig& cfg, const char* st, float dt)
+{
+
+    static LightRgb s_cur{};
+    static bool     s_have = false;
+    static float    s_last_health = -1.0f, s_flash = 0.0f, s_phase = 0.0f;
+    static uint32_t s_sent = 0xFFFFFFFFu;
+    static auto     s_sent_t = std::chrono::steady_clock::now();
+
+    if (!cfg.enabled) {
+        s_sent = 0xFFFFFFFFu;
+
+        return;
+    }
+
+    s_phase = std::fmod(s_phase + dt, 60.0f);
+    constexpr float TWO_PI = 6.2831853f;
+    const bool in_menu = st && std::strncmp(st, "menu", 4) == 0;
+    const bool in_mission = st && std::strcmp(st, "mission") == 0;
+
+    LightRgb target = light_rgb(in_menu ? cfg.menu : cfg.cinematic);
+    float bright = 1.0f;
+    bool snap = false;
+
+    if (in_mission)
+    {
+        const rs64::rumble::CraftStatus cs = rs64::rumble::craft_status((const uint8_t*)g_recomp_rdram_for_wp_raw);
+        target = light_rgb(cfg.mission);
+
+        if (cs.valid && cs.dead)
+        {
+            target = light_rgb(cfg.dead);
+        } else if (cs.valid && cs.spiral) {
+            target = light_rgb(cfg.death);
+            bright = 0.15f + 0.85f * (0.5f + 0.5f * std::cos(s_phase * TWO_PI * 5.0f));
+            snap = true;
+        } else if (cs.valid && cfg.health) {
+            const float h = cs.health;
+            target = h >= 0.5f ? light_mix(light_rgb(cfg.damaged), light_rgb(cfg.mission), (h - 0.5f) * 2.0f)
+                               : light_mix(light_rgb(cfg.critical), light_rgb(cfg.damaged), h * 2.0f);
+
+            if (h < 0.25f) bright = 0.45f + 0.55f * (0.5f + 0.5f * std::cos(s_phase * TWO_PI * 1.4f));
+        }
+
+        if (cs.valid && cfg.hit_flash && !cs.dead && s_last_health >= 0.0f && cs.health < s_last_health - 0.005f) s_flash = 1.0f;
+
+        s_last_health = cs.valid ? cs.health : -1.0f;
+    } else {
+        s_last_health = -1.0f;
+        s_flash = 0.0f;
+    }
+
+    const float a = (snap || !s_have) ? 1.0f : 1.0f - std::exp(-dt / 0.12f);
+    s_cur = light_mix(s_cur, target, a);
+    s_have = true;
+    LightRgb out = { s_cur.r * bright, s_cur.g * bright, s_cur.b * bright };
+
+    if (s_flash > 0.0f) out = light_mix(out, light_rgb(cfg.hit), s_flash);
+
+    s_flash = std::max(0.0f, s_flash - dt / 0.18f);
+
+    auto q = [](float v) { return (uint32_t)std::lround(std::clamp(v, 0.0f, 1.0f) * 255.0f); };
+    const uint32_t packed = (q(out.r) << 16) | (q(out.g) << 8) | q(out.b);
+    const auto now = std::chrono::steady_clock::now();
+    const bool resend = g_lightbar_resend.exchange(false);
+
+    if (!resend && (packed == s_sent || now - s_sent_t < std::chrono::milliseconds(33))) return;
+
+    s_sent = packed;
+    s_sent_t = now;
+    std::lock_guard<std::mutex> lk(g_bindings_mtx);
+
+    if (s_pad_effects_released.load()) return;
+
+    for (SDL_GameController* p : g_pads)
+    {
+        if (SDL_GameControllerHasLED(p)) SDL_GameControllerSetLED(p, (Uint8)(packed >> 16), (Uint8)(packed >> 8), (Uint8)packed);
+    }
+}
+
+// Caller holds g_bindings_mtx (or the process is going down). A force of 0 clears that trigger.
+// Returns the number of pads the effect was queued for.
+static int send_trigger_feel(uint8_t right, uint8_t left)
+{
+
+    // SDL's DS5EffectsState_t: enable bits 0x04/0x08 = right/left trigger effect at bytes 10 and 21. Mode 0x01 is constant
+    // resistance (start position, force) that can still be pulled through; mode 0x05 clears it.
+    uint8_t fx[47] = {};
+
+    fx[0] = 0x04 | 0x08;
+    fx[10] = right ? 0x01 : 0x05;
+    fx[12] = right;
+    fx[21] = left ? 0x01 : 0x05;
+    fx[23] = left;
+
+    int sent = 0;
+
+    for (SDL_GameController* p : g_pads)
+    {
+        if (SDL_GameControllerGetType(p) == SDL_CONTROLLER_TYPE_PS5 && SDL_GameControllerSendEffect(p, fx, sizeof(fx)) == 0) ++sent;
+    }
+
+    return sent;
+}
+
+// DualSense adaptive triggers: heavy thrust until the craft is at max speed, heavy brake while it is above cruise. Off once the craft's speed update stops (pause, menus, cutscenes).
+// Each trigger's resistance ramps to its target over kRampS instead of switching.
+static void trigger_feel_tick(float dt, bool in_mission)
+{
+
+    static constexpr float kRampS = 0.4f;
+    static float s_level[2] = {0.0f, 0.0f};
+    static uint32_t s_sent = ~0u;
+    static auto s_sent_t = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+    const uint32_t feel = (in_mission && now_ms - g_trigger_feel_ms.load() < 250) ? g_trigger_feel.load() : 0u;
+
+    std::lock_guard<std::mutex> lk(g_bindings_mtx);
+
+    // A trigger takes the feel of what it is bound to: A (boost) the thrust feel, Z (brake) the brake feel, anything else none.
+    auto role = [](int axis) {
+
+        uint32_t r = 0;
+
+        for (const rs64::input::Source& s : g_bindings.targets[(int)rs64::input::Target::A])
+        {
+            if (s.kind == rs64::input::SourceKind::PadAxis && s.code == axis && s.dir > 0) r |= 1u;
+        }
+
+        for (const rs64::input::Source& s : g_bindings.targets[(int)rs64::input::Target::Z])
+        {
+            if (s.kind == rs64::input::SourceKind::PadAxis && s.code == axis && s.dir > 0) r |= 2u;
+        }
+
+        return r;
+    };
+
+    const uint32_t heavy = ((feel & role(SDL_CONTROLLER_AXIS_TRIGGERRIGHT)) ? 1u : 0u) | ((feel & role(SDL_CONTROLLER_AXIS_TRIGGERLEFT)) ? 2u : 0u);
+    const float force = std::clamp(g_bindings.trigger_resistance, 0.0f, 1.0f) * 255.0f;
+    uint8_t out[2];
+
+    for (int t = 0; t < 2; ++t) {
+        const float target = (heavy & (1u << t)) ? force : 0.0f;
+        const float step = 255.0f * dt / kRampS;
+
+        s_level[t] = target > s_level[t] ? std::min(target, s_level[t] + step) : std::max(target, s_level[t] - step);
+        out[t] = (uint8_t)std::lround(s_level[t]);
+    }
+
+    const uint32_t sent = out[0] | (uint32_t)out[1] << 8;
+
+    // Only a held resistance is refreshed: re-sending "no resistance" makes the trigger motors click.
+    if (s_pad_effects_released.load() || (sent == s_sent && (sent == 0 || now - s_sent_t < std::chrono::seconds(1)))) return;
+
+    s_sent = sent;
+    s_sent_t = now;
+    send_trigger_feel(out[0], out[1]);
+
+    if (recomp::dbg::log_rumble())
+    {
+        fprintf(stderr, "[rumble] triggers right=%u left=%u feel=%u\n", out[0], out[1], feel);
+    }
+}
+
+// The pad keeps its trigger effect and lightbar color after the process ends, so quit and crash paths reset them (the
+// lightbar to the pads' standard blue). The crashing thread may hold g_bindings_mtx, so after a short wait this sends without it.
+void release_pad_effects()
+{
+
+    if (s_pad_effects_released.exchange(true)) return;
+
+    std::unique_lock<std::mutex> lk(g_bindings_mtx, std::defer_lock);
+
+    for (int i = 0; i < 10 && !lk.try_lock(); ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    int sent = send_trigger_feel(0u, 0u);
+
+    for (SDL_GameController* p : g_pads)
+    {
+        if (SDL_GameControllerHasLED(p) && SDL_GameControllerSetLED(p, 0, 0, 255) == 0) ++sent;
+    }
+
+    // SDL writes DualSense / DualShock 4 output reports from its HIDAPI rumble thread, so the process must outlive the queued reset.
+    if (sent > 0)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+}
+
+// Converts the game's Rumble Pak motor pulses (plus the damage/death-spiral layers) into device rumble at ~60 Hz, and drives the lightbar.
+void rumble_thread_main() {
+
+    // A game whose input comes from a recording (a replay, or a co-op test pad) leaves the real pad alone: no rumble, trigger resistance or lightbar.
+    if (rs64_ls_replaying() || recomp::dbg::env_str("ROGUESQ_MP_PAD")) return;
+
+    bool prev_any = false;
+    float haptic_last = 0.0f;
+    auto haptic_t = std::chrono::steady_clock::now();
+    auto tick_t = haptic_t;
+
+    for (;;)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(16));
+        rs64::input::RumbleConfig cfg;
+        rs64::input::LightbarConfig light;
+        std::unique_lock<std::mutex> cfg_lk(g_bindings_mtx);
+        cfg = g_bindings.rumble;
+        light = g_bindings.lightbar;
+        cfg_lk.unlock();
+        const char* st = rs64_state_current_id();
+        const auto tick_now = std::chrono::steady_clock::now();
+        const float tick_dt = std::chrono::duration<float>(tick_now - tick_t).count();
+        lightbar_tick(light, st, tick_dt);
+        tick_t = tick_now;
+        const uint8_t* rd = (const uint8_t*)g_recomp_rdram_for_wp_raw;
+
+        const bool in_mission = st && std::strcmp(st, "mission") == 0;
+
+        // The demo craft's speed updates run a few frames past the demo flag, so trigger resistance follows the mission state.
+        trigger_feel_tick(tick_dt, in_mission);
+
+        // The game plays an attract demo itself, so the pad gets no rumble.
+        const bool demo = rd && rs64::ls::demo_active(rd);
+        rs64::rumble::Output out = rs64::rumble::tick(cfg, rd, in_mission);
+
+        if (demo) out = {};
+
+        const bool any = out.lo > 0.0f || out.hi > 0.0f;
+
+        if (!any && !prev_any) continue;
+
+        prev_any = any;
+        const Uint16 lo = (Uint16)(out.lo * 65535.0f), hi = (Uint16)(out.hi * 65535.0f);
+        const Uint32 ms = any ? 100 : 0;
+        const float mag = std::max(out.lo, out.hi);
+        const auto now = std::chrono::steady_clock::now();
+        const bool haptic_due = !any || std::fabs(mag - haptic_last) > 0.05f || now - haptic_t > std::chrono::milliseconds(100);
+
+#if defined(RS64_OPENXR)
+        if (haptic_due) rs64::vr::rumble(out.lo, out.hi);
+#endif
+
+        std::lock_guard<std::mutex> lk(g_bindings_mtx);
+
+        if (controller) SDL_GameControllerRumble(controller, lo, hi, ms);
+
+        for (const OpenJoy& oj : g_open_joys) {
+            if (!g_bindings.joystick_enabled) break;
+
+            if (!oj.haptic) {
+                SDL_JoystickRumble(oj.joy, lo, hi, ms);
+                continue;
+            }
+
+            if (!haptic_due) continue;
+
+            if (any) SDL_HapticRumblePlay(oj.haptic, mag, 150);
+            else SDL_HapticRumbleStop(oj.haptic);
+        }
+
+        if (haptic_due) {
+            haptic_last = any ? mag : 0.0f;
+            haptic_t = now;
+        }
+    }
+}
+
+}

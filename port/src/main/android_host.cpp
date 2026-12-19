@@ -1,7 +1,9 @@
 #include "main/android_host.h"
 
 #include <algorithm>
+#include <android/choreographer.h>
 #include <android/log.h>
+#include <android/looper.h>
 #include <android/native_window.h>
 #include <cstdio>
 #include <dlfcn.h>
@@ -14,9 +16,15 @@
 #include <unistd.h>
 #include "SDL.h"
 #include "SDL_system.h"
+#include "host_api/host_api.h"
+#include "main/cli.h"
 #include "util/debug_logs.h"
+#include "ultramodern/ultramodern.hpp"
 
 namespace rs64::android {
+    using rs64::cli::kLogName;
+    using rs64::cli::kPrevLogName;
+
     namespace {
         // SDL resolves relative paths against the APK's assets.
         bool read_asset(const std::string& path, std::string* out)
@@ -145,17 +153,64 @@ namespace rs64::android {
             return;
         }
 
+        // The log also goes to a file, with the previous run's kept beside it, for SAVE LOG.
+        std::error_code ec;
+        const std::filesystem::path dir = data_dir();
+        std::filesystem::rename(dir / kLogName, dir / kPrevLogName, ec);
+        static FILE* s_file = fopen((dir / kLogName).c_str(), "w");
+
         dup2(fds[1], STDOUT_FILENO);
         dup2(fds[1], STDERR_FILENO);
         std::thread([] {
             char buf[1024];
             ssize_t n;
+            size_t written = 0;
 
             while ((n = read(fds[0], buf, sizeof(buf) - 1)) > 0) {
                 buf[n] = 0;
                 __android_log_write(ANDROID_LOG_INFO, "RS64", buf);
+
+                // Trace runs can log gigabytes, so the file stops at 64 MB.
+                if (s_file && written < (64u << 20)) {
+                    written += fwrite(buf, 1, (size_t)n, s_file);
+                    fflush(s_file);
+                }
             }
         }).detach();
+    }
+
+    bool save_log()
+    {
+
+        JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+        jobject activity = static_cast<jobject>(SDL_AndroidGetActivity());
+
+        if (!env || !activity)
+        {
+            return false;
+        }
+
+        jboolean ok = JNI_FALSE;
+        jclass cls = env->GetObjectClass(activity);
+        jmethodID mid = env->GetStaticMethodID(cls, "saveLog", "(Ljava/lang/String;Ljava/lang/String;)Z");
+
+        if (mid) {
+            jstring prev = env->NewStringUTF((data_dir() / kPrevLogName).c_str());
+            jstring cur = env->NewStringUTF((data_dir() / kLogName).c_str());
+            ok = env->CallStaticBooleanMethod(cls, mid, prev, cur);
+            env->DeleteLocalRef(prev);
+            env->DeleteLocalRef(cur);
+        }
+
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+            ok = JNI_FALSE;
+        }
+
+        env->DeleteLocalRef(cls);
+        env->DeleteLocalRef(activity);
+
+        return ok == JNI_TRUE;
     }
 
     void load_env_file() {
@@ -269,7 +324,8 @@ namespace rs64::android {
         return path;
     }
 
-    float ime_fraction() {
+    static float call_activity_float(const char* method)
+    {
 
         JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
         jobject activity = static_cast<jobject>(SDL_AndroidGetActivity());
@@ -281,7 +337,7 @@ namespace rs64::android {
 
         float f = 0.0f;
         jclass cls = env->GetObjectClass(activity);
-        jmethodID mid = env->GetStaticMethodID(cls, "imeFraction", "()F");
+        jmethodID mid = env->GetStaticMethodID(cls, method, "()F");
 
         if (mid) {
             f = env->CallStaticFloatMethod(cls, mid);
@@ -295,6 +351,67 @@ namespace rs64::android {
         env->DeleteLocalRef(activity);
 
         return f;
+    }
+
+    float ime_fraction() {
+        return call_activity_float("imeFraction");
+    }
+
+    float display_hdr() {
+        return call_activity_float("displayHdr");
+    }
+
+    void update_wifi_direct()
+    {
+
+        static int s_mode = 0;
+        const int mode = rs64::host::flag("wifi_direct");
+
+        if (mode == 0 && s_mode == 0)
+        {
+            return;
+        }
+
+        JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+        jobject activity = static_cast<jobject>(SDL_AndroidGetActivity());
+
+        if (!env || !activity)
+        {
+            return;
+        }
+
+        jclass cls = env->GetObjectClass(activity);
+
+        if (mode != s_mode) {
+            s_mode = mode;
+            jmethodID set = env->GetStaticMethodID(cls, "wifiDirect", "(I)V");
+
+            if (set) {
+                env->CallStaticVoidMethod(cls, set, mode);
+            }
+
+            if (env->ExceptionCheck()) {
+                env->ExceptionClear();
+            }
+
+            fprintf(stderr, "[net] Wi-Fi Direct mode %d\n", mode);
+        }
+
+        int state = 0;
+        jmethodID get = env->GetStaticMethodID(cls, "wifiDirectState", "()I");
+
+        if (get) {
+            state = env->CallStaticIntMethod(cls, get);
+        }
+
+        if (env->ExceptionCheck()) {
+            env->ExceptionClear();
+        }
+
+        env->DeleteLocalRef(cls);
+        env->DeleteLocalRef(activity);
+
+        rs64::host::set_flag("wifi_direct_link", mode ? state : 0);
     }
 
     void set_window_frame_rate(void* native_window)
@@ -328,6 +445,42 @@ namespace rs64::android {
         int32_t rc = s_fn(static_cast<ANativeWindow*>(native_window), static_cast<float>(s_rate), kCompatFixedSource);
 
         fprintf(stderr, "[perf] ANativeWindow_setFrameRate(%d, FIXED_SOURCE) = %d\n", s_rate, rc);
+    }
+
+    void start_vsync_source()
+    {
+
+        if (!recomp::dbg::env_on("ROGUESQ_ANDROID_VSYNC_VI", true))
+        {
+            return;
+        }
+
+        std::thread([] {
+
+            ALooper_prepare(0);
+
+            static AChoreographer* s_choreo = AChoreographer_getInstance();
+
+            if (!s_choreo)
+            {
+                fprintf(stderr, "[vsync] no choreographer, the VI keeps its timer\n");
+                return;
+            }
+
+            static AChoreographer_frameCallback s_tick = [](long frame_time_ns, void*) {
+
+                ultramodern::signal_display_vsync(frame_time_ns);
+                AChoreographer_postFrameCallback(s_choreo, s_tick, nullptr);
+            };
+
+            AChoreographer_postFrameCallback(s_choreo, s_tick, nullptr);
+            fprintf(stderr, "[vsync] VI follows the display's vsync\n");
+
+            while (true)
+            {
+                ALooper_pollOnce(-1, nullptr, nullptr, nullptr);
+            }
+        }).detach();
     }
 
     void perf_report_work(int64_t work_ns)
@@ -393,4 +546,55 @@ namespace rs64::android {
             s_api.report_actual(s_session, work_ns);
         }
     }
+}
+
+void rs64::android::register_jvm_service()
+{
+
+    static JavaVM* s_vm = nullptr;
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+
+    if (!env || env->GetJavaVM(&s_vm) != JNI_OK || !s_vm)
+    {
+        return;
+    }
+
+    rs64::host::add_service("android.jvm", s_vm);
+}
+
+std::string rs64::android::launch_extra(const char* name)
+{
+
+    JNIEnv* env = static_cast<JNIEnv*>(SDL_AndroidGetJNIEnv());
+    jobject activity = static_cast<jobject>(SDL_AndroidGetActivity());
+
+    if (!env || !activity)
+    {
+        return {};
+    }
+
+    std::string out;
+    jobject intent = env->CallObjectMethod(activity, env->GetMethodID(env->GetObjectClass(activity), "getIntent", "()Landroid/content/Intent;"));
+
+    if (intent) {
+        jstring key = env->NewStringUTF(name);
+        jstring value = static_cast<jstring>(env->CallObjectMethod(intent, env->GetMethodID(env->GetObjectClass(intent), "getStringExtra", "(Ljava/lang/String;)Ljava/lang/String;"), key));
+
+        if (value) {
+            const char* s = env->GetStringUTFChars(value, nullptr);
+
+            out = s ? s : "";
+            env->ReleaseStringUTFChars(value, s);
+            env->DeleteLocalRef(value);
+        }
+
+        env->DeleteLocalRef(key);
+        env->DeleteLocalRef(intent);
+    }
+
+    if (env->ExceptionCheck()) env->ExceptionClear();
+
+    env->DeleteLocalRef(activity);
+
+    return out;
 }

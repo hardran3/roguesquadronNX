@@ -5,6 +5,22 @@
 #include <string>
 #include <vector>
 
+// N64 button bitmasks (libultra PR/controller.h).
+#define N64_A_BUTTON     0x8000
+#define N64_B_BUTTON     0x4000
+#define N64_Z_TRIG       0x2000
+#define N64_START_BUTTON 0x1000
+#define N64_U_JPAD       0x0800
+#define N64_D_JPAD       0x0400
+#define N64_L_JPAD       0x0200
+#define N64_R_JPAD       0x0100
+#define N64_L_TRIG       0x0020
+#define N64_R_TRIG       0x0010
+#define N64_U_CBUTTONS   0x0008
+#define N64_D_CBUTTONS   0x0004
+#define N64_L_CBUTTONS   0x0002
+#define N64_R_CBUTTONS   0x0001
+
 struct _SDL_GameController;
 struct _SDL_Joystick;
 
@@ -16,6 +32,7 @@ namespace rs64::input {
 // Look* hold C-Up and point the stick while pressed (the game's look-around), for hats.
 // Throttle is a positional axis (full travel, dir picks which end is forward) that sets flight speed directly.
 // Roll* (a twist or rudder axis) drive stick X while the Roll button (R) is held, the game's pure roll; pitch stays on the stick.
+// ViewIn / ViewOut step the flight camera one view closer or farther (COCKPIT, CLOSE, STANDARD, FAR) per press.
 enum class Target : int {
     A, B, Z, Start,
     DpadUp, DpadDown, DpadLeft, DpadRight,
@@ -25,10 +42,22 @@ enum class Target : int {
     LookUp, LookDown, LookLeft, LookRight,
     Throttle,
     RollLeft, RollRight,
+    ViewIn, ViewOut,
     Count
 };
 
-enum class SourceKind : uint8_t { None, Key, PadButton, PadAxis, MouseButton, MouseAxis, JoyButton, JoyAxis, JoyHat };
+enum class SourceKind : uint8_t { None, Key, PadButton, PadAxis, MouseButton, MouseAxis, JoyButton, JoyAxis, JoyHat, VrButton, VrAxis, MouseWheel };
+
+// VR controller buttons (VrButton codes; bit n of RawState::vr_buttons).
+enum VrButton : int { VrA, VrB, VrX, VrY, VrMenu, VrStickClickL, VrStickClickR, VrTriggerL, VrTriggerR, VrGripL, VrGripR, VrButtonCount };
+
+// The input a combo also needs held (kind None = none).
+struct Held {
+    SourceKind kind = SourceKind::None;
+    int32_t    code = 0;
+    int8_t     dir  = 0;
+    int8_t     dev  = -1;
+};
 
 // One physical input bound to a target.
 //   Key:         code = SDL_Scancode
@@ -39,11 +68,17 @@ enum class SourceKind : uint8_t { None, Key, PadButton, PadAxis, MouseButton, Mo
 //   JoyButton:   code = button index,           dev = Bindings::joy_devices index
 //   JoyAxis:     code = axis index, dir = +1/-1, dev
 //   JoyHat:      code = hat index, dir = SDL_HAT_UP/RIGHT/DOWN/LEFT bit, dev
+//   VrButton:    code = VrButton
+//   VrAxis:      code = 0 (x) or 1 (y) of the left thumbstick, dir = +1/-1 (y is up)
+//   MouseWheel:  code = 0, dir = +1 (up) / -1 (down); down for the poll its notches arrive in
 struct Source {
     SourceKind kind = SourceKind::None;
     int32_t    code = 0;
     int8_t     dir  = 0;
     int8_t     dev  = -1;
+
+    // A combo: this input counts only while `with` is held too.
+    Held       with;
 };
 
 // A raw (non-gamepad) joystick such as a flight stick or HOTAS throttle, identified by GUID
@@ -87,6 +122,20 @@ struct LightbarConfig {
     uint32_t dead      = 0x200000;  // #200000
 };
 
+// The host's function-key shortcuts, in hotkey_name() order.
+enum class Hotkey { Inspector, RayTracing, ViewRdram, TexturePacks, Profiler, Controls, Fps, VrLook, RtDebugView, Pause, Step, Dump, Count };
+
+// Each key is an SDL key name ("F1"); "" leaves that shortcut unbound. Off frees every key for game bindings.
+struct HotkeyConfig {
+    bool enabled = true;
+    std::string keys[(int)Hotkey::Count] = { "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12" };
+};
+
+const char* hotkey_name(Hotkey h);
+
+// The shortcut on SDL scancode `sc`, or Hotkey::Count when none is (or hotkeys are off).
+Hotkey hotkey_at(const HotkeyConfig& c, int sc);
+
 struct Bindings {
     std::vector<Source> targets[(int)Target::Count];
     std::vector<JoyDevice> joy_devices;
@@ -98,9 +147,25 @@ struct Bindings {
     bool  keyboard_enabled  = true;   // report a controller and read the keyboard
     bool  joystick_enabled  = true;   // read connected raw joysticks
     float stick_range       = 80.0f;  // raw N64 stick value at full gamepad/joystick deflection (hardware ~80; the game saturates at 75/80)
+
+    // Fraction of each gamepad half-axis ignored (joysticks have their own per device).
+    float pad_deadzone      = 0.15f;
+
+    // FLIGHT SETTINGS' INVERT X / Y: flip the steering stick from every device while flying.
+    bool  flight_invert_x   = false;
+    bool  flight_invert_y   = false;
+
     float throttle_cruise   = 0.5f;   // throttle position [0,1] that gives the craft's cruise speed
+
+    // CONTROLS' INPUT DEVICE: empty lets every device fly, else only this one does (kDeviceKeyboard, kDeviceSticks or a pad_device_id). The name is shown while it is unplugged.
+    std::string input_device;
+    std::string input_device_name;
+
+    // DualSense trigger resistance [0,1] for thrust/brake feel; 0 turns it off.
+    float trigger_resistance = 0.25f;
     RumbleConfig rumble;
     LightbarConfig lightbar;
+    HotkeyConfig hotkeys;
 };
 
 // Snapshot of live device state handed to resolve() each poll.
@@ -115,6 +180,15 @@ struct RawState {
     float                   mouse_curve  = 1.0f;       // response exponent applied to mouse-axis deflection
     uint32_t                mouse_buttons= 0;          // SDL_GetMouseState button mask
     bool                    mouse_active = false;      // relative capture engaged
+
+    // Wheel notches since the last poll, up positive.
+    int                     mouse_wheel  = 0;
+
+    // VR controllers: whether they report input, the held VrButton bits and the left thumbstick (y up).
+    bool                    vr           = false;
+    uint32_t                vr_buttons   = 0;
+    float                   vr_x         = 0.0f;
+    float                   vr_y         = 0.0f;
 };
 
 Bindings default_bindings();
@@ -129,6 +203,9 @@ std::string source_label(const Source& s);     // "Space", "pad:a", "mouse:left"
 // gamepad, or a connected joystick), false to signal "no controller".
 bool resolve(const Bindings& b, const RawState& s, uint16_t* buttons, float* x, float* y);
 
+// -1 while a VIEW IN input is down, +1 for VIEW OUT, else 0.
+int view_step(const Bindings& b, const RawState& s);
+
 // Throttle lever position in [0,1] (0 = back, 1 = forward) from the first connected Throttle bind, or -1 if none.
 float throttle_position(const Bindings& b, const RawState& s);
 
@@ -138,6 +215,13 @@ float throttle_speed(float p, float cruise_at, float min_speed, float cruise_spe
 // Joystick axis in [-1,1] with the device's invert applied (no deadzone). 0 if disconnected.
 float joy_axis(const Bindings& b, const RawState& s, int dev, int axis);
 
+// Whether a source's own input is past half travel, its `with` ignored (rebind capture).
+bool input_down(const Bindings& b, const RawState& s, const Source& src);
+
+// The source's `with` as a source of its own, and a held input as a combo's `with`.
+Source held_source(const Held& h);
+Held as_held(const Source& s);
+
 // Index of the device with this GUID + ordinal, adding it if new (*added = true).
 int find_or_add_joy_device(Bindings& b, const std::string& guid, int ordinal, const std::string& name, bool* added);
 
@@ -146,6 +230,62 @@ int find_or_add_joy_device(Bindings& b, const std::string& guid, int ordinal, co
 // "throttle", or a stick with exactly three axes (X, Y, throttle), gets its throttle axis bound
 // to Throttle (positional speed). Other axes are left for the Controls window.
 void add_joystick_defaults(Bindings& b, int dev, int num_axes, int num_buttons, int num_hats);
+
+// The in-game Controls screen: bindings shown and edited per device (the mouse counts as keyboard).
+enum class Device : uint8_t { Keyboard, Gamepad, Joystick, Vr };
+
+Device device_of(const Source& s);
+
+// One list row: a target named by its action under the game's Luke preset (menu font: upper case).
+struct ControlRow { Target target; const char* action; };
+
+std::vector<ControlRow> control_rows(Device d);
+
+// Index into b.targets[t] of the first source of device d, or -1.
+int shown_source(const Bindings& b, Target t, Device d);
+
+// Index into b.targets[t] of device d's source in list column n (0 first, 1 second; later ones are never shown), or -1.
+int nth_source(const Bindings& b, Target t, Device d, int n);
+
+// Bind `got` in column `column` of t's row for device d, in place. If another target shows `got` in one of its two columns, it takes
+// t's old binding there (or loses it if t had none) and is returned; if t's own other column holds it, the columns swap. Else Target::Count.
+Target rebind(Bindings& b, Target t, Device d, const Source& got, int column = 0);
+
+// Removes t's binding in column `column` for device d (a second one moves up to the first column).
+void clear_binding(Bindings& b, Target t, Device d, int column);
+
+// Upper-case, menu-font-safe name ("LEFT SHIFT", "PAD A", "J1 AXIS 2 <", a combo "L GRIP - R GRIP"); "--" for no source.
+std::string menu_source_name(const Source& s);
+
+// N64 buttons from inputs that always work in menus, whatever the bindings say: Return/Enter, Space, Backspace, Esc, arrows; pad A, B, Start, D-pad; VR A, B, Menu. Esc is B (back), or START on the pause menu so it resumes.
+uint16_t menu_fixed_mask(const RawState& s, bool esc_is_start = false);
+
+// A menu's buttons: while a fixed menu input is held, its button replaces the menu buttons the bindings add (Return bound to fire is only A).
+uint16_t menu_buttons(uint16_t bound, uint16_t fixed);
+
+// Mouse buttons with none while unfocused, and any pressed just after the window gains focus (the click into it) held back until released.
+struct FocusClickFilter { bool was_focused = false; uint32_t swallow = 0; uint32_t focus_ms = 0; };
+
+uint32_t filter_focus_click(FocusClickFilter& f, bool focused, uint32_t buttons, uint32_t now_ms);
+
+// Bindings::input_device values besides a pad's "pad:<guid>:<ordinal>". Sticks is every flight stick together, so a split stick and throttle fly as one.
+inline constexpr const char* kDeviceKeyboard = "keyboard";
+inline constexpr const char* kDeviceSticks = "sticks";
+
+// Leaves only `device` in s (pad: the connected pad it names, or null). False when that device is not connected.
+bool lock_device(RawState& s, const std::string& device, _SDL_GameController* pad);
+
+// A device name as the menu font draws it, cut with "..." past 18 characters.
+std::string menu_device_name(const std::string& name);
+
+// Which inputs a rebind capture takes: anything (the F6 window), or one device's. Mouse motion never binds. With clear_keys, Delete and Backspace clear the binding instead.
+// lever: axes only, bound as soon as one moves, since a throttle lever stays where it is pushed and never releases.
+struct CaptureFilter { bool any = true; Device device = Device::Keyboard; bool clear_keys = false; bool lever = false; };
+
+bool capture_accepts(const CaptureFilter& f, const Source& s);
+
+// `cur` with device d's sources on every target reset to default_bindings().
+Bindings default_device_bindings(const Bindings& cur, Device d);
 
 // roguesq_input.json next to the executable.
 std::string default_config_path();

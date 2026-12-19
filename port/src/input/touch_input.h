@@ -65,34 +65,50 @@ namespace rs64::touch {
     using MenuTapFn = std::function<TapAction(float x, float y)>;
     // Pause menu: highlights the line under a finger and returns its row (-1 = none).
     using MenuHoverFn = std::function<int(float x, float y)>;
+    // The menu page on screen now, as any value that changes with the page (0 = none).
+    using MenuPageFn = std::function<uint64_t()>;
 
     class Engine {
     public:
         void set_config(const Config& c);
         const Config& config() const;
         void set_screen(float width_px, float height_px);
+
         // Horizontal extent of the game picture (window fractions). Outside it (the side bars) only overlay buttons respond.
         void set_picture(float x0, float x1);
         void finger(int64_t id, FingerEvent ev, float x, float y, uint32_t ms);
         void physical_input();
         void back_pressed();
+
         // Steering roll from tilt_angles() (radians, + = clockwise); !valid (phone too flat) holds the steering centered.
         void tilt(float roll, bool valid);
+
         // Gyro rates (rad/s): clockwise turn (steering assist) and top edge tipping away (mouse-like up/down).
         void gyro_rate(float roll_rate, float pitch_rate);
         void set_menu_tap(MenuTapFn fn);
+
         // With a hover handler, pause-menu fingers highlight lines directly; release on the starting line selects it.
         void set_menu_hover(MenuHoverFn fn);
+
+        // A tap's presses are dropped if the page changes before the game reads them.
+        void set_menu_page(MenuPageFn fn);
+
         // Queues a host-driven press lasting `polls` game polls, after any pending presses.
         void inject(uint16_t buttons, float x, float y, int polls, int gap = 1);
+
+        // The game's frame count. Once set, a press counts its polls in game frames (plus the frame it starts in), so the game reads it however many times a frame the host polls.
+        void set_frame(uint32_t frame);
+
         // A finger tap's per-context menu action at (x, y); also used for mouse clicks, so it works with touch disabled.
         void tap(Context ctx, float x, float y);
         Pad poll(Context ctx, uint32_t ms);
         bool active() const;
         OverlayState draw_state(Context ctx) const;
+
         // Layout editor: flight buttons are dragged/pinched instead of pressed; game input is suppressed until Done/Back.
         void begin_edit();
         bool editing() const;
+
         // True once after the editor closes; the host then persists config().layout.
         bool take_layout_saved();
 
@@ -115,7 +131,7 @@ namespace rs64::touch {
         std::vector<ButtonDef> tools() const;
         void set_scale(uint16_t mask, float scale);
         bool placement(uint16_t mask, std::string* id, Placement* p) const;
-        struct Pulse { uint16_t buttons; float x, y; int polls; int delay; };
+        struct Pulse { uint16_t buttons; float x, y; int polls; int delay; bool started = false; uint64_t page = 0; };
 
         std::vector<ButtonDef> layout(Context ctx) const;
         bool hit_button(Context ctx, float x, float y, uint16_t* mask, bool all) const;
@@ -129,6 +145,9 @@ namespace rs64::touch {
         float pic_x0_ = 0.0f;
         float pic_x1_ = 1.0f;
         bool active_ = false;
+        bool frame_set_ = false;
+        uint32_t frame_ = 0;
+        uint32_t drained_frame_ = 0;
         Context last_ctx_ = Context::None;
         std::unordered_map<int64_t, Finger> fingers_;
         std::vector<Pulse> pulses_;
@@ -139,6 +158,11 @@ namespace rs64::touch {
         float pitch_rate_ = 0.0f;
         MenuTapFn menu_tap_;
         MenuHoverFn menu_hover_;
+        MenuPageFn menu_page_;
+
+        // The page a tap was made on, while tap() queues its presses.
+        uint64_t tap_page_ = 0;
+
         bool editing_ = false;
         bool layout_saved_ = false;
         uint16_t selected_ = 0;
@@ -150,6 +174,9 @@ namespace rs64::touch {
     // Roll of a landscape screen from the accelerometer (device axes, portrait-natural): turn in the screen plane, + = clockwise.
     // Returns false when the phone lies too flat to read it.
     bool tilt_angles(float ax, float ay, float az, bool flipped, float* roll);
+
+    // Mouse-like gyro axis: stick follows the turn rate (rad/s) past the noise floor, starting at pitch_min, and centers when motion stops.
+    float gyro_stick(float rate, const Config& c);
 
     // Merges touch into a physical result: buttons OR, stick = larger magnitude.
     void merge(const Pad& touch, uint16_t* buttons, float* x, float* y);

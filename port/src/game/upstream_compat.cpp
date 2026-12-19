@@ -25,13 +25,16 @@
 #endif
 
 #include "recomp.h"
+#include "rs64_toml_hooks.h"
 #include "librecomp/helpers.hpp"
 #include "librecomp/overlays.hpp"
 #include "librecomp/addresses.hpp"
+#include "hle/rt64_rs64_host.h"
 #include "hle/rt64_rs64_lights.h"
 #include "ultramodern/ultramodern.hpp"
 #include "util/debug_logs.h"
-#include "game/upstream_compat.h"   // declares the exports defined below (rs64_vi_driven, g_active_overlay, …)
+#include "util/host_ram_map.h"
+#include "game/upstream_compat.h"   // declares the exports defined below (rs64_fb_guards_mask, g_active_overlay, …)
 
 using recomp::dbg::env_str;
 using recomp::dbg::env_on;
@@ -45,20 +48,11 @@ extern void print_stack_with_symbols(void** frames, unsigned short count);  // m
 
 // ---- Switches shared with other host files ----
 
-// Default on: the game frame loop runs the hardware way (blocking frame-barrier receives, real
-// post-swap ack wait, no host pacing). ROGUESQ_VI_DRIVEN_LOOP=0 restores host-token pacing for A/B.
-extern "C" int rs64_vi_driven(void) {
-
-    static const int s = env_on("ROGUESQ_VI_DRIVEN_LOOP", true) ? 1 : 0;
-
-    return s;
-}
-
-// ROGUESQ_FB_GUARDS bitmask: 1 = CIMG neutralizer, 2 = (retired), 4 = RT64 fb-registry sanitizer.
-// Default 6; the neutralizer rewrote DL payload words, so it is opt-in.
+// ROGUESQ_FB_GUARDS bitmask: 1 = CIMG neutralizer, 4 = RT64 fb-registry sanitizer.
+// Default 4; the neutralizer rewrote DL payload words, so it is opt-in.
 extern "C" int rs64_fb_guards_mask(void) {
 
-    static const int s = env_int("ROGUESQ_FB_GUARDS", 6);
+    static const int s = env_int("ROGUESQ_FB_GUARDS", 4);
 
     return s;
 }
@@ -100,10 +94,6 @@ extern "C" void __osContRamWrite_recomp(uint8_t* /*rdram*/, recomp_context* ctx)
 extern "C" void __osPfsSelectBank_recomp(uint8_t* /*rdram*/, recomp_context* ctx) { _return<s32>(ctx, 1); }  // PFS_ERR_NOPACK
 extern "C" void osViGetCurrentField_recomp(uint8_t* /*rdram*/, recomp_context* ctx) { ctx->r2 = 0; }
 
-// Per-frame RT64 workload counts (lib/rt64 rt64_state.cpp), read-and-cleared here.
-extern "C" std::atomic<uint32_t> g_rs64_frame_tris;
-extern "C" std::atomic<uint32_t> g_rs64_frame_draws;
-extern "C" std::atomic<uint32_t> g_rs64_frame_texloads;
 
 extern "C" void osDpGetCounters_recomp(uint8_t* rdram, recomp_context* ctx)
 {
@@ -117,9 +107,9 @@ extern "C" void osDpGetCounters_recomp(uint8_t* rdram, recomp_context* ctx)
     // struct's +0x14/+0x18/+0x1C fields submitGfxFrame scales into the HUD.
     static int ts = -1, ds = -1, xs = -1;
 
-    if (ts < 0) { const char* s = recomp::os::getenv("ROGUESQ_TRIS_SCALE"); ts = (s && *s) ? atoi(s) : 64; }
-    if (ds < 0) { const char* s = recomp::os::getenv("ROGUESQ_DRAW_SCALE"); ds = (s && *s) ? atoi(s) : 256; }
-    if (xs < 0) { const char* s = recomp::os::getenv("ROGUESQ_TEX_SCALE");  xs = (s && *s) ? atoi(s) : 256; }
+    if (ts < 0) ts = env_int("ROGUESQ_TRIS_SCALE", 64);
+    if (ds < 0) ds = env_int("ROGUESQ_DRAW_SCALE", 256);
+    if (xs < 0) xs = env_int("ROGUESQ_TEX_SCALE", 256);
 
     uint32_t tris     = g_rs64_frame_tris.exchange(0, std::memory_order_relaxed);
     uint32_t draws    = g_rs64_frame_draws.exchange(0, std::memory_order_relaxed);
@@ -147,11 +137,9 @@ extern "C" void osViBlack_recomp(uint8_t* /*rdram*/, recomp_context* ctx) {
     }
 }
 
-// ROGUESQ_MEM_SIZE_MB=4 reports a base N64 (crashes boot; knob only).
+// The game needs the Expansion Pak: a 4 MB report crashes boot.
 extern "C" void osGetMemSize_recomp(uint8_t* /*rdram*/, recomp_context* ctx) {
-
-    static const int s_mb = env_int("ROGUESQ_MEM_SIZE_MB", 8);
-    ctx->r2 = (gpr)(s_mb * 1024 * 1024);
+    ctx->r2 = (gpr)(8 * 1024 * 1024);
 }
 
 // __osInitialize_common is HLE'd and never touches the game's libultra globals. Real libultra
@@ -168,10 +156,9 @@ static void rs64_os_initialize(uint8_t* rdram)
 extern "C" void __osInitialize_common_recomp(uint8_t* rdram, recomp_context*) { rs64_os_initialize(rdram); }
 extern "C" void osInitialize_recomp(uint8_t* rdram, recomp_context*) { rs64_os_initialize(rdram); }
 
-// zmemcpy is stubbed in rogue_squadron.toml (its MIPS body has a `cache` instruction N64Recomp
-// cannot recompile). Without a body zlib's inflate_flush copied nothing. Byte copy through the
-// XOR-3 swizzle; full gpr values so MEM_* sign-extension arithmetic stays correct.
-extern "C" void zmemcpy(uint8_t* rdram, recomp_context* ctx)
+// zmemcpy's body, run from its entry hook in rogue_squadron.toml: a byte copy through the XOR-3 swizzle that skips copies outside RDRAM;
+// full gpr values so MEM_* sign-extension arithmetic stays correct.
+extern "C" void rs64_zmemcpy_host(uint8_t* rdram, recomp_context* ctx)
 {
 
     uint64_t dest_full = (uint64_t)ctx->r4;
@@ -236,6 +223,7 @@ extern "C" void osViSwapBuffer_recomp(uint8_t* rdram, recomp_context* ctx) {
 
     extern void osViSwapBuffer(uint8_t* rdram, int32_t frameBufPtr);
     osViSwapBuffer(rdram, (int32_t)fb);
+    rs64_host_frame(rdram, ctx, fb);
 }
 
 extern "C" void osViSetMode_recomp(uint8_t* rdram, recomp_context* ctx) {
@@ -299,8 +287,15 @@ static const char* rs64_host_caller_name(void* addr)
     DWORD64 disp = 0;
     char out[300];
 
+    HMODULE mod = nullptr;
+    char mod_name[MAX_PATH] = "no module";
+
+    if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT, (LPCSTR)addr, &mod)) {
+        GetModuleFileNameA(mod, mod_name, sizeof mod_name);
+    }
+
     if (init && SymFromAddr(GetCurrentProcess(), (DWORD64)(uintptr_t)addr, &disp, sym)) snprintf(out, sizeof out, "%s+0x%llx", sym->Name, (unsigned long long)disp);
-    else snprintf(out, sizeof out, "rva%llx", (unsigned long long)((uintptr_t)addr - (uintptr_t)GetModuleHandleW(nullptr)));
+    else snprintf(out, sizeof out, "%s+0x%llx", mod_name, (unsigned long long)((uintptr_t)addr - (uintptr_t)mod));
 
     return cache.emplace(addr, out).first->second.c_str();
 }
@@ -457,11 +452,109 @@ extern "C" void rs64_data_bp_drain(int vi)
     if (n) fflush(stderr);
 }
 
+// Write trap: the host page holding a watched RDRAM range is read-only; a write to the page faults, the handler records it when it lands in the range,
+// opens the page for one single-stepped instruction and closes it again. No thread is suspended, so it is safe on any thread at any time.
+static uint8_t* s_wt_page = nullptr;
+static uint8_t* s_wt_lo = nullptr;
+static uint8_t* s_wt_hi = nullptr;
+static Rs64BpHit s_wt_hits[256];
+static std::atomic<unsigned> s_wt_nhits{0};
+static thread_local bool s_wt_reprotect = false;
+
+static LONG CALLBACK rs64_wt_veh(EXCEPTION_POINTERS* ep)
+{
+
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+
+    if (code == EXCEPTION_SINGLE_STEP && s_wt_reprotect)
+    {
+        DWORD old = 0;
+
+        s_wt_reprotect = false;
+        VirtualProtect(s_wt_page, 4096, PAGE_READONLY, &old);
+
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+
+    if (code != EXCEPTION_ACCESS_VIOLATION || ep->ExceptionRecord->ExceptionInformation[0] != 1)
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    uint8_t* target = (uint8_t*)ep->ExceptionRecord->ExceptionInformation[1];
+
+    if (target < s_wt_page || target >= s_wt_page + 4096)
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    if (target >= s_wt_lo && target < s_wt_hi)
+    {
+        const unsigned i = s_wt_nhits.fetch_add(1);
+
+#if defined(_M_IX86)
+        const uint64_t pc = ep->ContextRecord->Eip;
+#else
+        const uint64_t pc = ep->ContextRecord->Rip;
+#endif
+
+        s_wt_hits[i & 255] = { (uint32_t)(target - s_wt_lo), GetCurrentThreadId(), pc, 0 };
+    }
+
+    DWORD old = 0;
+
+    VirtualProtect(s_wt_page, 4096, PAGE_READWRITE, &old);
+    s_wt_reprotect = true;
+    ep->ContextRecord->EFlags |= 0x100;
+
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+
+extern "C" void rs64_write_trap_arm(uint8_t* lo, uint8_t* hi)
+{
+
+    DWORD old = 0;
+
+    SymSetOptions(SymGetOptions() | SYMOPT_LOAD_LINES);
+    s_wt_lo = lo;
+    s_wt_hi = hi;
+    s_wt_page = (uint8_t*)((uintptr_t)lo & ~(uintptr_t)4095);
+    AddVectoredExceptionHandler(1, rs64_wt_veh);
+    VirtualProtect(s_wt_page, 4096, PAGE_READONLY, &old);
+
+    fprintf(stderr, "[write-trap] armed host %p-%p\n", (void*)lo, (void*)hi);
+    fflush(stderr);
+}
+
+extern "C" void rs64_write_trap_drain(int vi)
+{
+
+    static unsigned s_done = 0;
+    const unsigned n = s_wt_nhits.load();
+
+    if (n - s_done > 256) s_done = n - 256;
+
+    for (; s_done < n; ++s_done)
+    {
+        const Rs64BpHit& h = s_wt_hits[s_done & 255];
+        const char* fn = rs64_host_caller_name((void*)h.rip);
+        IMAGEHLP_LINE64 line{};
+        line.SizeOfStruct = sizeof line;
+        DWORD ldisp = 0;
+        const bool has_line = SymGetLineFromAddr64(GetCurrentProcess(), h.rip, &ldisp, &line) != 0;
+
+        fprintf(stderr, "[write-trap] hit#%u vi=#%d tid=%u host+%u at %s (%s:%lu)\n", s_done + 1, vi, h.tid, h.value, fn,
+                has_line ? line.FileName : "?", has_line ? line.LineNumber : 0ul);
+    }
+
+    if (n) fflush(stderr);
+}
+
 #endif
 
 // ROGUESQ_LOG_MESG_TRACE=1: thread/message order for cinematic frames ROGUESQ_MESG_TRACE_FRAMES=lo-hi
 // (default 60-70) -> logs/mesg_trace_recomp.csv, same first six columns as the PJ64 hook in
-// tools/validate/pj64_rs64_dump.js, plus effective flags, host thread id, host caller.
+// tools/debug/validate/pj64_rs64_dump.js, plus effective flags, host thread id, host caller.
 static void rs64_mesg_trace(uint8_t* rdram, const char* ev, uint32_t q, int flags, uint32_t ra, int eff_flags = -1)
 {
 
@@ -531,10 +624,8 @@ extern "C" void osYieldThread_recomp(uint8_t* rdram, recomp_context* ctx)
     ultramodern::run_next_thread_and_wait(rdram);
 }
 
-// Attribution-loop pacing: wait for the next host VI tick by yielding through the N64 scheduler
-// (~1 ms per step, cap ~40), so pending VI/DP events are delivered and the higher-priority VI
-// handler preempts the loop as on hardware. A host Sleep here holds the run slot and let the
-// frame-buffer arbiter deadlock (producer waiting SP-done, VI handler blocked on its ack).
+// Attribution loop pacing: yield through the N64 scheduler until the next host VI tick (~1 ms a step, cap ~40), so the VI handler preempts the loop as on hardware.
+// A host Sleep here holds the run slot and deadlocked the frame-buffer arbiter.
 extern "C" volatile unsigned g_vi_tick;
 extern "C" void rs64_attrib_wait_vi_yield(uint8_t* rdram, recomp_context* ctx)
 {
@@ -542,6 +633,40 @@ extern "C" void rs64_attrib_wait_vi_yield(uint8_t* rdram, recomp_context* ctx)
     const unsigned start = g_vi_tick;
 
     for (int i = 0; i < 40 && g_vi_tick == start; ++i) osYieldThread_recomp(rdram, ctx);
+}
+
+static std::atomic<unsigned> s_credits_vi{ 0 };
+
+// 1 while the credits loop runs (an iteration within the last 8 VIs), for RT64's credits glyph quads.
+extern "C" int rs64_credits_active(void)
+{
+
+    const unsigned last = s_credits_vi.load(std::memory_order_relaxed);
+
+    return (last != 0) && ((g_vi_tick - last) < 8u);
+}
+
+// Credits loop pacing: the credits draw into one framebuffer, so nothing else holds the loop to a frame. Each iteration scrolls a fixed step, and
+// leaving at the next VI let iterations run 1-3 VIs apart (the text stalled and jumped); hold them 2 VIs apart, as on hardware.
+extern "C" void rs64_credits_wait_vi_cadence(uint8_t* rdram, recomp_context* ctx)
+{
+
+    static unsigned s_next = 0;
+
+    s_credits_vi.store(g_vi_tick | 1u, std::memory_order_relaxed);
+
+    if ((int)(g_vi_tick - s_next) > 0 || (int)(s_next - g_vi_tick) > 2) {
+        s_next = g_vi_tick + 1;
+    }
+
+    // A yield returns at once while other N64 threads are runnable, so bound the wait by time, not by yields.
+    const auto give_up = std::chrono::steady_clock::now() + std::chrono::milliseconds(50);
+
+    while ((int)(s_next - g_vi_tick) > 0 && std::chrono::steady_clock::now() < give_up) {
+        osYieldThread_recomp(rdram, ctx);
+    }
+
+    s_next += 2;
 }
 
 // ROGUESQ_LOG_THREADS=1: one line per thread start/stop/destroy with the target's state and the
@@ -668,19 +793,20 @@ extern "C" void rs64_wait_gfx_parse_yield(uint8_t* rdram, recomp_context* ctx)
 
     g_rs64_pw_timeouts = g_rs64_pw_timeouts + 1;
     g_rs64_pw_ms = g_rs64_pw_ms + ms_since();
+
+    // The game goes on to rebuild chunks RT64 may still be reading: a frame can draw wrong.
+    if (g_rs64_pw_timeouts <= 5 || (g_rs64_pw_timeouts % 100) == 0)
+    {
+        fprintf(stderr, "[parse-wait] gave up after %u ms with a graphics parse still running (%u times)\n", ms_since(), g_rs64_pw_timeouts);
+        fflush(stderr);
+    }
 }
 
 extern "C" void osRecvMesg_recomp(uint8_t* rdram, recomp_context* ctx)
 {
 
-    s32 flags = (s32)ctx->r6;
+    const s32 flags = (s32)ctx->r6;
     const uint32_t q = (uint32_t)ctx->r4;
-
-    // Host-paced loop only: the per-frame gfx-barrier receives (0x8011A7E8 / 0x8011A818) would
-    // otherwise crawl at the VI-prime token rate. ROGUESQ_GFX_BARRIER_NOBLOCK=0 disables.
-    static const bool s_nb = env_on("ROGUESQ_GFX_BARRIER_NOBLOCK", true);
-
-    if (s_nb && !rs64_vi_driven() && (q == 0x8011A7E8u || q == 0x8011A818u)) flags = 0;   // OS_MESG_NOBLOCK
 
     rs64_mesg_trace(rdram, "recv", q, (int)(s32)ctx->r6, (uint32_t)ctx->r31, (int)flags);
     ctx->r2 = osRecvMesg(rdram, (int32_t)ctx->r4, (int32_t)ctx->r5, flags);
@@ -688,7 +814,7 @@ extern "C" void osRecvMesg_recomp(uint8_t* rdram, recomp_context* ctx)
     // Frame start (video queue 0x80128CF0): the game is about to rebuild the chunks of the buffer
     // slot it just got back. On hardware the RSP finished reading them long ago; RT64's parse may
     // still be running. Hold here until no graphics parse is in flight.
-    if (q == 0x80128CF0u && ctx->r2 == 0 && rs64_vi_driven()) {
+    if (q == 0x80128CF0u && ctx->r2 == 0) {
         static unsigned s_n = 0;
         ++s_n;
         const int before = rs64_gfx_parse_inflight_wait(0);
@@ -755,16 +881,25 @@ static void rs64_check_chunk_freelist(uint8_t* rdram)
 
     if (!s_chk || s_dumped) return;
 
-    auto rw = [&](uint32_t off) { return *reinterpret_cast<const uint32_t*>(rdram + (off & 0x7FFFFCu)); };
+    auto rw = [&](uint32_t off) { return *reinterpret_cast<const uint32_t*>(rdram + (off & 0xFFFFFCu)); };
     uint32_t node = rw(0x1163B0), prev = 0;
     int steps = 0;
     const char* why = nullptr;
+
+    // The game's pool, or the chunks rs64_grow_dl_pool adds in host RAM.
+    auto is_chunk = [](uint32_t a) {
+
+        const bool game = a >= 0x80400000u && a + 0x108u <= 0x80800000u;
+        const bool host = a >= RS64_HR_DL_CHUNKS && a + 0x108u <= RS64_HR_DL_CHUNKS_END;
+
+        return game || host;
+    };
 
     while (node != 0 && steps < 8192)
     {
         const uint32_t off = node & 0x00FFFFFFu;
 
-        if ((node >> 24) != 0x80u || off < 0x400000u || off + 0x108u > 0x800000u) { why = "node outside RDRAM chunk range"; break; }
+        if (!is_chunk(node)) { why = "node outside RDRAM chunk range"; break; }
         if (steps > 0 && rw(off + 4) != prev) { why = "prev link mismatch"; break; }
 
         prev = node;
@@ -807,39 +942,8 @@ static void rs64_check_chunk_freelist(uint8_t* rdram)
     fflush(stderr);
 }
 
-// ROGUESQ_LOG_TASKSUBMIT=1: every GFX task plus a sample of audio tasks, with the first DL bytes.
-// Factor 5 ignores data_size (the DL chains through G_DL), so data_size=0 is normal.
 extern "C" void osSpTaskStartGo_recomp(uint8_t* rdram, recomp_context* ctx) {
 
     rs64_check_chunk_freelist(rdram);
-    static const bool s_log = env_on("ROGUESQ_LOG_TASKSUBMIT");
-
-    if (s_log) {
-        OSTask* task = TO_PTR(OSTask, ctx->r4);
-        static int n = 0;
-        ++n;
-
-        if (n <= 4 || (n & 63) == 0 || task->t.type == 1u)
-        {
-            fprintf(stderr, "[task-submit #%d] type=0x%X flags=0x%X data_ptr=0x%08X data_size=%u ucode=0x%08X ucode_size=%u\n",
-                    n, (unsigned)task->t.type, (unsigned)task->t.flags, (unsigned)task->t.data_ptr,
-                    (unsigned)task->t.data_size, (unsigned)task->t.ucode, (unsigned)task->t.ucode_size);
-            uint32_t dp = (uint32_t)task->t.data_ptr;
-
-            if (task->t.type == M_GFXTASK && dp >= 0x80000000u && dp < 0x80800000u)
-            {
-                uint32_t off = dp - 0x80000000u;
-
-                fprintf(stderr, "  data_ptr[0..32]:");
-
-                for (int i = 0; i < 32; ++i) fprintf(stderr, " %02X", (unsigned)rdram[(off + i) ^ 3]);
-
-                fprintf(stderr, "\n");
-            }
-
-            fflush(stderr);
-        }
-    }
-
     ultramodern::submit_rsp_task(rdram, ctx->r4);
 }

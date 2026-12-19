@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <memory>
 #include <atomic>
 #include <chrono>
@@ -6,9 +7,13 @@
 #include <cstring>
 #include <string_view>
 #include <thread>
+#include <mutex>
 #include <vector>
+#include <map>
 #include <filesystem>
 #include <fstream>
+#include "main/renderdoc_capture.h"
+#include "main/discord_presence.h"
 #include "SDL.h"
 #ifdef __ANDROID__
 #include "SDL_syswm.h"
@@ -16,29 +21,52 @@ extern SDL_Window* g_sdl_window;
 #endif
 #include "common/rt64_user_configuration.h"
 #include "video/video_config.h"
+#include "video/hdr_display.h"
 
 #ifndef HLSL_CPU
 #define HLSL_CPU
 #endif
 #include "hle/rt64_application.h"
+#include "hle/rt64_present_queue.h"
+#include "hle/rt64_rs64_host.h"
+#include "hle/rt64_rs64_lights.h"
 #include "hle/rt64_rs64_transition.h"
+#include "hle/rt64_rs64_vr.h"
+#include "rhi/rt64_render_hooks.h"
+#include "librecomp/mods.hpp"
 
+#include "ultramodern/ultramodern.hpp"
+#include "ultramodern/renderer_context.hpp"
+#include "util/debug_logs.h"
+#include "util/rdram_words.h"
+#include "util/settings_file.h"
+#include "rs64_toml_hooks.h"
+#include "game/upstream_compat.h"      // rs64_fb_guards_mask, g_active_overlay, g_last_swap_fb
+#include "game/hook_helpers.h"         // g_boot_pulse_start, g_current_scene, rs64_cine_iter_get, rs64_neutralize_matpool_cimg
+#include "game/game_state.h"           // rs64_state_poll, rs64_state_current_id
+#include "game/sound_test.h"
+#include "game/nav_sequencer.h"        // rs64_nav_set_target, rs64_nav_tick
+#include "main/main.h"                // rs64_reloc_guard_tick, rs64_ls_present
+#include "lockstep/lockstep_core.h"    // load_replay: the recording's display settings
+#include "video/rt64_render_context.h"
+#include "video/render_diag.h"
 #ifdef __SWITCH__
 #include "nx_settings.h"
 #include "render/rt64_raster_shader.h"
 #include "common/rt64_wait_prof.h"
 extern "C" void cvnx_thread_cpu_report(char* out, size_t size);
 #endif
+#include "video/texture_packs.h"
+#include "game/banner.h"
+#include "video/vr_openxr.h"
+#include "input/input_host.h"
+#include "default_lights.h"
 
-#include "ultramodern/ultramodern.hpp"
-#include "ultramodern/renderer_context.hpp"
-#include "util/debug_logs.h"
-#include "game/upstream_compat.h"      // rs64_vi_driven, rs64_fb_guards_mask, g_active_overlay, g_last_swap_fb
-#include "game/hook_helpers.h"         // g_boot_pulse_start, g_current_scene, rs64_cine_iter_get, rs64_neutralize_matpool_cimg
-#include "game/game_state.h"           // rs64_state_poll, rs64_state_current_id
-#include "game/nav_sequencer.h"        // rs64_nav_set_target, rs64_nav_tick
-#include "main/main.h"                // rs64_reloc_guard_tick
-#include "video/rt64_render_context.h"
+#if defined(__EMSCRIPTEN__)
+#include "plume_webgpu.h"
+#include "video/web_shader_convert.h"
+#endif
+
 #ifdef __ANDROID__
 #include "main/android_host.h"
 #endif
@@ -48,7 +76,9 @@ using recomp::dbg::env_on;
 using recomp::dbg::env_int;
 using recomp::dbg::env_u32;
 
-extern "C" volatile unsigned g_f5_heur[4];
+#ifdef RS64_MCP
+extern "C" void rs64_mcp_note_dl();
+#endif
 
 #ifdef _WIN32
 
@@ -64,10 +94,6 @@ extern void print_stack_with_symbols(void** frames, unsigned short count);
 // ultramodern events.cpp
 extern "C" uint8_t* g_rs64_parse_rdram;             // RDRAM snapshot for the current parse
 
-// lib/rt64 F5 GBI
-extern "C" volatile unsigned g_most_drawn_fb;        // most-drawn color image and its width
-extern "C" volatile unsigned g_most_drawn_fb_width;
-extern "C" volatile unsigned long long g_most_drawn_fb_ms;
 extern "C" volatile uint32_t g_rs64_clear_seq;          // mode-change clear count and size (hook_helpers.cpp)
 extern "C" volatile uint32_t g_rs64_clear_bytes;
 
@@ -95,6 +121,539 @@ extern "C" volatile long long g_rs64_fsync_count;
 // Set on construction, cleared on shutdown; the LLE DPC bridge submits through it.
 static std::atomic<RT64::Application*> g_rt64_app{nullptr};
 
+static constexpr const char* kLightsFile = "roguesq_lights.json";
+static constexpr uint32_t kTaloraanLevel = 10;
+
+// SDL hands the command line over as UTF-8. A variable set outside the game is in the system's encoding, which UTF-8 decoding rejects by throwing.
+static std::filesystem::path path_from_env(const char* value)
+{
+
+    try {
+        return std::filesystem::path(reinterpret_cast<const char8_t*>(value));
+    } catch (const std::system_error&) {
+        return std::filesystem::path(value);
+    }
+}
+
+// The pack the menu picked, loaded on the graphics thread at the next update_screen (empty path = none).
+static std::mutex s_texture_pack_mutex;
+static std::optional<std::filesystem::path> s_texture_pack_pending;
+static std::filesystem::path s_texture_pack_loaded;
+
+// Dropped packs are copied here first (not a pack, so never listed); a copy cut short by quitting is cleared at the next start.
+static constexpr const char* kPackStaging = ".copying";
+
+std::filesystem::path rs64_texture_packs_dir()
+{
+    return recomp::mods::get_mods_directory().parent_path() / "texture_packs";
+}
+
+// The folder's pack names, rescanned at most every kPackScanMs (menus ask every frame) or at once after a drop added one.
+static std::mutex s_pack_names_mutex;
+static std::vector<std::string> s_pack_names;
+static uint32_t s_pack_scan_ms = 0;
+static std::atomic<bool> s_pack_names_stale{true};
+static constexpr uint32_t kPackScanMs = 1000;
+
+std::vector<std::string> rs64_texture_pack_names()
+{
+
+    const uint32_t now = SDL_GetTicks();
+    std::lock_guard lock(s_pack_names_mutex);
+
+    if (!s_pack_names_stale.exchange(false) && now - s_pack_scan_ms < kPackScanMs) return s_pack_names;
+
+    s_pack_scan_ms = now;
+    s_pack_names.clear();
+
+    for (const auto& p : rs64::texture_packs::list(rs64_texture_packs_dir())) {
+        s_pack_names.push_back(rs64::texture_packs::name(p));
+    }
+
+    return s_pack_names;
+}
+
+std::string rs64_texture_pack_active()
+{
+
+    std::lock_guard lock(s_texture_pack_mutex);
+    const std::filesystem::path& p = s_texture_pack_pending ? *s_texture_pack_pending : s_texture_pack_loaded;
+
+    return p.empty() ? std::string() : rs64::texture_packs::name(p);
+}
+
+void rs64_texture_pack_pick(const std::string& name)
+{
+
+    rs64::video::set_texture_pack(name);
+
+    std::lock_guard lock(s_texture_pack_mutex);
+
+    s_texture_pack_pending = name.empty() ? std::filesystem::path() : rs64_texture_packs_dir() / std::filesystem::u8path(name);
+}
+
+// --texture-pack (a pack, or a folder of packs and --texture-pack-index) for this run, else the saved pick from the texture packs folder.
+static std::filesystem::path startup_texture_pack()
+{
+
+    std::error_code ec;
+
+    std::filesystem::create_directories(rs64_texture_packs_dir(), ec);
+    std::filesystem::remove_all(rs64_texture_packs_dir() / kPackStaging, ec);
+
+    const char* tp = env_str("ROGUESQ_TEXTURE_PACK");
+
+    if (!tp)
+    {
+        const auto packs = rs64::texture_packs::list(rs64_texture_packs_dir());
+        const int i = rs64::texture_packs::choose(packs, rs64::video::texture_pack());
+
+        return i < 0 ? std::filesystem::path() : packs[i];
+    }
+
+    const auto packs = rs64::texture_packs::list(path_from_env(tp));
+    int index = env_int("ROGUESQ_TEXTURE_PACK_INDEX", 0);
+
+    if (packs.empty())
+    {
+        fprintf(stderr, "[RT64] texture pack '%s' load FAILED: no pack there\n", tp);
+
+        return {};
+    }
+
+    if (index < 0 || index >= (int)packs.size())
+    {
+        fprintf(stderr, "[RT64] texture pack index %d is not in '%s' (%d packs), loading the first\n", index, tp, (int)packs.size());
+
+        index = 0;
+    }
+
+    return packs[index];
+}
+
+static void load_texture_pack(RT64::Application* app, const std::filesystem::path& pack)
+{
+
+    if (!app->textureCache)
+    {
+        return;
+    }
+
+    app->textureCache->waitForGPUUploads();
+
+    bool ok = true;
+
+    if (pack.empty()) app->textureCache->clearReplacementDirectories();
+    else ok = app->textureCache->loadReplacementDirectories({ RT64::ReplacementDirectory(pack) });
+
+    app->textureCache->textureMap.replacementMapEnabled = ok && !pack.empty();
+
+    std::lock_guard lock(s_texture_pack_mutex);
+
+    s_texture_pack_loaded = ok ? pack : std::filesystem::path();
+
+    if (pack.empty())
+    {
+        fprintf(stderr, "[RT64] texture pack off\n");
+
+        return;
+    }
+
+    const auto u8 = pack.u8string();
+
+    fprintf(stderr, "[RT64] texture pack '%s' load %s\n", (const char*)u8.c_str(), ok ? "OK" : "FAILED");
+}
+
+static void load_pending_texture_pack(RT64::Application* app)
+{
+
+    std::unique_lock lock(s_texture_pack_mutex);
+
+    if (!s_texture_pack_pending)
+    {
+        return;
+    }
+
+    const std::filesystem::path pack = *s_texture_pack_pending;
+
+    s_texture_pack_pending.reset();
+    lock.unlock();
+
+    load_texture_pack(app, pack);
+}
+
+// Packs dropped on the window, copied into the texture packs folder one at a time by a worker thread, then loaded.
+static std::mutex s_pack_drop_mutex;
+static std::vector<std::filesystem::path> s_pack_drops;
+static bool s_pack_drop_worker = false;
+
+static constexpr float kPackBannerSeconds = 4.0f;
+static constexpr uint32_t kPackProgressMs = 1000;
+
+enum class PackText { Copying, Loaded, Failed, LoadFailed };
+
+// A drop's banner in the game's text language (German, French, else English), then the pack's name.
+static void pack_banner(PackText kind, const std::string& name, float seconds = kPackBannerSeconds)
+{
+
+    static const char* const kText[][3] = {
+        { "Copying texture pack", "Texturpaket wird kopiert:", "Copie du pack de textures" },
+        { "Texture pack:", "Texturpaket:", "Pack de textures :" },
+        { "Could not copy texture pack", "Texturpaket nicht kopiert:", "Echec de la copie du pack de textures" },
+        { "Could not load texture pack", "Texturpaket nicht geladen:", "Echec du chargement du pack de textures" },
+    };
+
+    const std::string lang = rs64::video::language();
+    const int l = lang == "de" ? 1 : lang == "fr" ? 2 : 0;
+    const std::string text = std::string(kText[(int)kind][l]) + " " + name;
+
+    rs64::banner::show(text.c_str(), nullptr, seconds);
+}
+
+// Copies src (a file, or a folder and everything in it) to dst in 4 MiB pieces, with a banner each second saying how much is done.
+static void copy_with_progress(const std::filesystem::path& src, const std::filesystem::path& dst, const std::string& name, std::error_code& ec)
+{
+
+    namespace fs = std::filesystem;
+
+    std::vector<std::pair<fs::path, fs::path>> files;
+    uintmax_t total = 0;
+
+    if (fs::is_directory(src, ec))
+    {
+        fs::create_directories(dst, ec);
+
+        for (auto it = fs::recursive_directory_iterator(src, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+        {
+            const fs::path to = dst / fs::relative(it->path(), src, ec);
+
+            if (it->is_directory(ec)) {
+                fs::create_directories(to, ec);
+            } else {
+                files.emplace_back(it->path(), to);
+                total += it->file_size(ec);
+            }
+        }
+    } else {
+        files.emplace_back(src, dst);
+        total = fs::file_size(src, ec);
+    }
+
+    if (ec)
+    {
+        return;
+    }
+
+    std::vector<char> buf(4u << 20);
+    uintmax_t done = 0;
+    uint32_t shown = SDL_GetTicks();
+
+    for (const auto& [from, to] : files)
+    {
+        std::ifstream in(from, std::ios::binary);
+        std::ofstream out(to, std::ios::binary | std::ios::trunc);
+
+        while (in && out)
+        {
+            in.read(buf.data(), (std::streamsize)buf.size());
+            out.write(buf.data(), in.gcount());
+            done += (uintmax_t)in.gcount();
+
+            if (SDL_GetTicks() - shown < kPackProgressMs || total == 0) continue;
+
+            shown = SDL_GetTicks();
+            pack_banner(PackText::Copying, name + " " + std::to_string(done * 100 / total) + "%", kPackProgressMs / 1000.0f);
+        }
+
+        if (!out || in.bad())
+        {
+            ec = std::make_error_code(std::errc::io_error);
+
+            return;
+        }
+    }
+}
+
+// A .zip is a pack when rt64.json sits at its top; only its directory is read, as packs run to gigabytes.
+static bool zip_is_pack(const std::filesystem::path& p)
+{
+
+#if defined(_WIN32)
+    FILE* f = _wfopen(p.c_str(), L"rb");
+#else
+    FILE* f = fopen(p.c_str(), "rb");
+#endif
+
+    if (!f)
+    {
+        return false;
+    }
+
+    mz_zip_archive zip{};
+    bool pack = false;
+
+    if (mz_zip_reader_init_cfile(&zip, f, 0, 0))
+    {
+        pack = mz_zip_reader_locate_file(&zip, "rt64.json", nullptr, 0) >= 0;
+        mz_zip_reader_end(&zip);
+    }
+
+    fclose(f);
+
+    return pack;
+}
+
+// Waits up to 10 s for the graphics thread to load the pending pack; false when it has not.
+static bool wait_for_pack_load()
+{
+
+    for (int i = 0; i < 500; ++i)
+    {
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+
+        std::lock_guard lock(s_texture_pack_mutex);
+
+        if (!s_texture_pack_pending) return true;
+    }
+
+    return false;
+}
+
+// Unloads the pack at path (its files are held open) and waits for the graphics thread to let it go.
+static bool unload_texture_pack(const std::filesystem::path& path)
+{
+
+    std::unique_lock lock(s_texture_pack_mutex);
+
+    if (s_texture_pack_loaded != path && s_texture_pack_pending != path)
+    {
+        return true;
+    }
+
+    s_texture_pack_pending = std::filesystem::path();
+    lock.unlock();
+
+    return wait_for_pack_load();
+}
+
+static void install_dropped_pack(const std::filesystem::path& src)
+{
+
+    namespace fs = std::filesystem;
+
+    const std::string name = rs64::texture_packs::name(src);
+    const fs::path dir = rs64_texture_packs_dir();
+    const fs::path dst = dir / src.filename();
+    const fs::path staging = dir / kPackStaging;
+    std::error_code ec;
+
+    // A copy goes to a folder that is not a pack, so the menus never list it half-copied.
+    if (!fs::equivalent(src, dst, ec))
+    {
+        pack_banner(PackText::Copying, name, kPackProgressMs / 1000.0f);
+        fs::remove_all(staging, ec);
+        fs::create_directories(staging, ec);
+        copy_with_progress(src, staging / src.filename(), name, ec);
+
+        if (!ec && !unload_texture_pack(dst)) ec = std::make_error_code(std::errc::device_or_resource_busy);
+
+        if (!ec)
+        {
+            fs::remove_all(dst, ec);
+            fs::rename(staging / src.filename(), dst, ec);
+        }
+
+        std::error_code ignored;
+
+        fs::remove_all(staging, ignored);
+
+        if (ec)
+        {
+            fprintf(stderr, "[RT64] texture pack drop '%s' failed: %s\n", name.c_str(), ec.message().c_str());
+            pack_banner(PackText::Failed, name);
+
+            // The pack it was to replace goes back on if it was the one loaded.
+            if (rs64::video::texture_pack() == name && fs::exists(dst, ignored)) rs64_texture_pack_pick(name);
+
+            return;
+        }
+    }
+
+    s_pack_names_stale = true;
+    rs64_texture_pack_pick(name);
+
+    fprintf(stderr, "[RT64] texture pack dropped: %s\n", name.c_str());
+
+    const bool loaded = wait_for_pack_load() && rs64_texture_pack_active() == name;
+
+    pack_banner(loaded ? PackText::Loaded : PackText::LoadFailed, name);
+}
+
+static void install_dropped_packs()
+{
+
+    for (;;)
+    {
+        std::unique_lock lock(s_pack_drop_mutex);
+
+        if (s_pack_drops.empty())
+        {
+            s_pack_drop_worker = false;
+
+            return;
+        }
+
+        const std::filesystem::path src = s_pack_drops.front();
+
+        s_pack_drops.erase(s_pack_drops.begin());
+        lock.unlock();
+        install_dropped_pack(src);
+    }
+}
+
+bool rs64_texture_pack_dropped(const char* utf8_path)
+{
+
+    const std::filesystem::path p = path_from_env(utf8_path);
+    const std::string ext = rs64::texture_packs::lower(p.extension().string());
+    std::error_code ec;
+
+    const bool pack = std::filesystem::is_directory(p, ec) ? std::filesystem::is_regular_file(p / "rt64.json", ec)
+                    : ext == ".rtz" || (ext == ".zip" && zip_is_pack(p));
+
+    if (!pack)
+    {
+        return false;
+    }
+
+    std::lock_guard lock(s_pack_drop_mutex);
+
+    s_pack_drops.push_back(p);
+
+    if (!s_pack_drop_worker)
+    {
+        s_pack_drop_worker = true;
+        std::thread(install_dropped_packs).detach();
+    }
+
+    return true;
+}
+
+// The HDR swap chain asked for (a RenderSwapChainColorSpace): scRGB on Windows, HDR10 elsewhere.
+static int preferred_hdr_space()
+{
+
+    static const int s_space = [] {
+
+        const char* v = recomp::dbg::env_str("ROGUESQ_HDR_FORMAT");
+
+        if (v && std::strcmp(v, "hdr10") == 0) return 2;
+        if (v && std::strcmp(v, "scrgb") == 0) return 1;
+
+#if defined(_WIN32)
+        return 1;
+#else
+        return 2;
+#endif
+    }();
+
+    return s_space;
+}
+
+// Modification times and sizes of every roguesq_lights.json the reader below can see (next to the exe and in mod folders), as one string.
+static std::string light_files_stamp()
+{
+
+    std::error_code ec;
+    std::string stamp;
+
+    const auto add = [&](const std::filesystem::path& p) {
+
+        const auto t = std::filesystem::last_write_time(p, ec);
+
+        if (!ec) stamp += p.string() + '|' + std::to_string((long long)t.time_since_epoch().count()) + '|' + std::to_string(std::filesystem::file_size(p, ec)) + '\n';
+    };
+
+    char* base = SDL_GetBasePath();
+
+    add(std::filesystem::path(base ? base : "") / kLightsFile);
+    SDL_free(base);
+
+    for (const auto& dir : std::filesystem::directory_iterator(recomp::mods::get_mods_directory(), ec))
+    {
+        if (dir.is_directory(ec)) add(dir.path() / kLightsFile);
+    }
+
+    return stamp;
+}
+
+void rs64_queue_light_presets()
+{
+
+    // The defaults used to ship as this mod; an older install's leftover copy would override the built-in presets with stale ones.
+    static constexpr const char* kRetiredDefaultsMod = "model-lights";
+
+    // The F1 Lights tab's Reload light files runs this again.
+    rs64lights::presetReloader() = rs64_queue_light_presets;
+
+    // The built-in presets (src/video/default_lights.json) go first, so any mod's same-named preset replaces them; mods follow the MODS
+    // list, lower wins, and the copy next to the exe comes last.
+    std::vector<std::string> texts{ std::string(rs64_default_lights, rs64_default_lights_size) };
+
+    for (const auto& d : recomp::mods::get_all_mod_details("rs64"))
+    {
+        if (!recomp::mods::is_mod_enabled(d.mod_id) || (d.mod_id == kRetiredDefaultsMod)) continue;
+
+        bool exists = false;
+        const std::vector<char> text = recomp::mods::read_mod_file(d.mod_id, kLightsFile, exists);
+
+        if (exists)
+        {
+            texts.emplace_back(text.begin(), text.end());
+
+            fprintf(stderr, "[RT64] light presets queued from mod '%s'\n", d.mod_id.c_str());
+        }
+    }
+
+    char* base = SDL_GetBasePath();
+    std::ifstream f(std::string(base ? base : "") + kLightsFile, std::ios::binary);
+
+    SDL_free(base);
+
+    if (f.is_open())
+    {
+        texts.emplace_back(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+
+        fprintf(stderr, "[RT64] light presets queued from %s next to the exe\n", kLightsFile);
+    }
+
+    rs64lights::queuePresetReload(std::move(texts));
+
+    // Light files are re-read once a second after one changes, so an edit (an explorer export, F1's Save library) shows without a restart.
+    static std::once_flag s_watch;
+
+    std::call_once(s_watch, [] {
+        std::thread([] {
+
+            std::string last = light_files_stamp();
+
+            for (;;)
+            {
+                std::this_thread::sleep_for(std::chrono::seconds(1));
+
+                std::string now = light_files_stamp();
+
+                if (now == last) continue;
+
+                last = std::move(now);
+
+                fprintf(stderr, "[RT64] a light file changed: reloading light presets\n");
+                rs64_queue_light_presets();
+            }
+        }).detach();
+    });
+}
+
 // True while RT64's F1 developer inspector (ImGui) is up. The inspector is
 // created/destroyed on the window thread inside RT64's SDL event filter, which
 // runs during the same SDL_PumpEvents as update_gfx's caller -- so this read is
@@ -109,6 +668,107 @@ extern "C" int rs64_rt64_inspector_open(void)
 
     // The inspector object always exists to host the Controls window, so only the F1 visibility counts.
     return (app->userConfig.developerMode && app->inspectorVisible) ? 1 : 0;
+}
+
+static const auto g_process_start = std::chrono::steady_clock::now();
+
+// Present time and frame count per level for the exit summary.
+struct RunStats
+{
+    std::mutex mtx;
+    std::map<uint32_t, std::pair<double, size_t>> levels;
+};
+
+static RunStats& run_stats()
+{
+
+    static RunStats* s = new RunStats();
+
+    return *s;
+}
+
+extern "C" void rs64_log_run_summary(void)
+{
+
+    RunStats& s = run_stats();
+    std::lock_guard<std::mutex> lk(s.mtx);
+    const double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - g_process_start).count();
+    std::string line;
+
+    for (const auto& [level, t] : s.levels) {
+        char buf[64];
+
+        snprintf(buf, sizeof(buf), ", level %u %.1f fps", level, t.first > 0.0 ? t.second * 1000.0 / t.first : 0.0);
+        line += buf;
+    }
+
+    fprintf(stderr, "[perf] exit after %.0f s%s\n", run_s, line.c_str());
+    fflush(stderr);
+}
+
+// In a mission, every 30 s: average fps, 99th percentile and worst frame time from RT64's present intervals.
+static void log_mission_frame_times(RT64::Application* app)
+{
+
+    using clock = std::chrono::steady_clock;
+    static clock::time_point s_window0 = clock::now();
+    static std::vector<float> s_ms;
+    static std::vector<float> s_taken;
+
+    if (!app->presentQueue) return;
+
+    const char* st = rs64_state_current_id();
+    const bool in_mission = std::strncmp(st, "mission", 7) == 0 && !rs64_state_in_cinematic();
+
+    app->presentQueue->takeFrameTimes(s_taken);
+    RunStats& stats = run_stats();
+
+    if (in_mission) {
+        s_ms.insert(s_ms.end(), s_taken.begin(), s_taken.end());
+    }
+
+    const bool due = clock::now() - s_window0 >= std::chrono::seconds(30);
+
+    if (s_ms.empty() || (in_mission && !due))
+    {
+        s_window0 = in_mission ? s_window0 : clock::now();
+
+        return;
+    }
+
+    double total = 0.0;
+
+    for (float ms : s_ms) {
+        total += ms;
+    }
+
+    const uint32_t level = rs64_state_level();
+    const size_t frames = s_ms.size();
+    const size_t p99_at = std::min(frames - 1, frames * 99 / 100);
+
+    std::nth_element(s_ms.begin(), s_ms.begin() + p99_at, s_ms.end());
+    const float p99 = s_ms[p99_at];
+    const float worst = *std::max_element(s_ms.begin(), s_ms.end());
+
+    if (in_mission) {
+        fprintf(stderr, "[perf] level %u: %.1f fps, p99 %.1f ms, worst %.1f ms over %zu frames\n", level, frames * 1000.0 / total, p99, worst, frames);
+    }
+
+    std::lock_guard<std::mutex> lk(stats.mtx);
+    auto& t = stats.levels[level];
+
+    t.first += total;
+    t.second += frames;
+    s_ms.clear();
+    s_window0 = clock::now();
+}
+
+extern "C" double rs64_rt64_present_ms(void)
+{
+
+    RT64::Application* app = g_rt64_app.load(std::memory_order_relaxed);
+
+    return (app && app->presentQueue) ? app->presentQueue->presentProfiler.average() : 0.0;
 }
 
 extern "C" void rs64_render_suspend_surface(void) {
@@ -172,21 +832,288 @@ extern "C" bool rs64_render_resume_surface(void)
 #endif
 }
 
-// Horizontal widening RT64 applies to the frame; the game's frustum culls scale by it via rogue_squadron.toml hooks.
-// ROGUESQ_CULL_WIDEN=0 disables.
-extern "C" float rs64_cull_widen(void)
+// RT64's widescreen widening of the 4:3 view (resolution scale x over y): 1 in 4:3.
+extern "C" float rs64_aspect_scale(void)
 {
 
-    static const bool s_on = env_on("ROGUESQ_CULL_WIDEN", true);
     RT64::Application* app = g_rt64_app.load(std::memory_order_relaxed);
 
-    if (!s_on || !app || !app->presentQueue) return 1.0f;
+    if (!app || !app->presentQueue) return 1.0f;
 
     const hlslpp::float2 rs = app->presentQueue->ext.sharedResources->resolutionScale;
     const float y = float(rs.y);
     const float w = (y > 0.0f) ? float(rs.x) / y : 1.0f;
 
     return (w > 1.0f && w < 4.0f) ? w : 1.0f;
+}
+
+// The game's frustum culls (scaled via rogue_squadron.toml hooks) assume 4:3, so in widescreen they widen to the window over 4:3. Every aspect gets slack
+// for parts past a model's bounding sphere (the Calamari intro's far-left V-wing vanished while its wingtip showed). ROGUESQ_CULL_WIDEN=0 disables.
+constexpr float kCullEdgeSlack = 1.05f;
+
+extern "C" float rs64_cull_widen(void)
+{
+
+    static const bool s_on = env_on("ROGUESQ_CULL_WIDEN", true);
+    RT64::Application* app = g_rt64_app.load(std::memory_order_relaxed);
+    const float scale = rs64_aspect_scale();
+
+    if (!s_on || !app || !app->presentQueue) return s_on ? scale : 1.0f;
+
+    // Cutscene frames report no resolution-scale widening while the picture still widens, so widescreen is read from the setting.
+    const auto& shared = *app->presentQueue->ext.sharedResources;
+    const bool expand = (shared.userConfig.aspectRatio == RT64::UserConfiguration::AspectRatio::Expand);
+    const float window = (shared.swapChainHeight > 0) ? float(shared.swapChainWidth) / float(shared.swapChainHeight) : 0.0f;
+    const float widened = std::max(scale, expand ? window * 0.75f : 1.0f);
+
+    return std::max(widened, 1.0f) * kCullEdgeSlack;
+}
+
+// The same slack on the vertical edges, where a banked or rolled craft's wings or a walker's head reach past its bounding sphere too.
+extern "C" float rs64_cull_widen_y(void)
+{
+
+    return (rs64_cull_widen() > 1.0f) ? kCullEdgeSlack : 1.0f;
+}
+
+// A mod's camera view (host API camera_view): yaw, pitch (degrees) and an offset in game camera axes and units (x right, y down, z forward), relative to the game camera.
+namespace {
+std::mutex s_mod_view_mu;
+float s_mod_view[5] = {};
+bool s_mod_view_on = false;
+}
+
+extern "C" void rs64_set_mod_camera_view(float yaw, float pitch, float x, float y, float z)
+{
+
+    std::lock_guard<std::mutex> lk(s_mod_view_mu);
+
+    s_mod_view[0] = yaw;
+    s_mod_view[1] = std::clamp(pitch, -89.0f, 89.0f);
+    s_mod_view[2] = x;
+    s_mod_view[3] = y;
+    s_mod_view[4] = z;
+    s_mod_view_on = yaw != 0.0f || pitch != 0.0f || x != 0.0f || y != 0.0f || z != 0.0f;
+}
+
+extern "C" int rs64_mod_camera_view_on(void)
+{
+
+    std::lock_guard<std::mutex> lk(s_mod_view_mu);
+
+    return s_mod_view_on ? 1 : 0;
+}
+
+extern "C" float rs64_vr_units_per_meter(void);
+
+// The mod's view as a head pose (OpenXR axes, meters: y up, z back), which RT64 applies to the drawn view only; 0 = none set.
+static int mod_camera_pose(rs64vr::Pose* pose)
+{
+
+    std::lock_guard<std::mutex> lk(s_mod_view_mu);
+
+    if (!s_mod_view_on || rs64_vr_session()) return 0;
+
+    const float upm = rs64_vr_units_per_meter();
+
+    *pose = rs64vr::headPose(s_mod_view[0], s_mod_view[1], s_mod_view[2] / upm, -s_mod_view[3] / upm, -s_mod_view[4] / upm);
+
+    return 1;
+}
+
+#ifdef RS64_MCP
+extern "C" void rs64_mcp_vr_head(float* yaw, float* pitch, float* pos);
+#endif
+
+// ROGUESQ_VR_FAKE_YAW=<degrees>: a fake head with no headset, starting turned that far left, to test VR. Numpad 4/6 turn, 8/2 look up/down,
+// 7/9 move left/right, 1/3 down/up, +/- forward/back (in the starting frame), 5 recenters. Called only from RT64's workload thread.
+extern "C" int rs64_vr_fake_head(rs64vr::Pose* pose)
+{
+
+    static const char* s_env = env_str("ROGUESQ_VR_FAKE_YAW");
+
+    if (!s_env)
+    {
+        return mod_camera_pose(pose);
+    }
+
+    constexpr float kDegreesPerSecond = 90.0f;
+    constexpr float kMetersPerSecond = 0.5f;
+    static const float s_start = float(std::atof(s_env));
+    static float s_yaw = s_start;
+    static float s_pitch = 0.0f;
+    static float s_pos[3] = {};
+    static auto s_last = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const float dt = std::min(std::chrono::duration<float>(now - s_last).count(), 0.1f);
+    const Uint8* keys = SDL_GetKeyboardState(nullptr);
+
+    s_last = now;
+
+    if (keys) {
+        auto axis = [&](SDL_Scancode plus, SDL_Scancode minus) { return (keys[plus] ? 1.0f : 0.0f) - (keys[minus] ? 1.0f : 0.0f); };
+
+        s_yaw += axis(SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_6) * kDegreesPerSecond * dt;
+        s_pitch += axis(SDL_SCANCODE_KP_8, SDL_SCANCODE_KP_2) * kDegreesPerSecond * dt;
+        // Sideways and forward moves follow the facing, as a walking player's would.
+        const float right = axis(SDL_SCANCODE_KP_9, SDL_SCANCODE_KP_7) * kMetersPerSecond * dt;
+        const float back = axis(SDL_SCANCODE_KP_MINUS, SDL_SCANCODE_KP_PLUS) * kMetersPerSecond * dt;
+        const float yaw = s_yaw * 3.14159265f / 180.0f;
+
+        s_pos[0] += right * std::cos(yaw) + back * std::sin(yaw);
+        s_pos[1] += axis(SDL_SCANCODE_KP_3, SDL_SCANCODE_KP_1) * kMetersPerSecond * dt;
+        s_pos[2] += back * std::cos(yaw) - right * std::sin(yaw);
+
+        constexpr float kDegreesPerPixel = 0.15f;
+        float mx = 0.0f;
+        float my = 0.0f;
+
+        rs64::app::take_vr_mouse_look(&mx, &my);
+        s_yaw -= mx * kDegreesPerPixel;
+        s_pitch -= my * kDegreesPerPixel;
+
+        if (keys[SDL_SCANCODE_KP_5]) {
+            s_yaw = s_start;
+            s_pitch = 0.0f;
+            s_pos[0] = s_pos[1] = s_pos[2] = 0.0f;
+        }
+    }
+
+#ifdef RS64_MCP
+    rs64_mcp_vr_head(&s_yaw, &s_pitch, s_pos);
+#endif
+
+    s_pitch = std::clamp(s_pitch, -89.0f, 89.0f);
+    *pose = rs64vr::headPose(s_yaw, s_pitch, s_pos[0], s_pos[1], s_pos[2]);
+
+    return 1;
+}
+
+extern "C" float rs64_vr_units_per_meter(void)
+{
+
+    // Missions: a snowspeeder (5.3 m) spans about 62 camera units. The menu overlay's 3D scenes (the craft-select hangar) draw the same craft 16 times larger.
+    constexpr float kMissionUnitsPerMeter = 12.0f;
+    constexpr float kMenuSceneScale = 16.0f;
+    static const char* s_env = env_str("ROGUESQ_VR_UNITS_PER_METER");
+    static const float s_env_units = s_env ? float(std::atof(s_env)) : kMissionUnitsPerMeter;
+    const float units = ((s_env_units > 0.0f) ? s_env_units : kMissionUnitsPerMeter) * rs64::video::vr_scale(rs64::video::vr_scene_of_overlay(g_active_overlay));
+
+    return (g_active_overlay == 1) ? units * kMenuSceneScale : units;
+}
+
+extern "C" int rs64_vr_hud_quads(void)
+{
+
+    return (g_active_overlay == 0) ? 1 : 0;
+}
+
+// The menu overlay's screen (u16 0x800CFF50: 0 hangar, 1 SELECT LEVEL, 2 menu tree, 3 results) for the VR view: 1 = virtual screen (menu tree, results, even with models on them),
+// 0 = 3D view (SELECT LEVEL's briefing room), -1 = no say (other overlays, and the hangar's 0, which the boot screens also read).
+extern "C" int rs64_vr_menu_tree(void)
+{
+
+    if ((g_active_overlay != 1) || (g_rs64_parse_rdram == nullptr))
+    {
+        return -1;
+    }
+
+    const uint16_t screen = rs64::mips::rh(g_rs64_parse_rdram, 0x800CFF50u);
+
+    if ((screen == 2) || (screen == 3))
+    {
+        return 1;
+    }
+
+    return (screen == 1) ? 0 : -1;
+}
+
+// 1 when culls must cover every direction: a fake head turn is set or a VR session is running.
+extern "C" int rs64_vr_active(void)
+{
+
+    static const bool s_fake = env_str("ROGUESQ_VR_FAKE_YAW") != nullptr;
+
+    return (s_fake || rs64_vr_session()) ? 1 : 0;
+}
+
+#if !defined(RS64_OPENXR)
+
+// Flat builds: no OpenXR, so there is never a session.
+extern "C" int rs64_vr_session(void) { return 0; }
+extern "C" uint32_t rs64_vr_target_rate(void) { return 0; }
+extern "C" int rs64_vr_game_hz(void) { return 0; }
+
+extern "C" void rs64_vr_eye_size(uint32_t* width, uint32_t* height)
+{
+
+    *width = 0;
+    *height = 0;
+}
+
+extern "C" int rs64_vr_locate(uint32_t, rs64vr::EyeViews* out)
+{
+
+    out->valid = false;
+
+    return 0;
+}
+
+extern "C" int rs64_vr_begin_frame(void) { return -1; }
+extern "C" plume::RenderTexture* rs64_vr_acquire_eye(int, uint32_t*, uint32_t*) { return nullptr; }
+extern "C" void rs64_vr_end_frame(const rs64vr::EyeViews*) {}
+extern "C" plume::RenderTexture* rs64_vr_acquire_screen(uint32_t*, uint32_t*) { return nullptr; }
+extern "C" int rs64_vr_has_screen(void) { return 0; }
+extern "C" void rs64_vr_end_frame_screen(void) {}
+extern "C" void rs64_vr_set_brightness(float) {}
+extern "C" int rs64_vr_hands_frame(rs64vr::EyeViews*, rs64vr::Pose*, int*) { return 0; }
+extern "C" plume::RenderTexture* rs64_vr_acquire_hands(int, uint32_t*, uint32_t*) { return nullptr; }
+extern "C" int rs64_vr_hand_model(int, const float**, uint32_t*) { return 0; }
+
+#endif
+
+
+// Field-of-view widening for the game's render-side object view tests while RT sun shadows are on, so craft just off screen are drawn and cast
+// this frame's shadow (moving craft never enter the shadow history). Gameplay view tests are untouched. ROGUESQ_RT_SHADOWS_CULL_MARGIN overrides.
+extern "C" float rs64_shadow_cull_margin(void)
+{
+
+    static const float s_margin = std::clamp(rs64lights::envFloat("ROGUESQ_RT_SHADOWS_CULL_MARGIN", 1.6f), 1.0f, 4.0f);
+
+    return rs64lights::config().shadows.load(std::memory_order_relaxed) ? s_margin : 1.0f;
+}
+
+// Objects this close to the camera (game units, past their radius) pass the render-side view tests in any direction while RT sun shadows are on,
+// so things behind or beside the player keep casting. 0 while shadows are off. ROGUESQ_RT_SHADOWS_KEEP_DIST overrides (0 = off).
+extern "C" float rs64_shadow_keep_dist(void)
+{
+
+    static const float s_dist = std::max(rs64lights::envFloat("ROGUESQ_RT_SHADOWS_KEEP_DIST", 4096.0f), 0.0f);
+
+    return rs64lights::config().shadows.load(std::memory_order_relaxed) ? s_dist : 0.0f;
+}
+
+// Whether an off-screen object within the keep distance can shadow anything on screen. view is the rotation of the matrix that made p, so the sun lands in p's space.
+extern "C" int rs64_shadow_caster_reaches_view(const float p[3], float r, const float view[9], float slopeX, float slopeY)
+{
+
+    if (!(slopeX > 0.0f) || !(slopeY > 0.0f))
+    {
+        return 1;
+    }
+
+    const rs64lights::Sun sun = rs64lights::publishedSun();
+    const float minTan = std::tan(rs64lights::config().sunMinElevationDeg * 3.14159265f / 180.0f);
+    float toSun[3];
+
+    if (!sun.levelWorld || !rs64lights::sunCameraDir(sun.world, view, toSun, minTan))
+    {
+        return 1;
+    }
+
+    const float away[3] = { -toSun[0], -toSun[1], -toSun[2] };
+
+    return rs64lights::casterReachesView(p, r, away, slopeX, slopeY) ? 1 : 0;
 }
 
 // Output pixels per native pixel (RT64 vertical resolution scale), 1 before RT64 is up.
@@ -217,8 +1144,10 @@ static int hle_seh_filter(EXCEPTION_POINTERS* ep) {
 
         fprintf(stderr, "[hle-seh] code=0x%08X pc=%p access=0x%llX rw=%d (0=read,1=write,8=exec)\n",
                 (unsigned)er->ExceptionCode, er->ExceptionAddress, acc, rw);
+
         void* frames[24];
         unsigned short n = RtlCaptureStackBackTrace(0, 24, frames, nullptr);
+
         print_stack_with_symbols(frames, n);
         fflush(stderr);
     }
@@ -284,7 +1213,8 @@ public:
     static inline std::atomic<bool> s_hle_disabled{false};  // tripped by the SEH streak, retried periodically
 
     RT64Context(uint8_t* rdram, ultramodern::renderer::WindowHandle window_handle, bool debug)
-        : rdram_(rdram), window_handle_(window_handle), debug_(debug) {
+        : rdram_(rdram), window_handle_(window_handle), debug_(debug)
+    {
         create_app();
     }
 
@@ -309,7 +1239,7 @@ public:
         appCore.window = wm.info.android.window;
         rs64::android::set_window_frame_rate(wm.info.android.window);
 
-#elif defined(__linux__)
+#elif defined(__linux__) || defined(__EMSCRIPTEN__)
         appCore.window = window_handle;
 #elif defined(__SWITCH__)
         // RT64's ApplicationWindow::setup uses nwindowGetDefault() on Switch.
@@ -337,7 +1267,8 @@ public:
         appCore.DPC_TMEM_REG    = &DPC_TMEM_REG;
 
         ultramodern::renderer::ViRegs* vi = ultramodern::renderer::get_vi_regs();
-        appCore.VI_STATUS_REG         = &vi->VI_STATUS_REG;
+
+        appCore.VI_STATUS_REG        = &vi->VI_STATUS_REG;
         appCore.VI_ORIGIN_REG         = &vi->VI_ORIGIN_REG;
         appCore.VI_WIDTH_REG          = &vi->VI_WIDTH_REG;
         appCore.VI_INTR_REG           = &vi->VI_INTR_REG;
@@ -385,17 +1316,40 @@ public:
         app->userConfig.refreshRate = UC::RefreshRate::Original;
         app->userConfig.refreshRateTarget = 60;
 
-        // A Raspberry Pi's GPU can't keep up above the N64's own resolution, and RT64's framebuffer write-back costs it about half its frame time.
+#if defined(__ANDROID__)
+        app->userConfig.refreshRateTarget = 30;
+#endif
+
+#if defined(__APPLE__) && defined(__x86_64__)
+
+        // Intel Mac GPU drivers crashed inside RT64's idle-work dispatch while another RT64 thread created a command buffer (seen in other RT64 ports on macOS 11).
+        app->userConfig.idleWorkActive = false;
+
+#endif
+
+        // A Raspberry Pi's GPU can't keep up above the N64's own resolution, RT64's framebuffer write-back costs it about half its frame time,
+        // and the whole-map terrain pass runs slower and draws blocky ground there than the game's own terrain.
         if (is_raspberry_pi()) {
+            app->userConfig.refreshRateTarget = 30;
             app->userConfig.resolution = UC::Resolution::Original;
             rs64::video::set_framebuffer_writeback(false);
+            rs64::video::set_legacy_terrain(true);
         }
+
+#if defined(__ANDROID__)
+
+        // Phones with 4 GB of RAM or less carry budget GPUs: a Mali-G52 MC2 ran a mission at 6 fps with the whole-map terrain pass and 23 fps with the game's own terrain.
+        if (SDL_GetSystemRAM() < 5000) {
+            rs64::video::set_legacy_terrain(true);
+        }
+
+#endif
 
         // roguesq_video.json in the working directory overrides the baseline above (a default is written on first run); the ROGUESQ_* env vars below override the file.
 #ifdef __SWITCH__
         std::string cfgPath = "sdmc:/switch/rs64recomp/roguesq_video.json";
 #else
-        std::string cfgPath = "roguesq_video.json";
+        std::string cfgPath = rs64::video::config_path();
 #endif
         video_cfg_path_ = cfgPath;                           // enables F1-menu save-back
         rs64::video::LoadResult lr = rs64::video::load(app->userConfig, cfgPath);
@@ -406,166 +1360,26 @@ public:
         }
 
         if (!lr.loaded || lr.migrated) {
-            std::ofstream out{cfgPath, std::ios::trunc};
+            std::error_code ec;
+            const bool first_run = !lr.loaded && !std::filesystem::exists(cfgPath, ec);
 
-            if (out) {
-                out << rs64::video::to_friendly(app->userConfig).dump(2) << "\n";
+            if (!lr.loaded)
+            {
+                rs64::settings::keep_bad_file(cfgPath);
+            }
 
+            if (rs64::settings::write_file(cfgPath, rs64::video::to_friendly(app->userConfig).dump(2) + "\n")) {
                 fprintf(stderr, "[RT64] wrote %s %s\n", cfgPath.c_str(),
-                        lr.migrated ? "(migrated)" : "(default)");
+                        lr.migrated ? "(migrated)" : first_run ? "(first run, defaults)" : "(default)");
             }
         }
 
-        // ROGUESQ_* overrides (win over the file); each acts only when its var is explicitly set.
-        // ROGUESQ_MSAA=2|4|8: multisample anti-aliasing (default off).
-        if (env_str("ROGUESQ_MSAA"))
-        {
-            int s = env_int("ROGUESQ_MSAA");
-            app->userConfig.antialiasing = (s >= 8) ? UC::Antialiasing::MSAA8X
-                                         : (s >= 4) ? UC::Antialiasing::MSAA4X
-                                         : (s >= 2) ? UC::Antialiasing::MSAA2X
-                                                    : UC::Antialiasing::None;
+        json saved;
 
-            fprintf(stderr, "[RT64] MSAA=%ux\n", UC::msaaSampleCount(app->userConfig.antialiasing));
-        }
+        try { saved = rs64::video::to_friendly(app->userConfig); } catch (...) {}
 
-        // ROGUESQ_RES_SCALE=<mult>: internal render-resolution multiplier (Manual).
-        if (const char* v = env_str("ROGUESQ_RES_SCALE")) {
-            double m = std::atof(v);
-
-            if (m > 0.0) {
-                app->userConfig.resolution = UC::Resolution::Manual;
-                app->userConfig.resolutionMultiplier = m;
-
-                fprintf(stderr, "[RT64] resolutionMultiplier=%.2f\n", m);
-            }
-        }
-
-        // ROGUESQ_SSAA=<n>: supersample/downsample factor (>=2 sharper, costlier).
-        int ssaa = env_int("ROGUESQ_SSAA");
-
-        if (ssaa >= 1) {
-            app->userConfig.downsampleMultiplier = ssaa;
-
-            fprintf(stderr, "[RT64] downsample=%d\n", ssaa);
-        }
-
-        // ROGUESQ_FXAA=0|1: FXAA on the presented image.
-        if (const char* v = env_str("ROGUESQ_FXAA")) {
-            app->userConfig.fxaa = (v[0] != '0');
-
-            fprintf(stderr, "[RT64] fxaa=%d\n", app->userConfig.fxaa ? 1 : 0);
-        }
-
-        // ROGUESQ_ASPECT=<w/h> forces a ratio; ROGUESQ_WIDESCREEN=1 expands to the window.
-        if (const char* v = env_str("ROGUESQ_ASPECT")) {
-            double a = std::atof(v);
-
-            if (a > 0.0) {
-                app->userConfig.aspectRatio = UC::AspectRatio::Manual;
-                app->userConfig.aspectTarget = a;
-
-                fprintf(stderr, "[RT64] aspect=Manual %.4f\n", a);
-            }
-        } else if (env_on("ROGUESQ_WIDESCREEN")) {
-            app->userConfig.aspectRatio = UC::AspectRatio::Expand;
-
-            fprintf(stderr, "[RT64] aspect=Expand\n");
-        }
-
-        // ROGUESQ_HDR=1: high internal color format.
-        if (env_on("ROGUESQ_HDR")) {
-            app->userConfig.internalColorFormat = UC::InternalColorFormat::High;
-
-            fprintf(stderr, "[RT64] HDR internal color format\n");
-        }
-
-        // ROGUESQ_TEX_FILTER=nearest|linear|aa. This drives BOTH the VI present-time upscale
-        // (userConfig.filtering) AND the per-texture sampler (userConfig.threePointFiltering).
-        // The per-texture bit is the one that actually filters game textures: threePointFiltering
-        // off => flags.linearFiltering forced on for every draw => GPU bilinear on ALL tiles,
-        // including G_TF_POINT sprites (the point-sampled explosion/HUD quads). The upscale filter
-        // alone (what we set before) does not touch the game textures, so "linear" looked inert.
-        if (const char* v = env_str("ROGUESQ_TEX_FILTER"))
-        {
-            std::string_view s(v);
-
-            if (s == "nearest") { app->userConfig.filtering = UC::Filtering::Nearest; app->userConfig.threePointFiltering = true; }
-            else if (s == "linear") { app->userConfig.filtering = UC::Filtering::Linear; app->userConfig.threePointFiltering = false; }
-            else if (s == "aa") app->userConfig.filtering = UC::Filtering::AntiAliasedPixelScaling;
-
-            fprintf(stderr, "[RT64] filtering=%s threePoint=%d\n", v, app->userConfig.threePointFiltering ? 1 : 0);
-        }
-
-        // ROGUESQ_THREE_POINT=0|1: per-texture sampler independent of the upscale filter.
-        // 0 = GPU bilinear on all textures; 1 = N64 3-point (faithful; point on G_TF_POINT tiles).
-        if (const char* v = env_str("ROGUESQ_THREE_POINT"))
-        {
-            app->userConfig.threePointFiltering = (v[0] != '0');
-
-            fprintf(stderr, "[RT64] threePointFiltering=%d\n", app->userConfig.threePointFiltering ? 1 : 0);
-        }
-
-        // ROGUESQ_RT_INTERP=0 disables frame interpolation, =<hz> enables it at that target (raster-only, not the logic tick).
-        // Unset keeps the baseline: off unless roguesq_video.json sets frameInterpolation.
-        if (const char* v = env_str("ROGUESQ_RT_INTERP")) {
-            if (v[0] == '0')
-            {
-                app->userConfig.refreshRate = UC::RefreshRate::Original;
-
-                fprintf(stderr, "[RT64] frame interpolation OFF\n");
-            } else {
-                int hz = env_int("ROGUESQ_RT_INTERP");
-
-                if (hz < 20) hz = 60;
-
-                app->userConfig.refreshRate = UC::RefreshRate::Manual;
-                app->userConfig.refreshRateTarget = hz;
-
-                fprintf(stderr, "[RT64] frame interpolation ON (Manual %d Hz)\n", hz);
-            }
-        }
-
-        // PresentEarly (default on): the cinematic stays on one VI fb address, so RT64's
-        // updateScreen never sees a VI change and would never present. ROGUESQ_HLE_PRESENT_EARLY=0 opts out.
-        if (env_on("ROGUESQ_HLE_PRESENT_EARLY", true)) {
-            app->enhancementConfig.presentation.mode =
-                RT64::EnhancementConfiguration::Presentation::Mode::PresentEarly;
-        }
-
-        // Zelda64Recomp's enhancement settings; without them glyph texrects sample stale TMEM.
-        app->enhancementConfig.f3dex.forceBranch = true;
-        app->enhancementConfig.textureLOD.scale = true;
-
-        // ROGUESQ_GFX_API=vulkan|d3d12|d3d11|d3d10 forces the backend (default Automatic).
-        if (const char* api = env_str("ROGUESQ_GFX_API")) {
-            if (std::string_view(api) == "vulkan")
-            {
-                app->userConfig.graphicsAPI = RT64::UserConfiguration::GraphicsAPI::Vulkan;
-
-                fprintf(stderr, "[RT64] graphics API forced to Vulkan via ROGUESQ_GFX_API\n");
-            } else if (std::string_view(api) == "d3d12") {
-                app->userConfig.graphicsAPI = RT64::UserConfiguration::GraphicsAPI::D3D12;
-
-                fprintf(stderr, "[RT64] graphics API forced to D3D12 via ROGUESQ_GFX_API\n");
-            } else if ((std::string_view(api) == "d3d11") || (std::string_view(api) == "d3d10"))
-            {
-                app->userConfig.graphicsAPI = RT64::UserConfiguration::GraphicsAPI::D3D11;
-                rs64::video::set_d3d10(std::string_view(api) == "d3d10");
-
-                fprintf(stderr, "[RT64] graphics API forced to %s via ROGUESQ_GFX_API\n", rs64::video::d3d10() ? "D3D10" : "D3D11");
-            }
-        }
-
-#ifdef _WIN32
-
-        // D3D10 is the D3D11 backend on a device capped at feature level 10; an explicit PLUME_D3D11_FEATURE_LEVEL wins.
-        if ((app->userConfig.graphicsAPI == RT64::UserConfiguration::GraphicsAPI::D3D11) && rs64::video::d3d10() && (env_str("PLUME_D3D11_FEATURE_LEVEL") == nullptr))
-        {
-            _putenv_s("PLUME_D3D11_FEATURE_LEVEL", "10_0");
-        }
-
-#endif
+        apply_replay_display();
+        rs64::video::apply_env_overrides(app->userConfig);
 
 #ifdef __SWITCH__
 
@@ -596,6 +1410,51 @@ public:
 
 #endif
 
+        // Keys a replay or ROGUESQ_* var changed: a save writes the player's value back unless the player changes the key in game.
+        try {
+            const json live = rs64::video::to_friendly(app->userConfig);
+
+            for (auto it = live.begin(); it != live.end(); ++it) {
+                if (saved.contains(it.key()) && saved[it.key()] != it.value()) {
+                    video_cfg_pins_[it.key()] = { it.value(), saved[it.key()] };
+                }
+            }
+
+            // A replay playlist switches these per recording, so they keep the player's value for the whole run.
+            const char* list = env_str("ROGUESQ_LS_REPLAY");
+            replay_playlist_ = list && std::strchr(list, ';');
+
+            for (const char* key : { "widescreen", "drawDistance" }) {
+                if (replay_playlist_ && saved.contains(key)) video_cfg_pins_[key] = { live[key], saved[key] };
+            }
+
+            std::string line;
+            const json flat = live.flatten();
+
+            for (auto it = flat.begin(); it != flat.end(); ++it) {
+                const std::string& key = it.key();
+
+                if (key.find("/lightLimits") != std::string::npos || key.rfind("/vr", 0) == 0 || key.rfind("/advanced", 0) == 0 || key == "/schema") continue;
+                char num[32];
+
+                snprintf(num, sizeof(num), "%g", it.value().is_number_float() ? it.value().get<double>() : 0.0);
+                line += " " + key.substr(1) + "=" + (it.value().is_number_float() ? std::string(num) : it.value().dump());
+            }
+
+            fprintf(stderr, "[RT64] video settings:%s\n", line.c_str());
+        } catch (...) {}
+
+        // PresentEarly (default on): the cinematic stays on one VI fb address, so RT64's
+        // updateScreen never sees a VI change and would never present. ROGUESQ_HLE_PRESENT_EARLY=0 opts out.
+        if (env_on("ROGUESQ_HLE_PRESENT_EARLY", true)) {
+            app->enhancementConfig.presentation.mode =
+                RT64::EnhancementConfiguration::Presentation::Mode::PresentEarly;
+        }
+
+        // Zelda64Recomp's enhancement settings; without them glyph texrects sample stale TMEM.
+        app->enhancementConfig.f3dex.forceBranch = true;
+        app->enhancementConfig.textureLOD.scale = true;
+
         // Snapshot the resolved config; update_screen rewrites roguesq_video.json when the F1 menu edits it.
         try { video_cfg_snapshot_ = rs64::video::to_friendly(app->userConfig).dump(); } catch (...) {}
 
@@ -605,7 +1464,38 @@ public:
         thread_id = window_handle.thread_id;
 #endif
 
+#if defined(RS64_OPENXR)
+
+        // VR needs Vulkan, and 8-bit targets so a raw copy fills the headset's sRGB images.
+        const bool vr = rs64::vr::requested() && rs64::vr::init_before_device();
+
+        if (vr) {
+            app->userConfig.graphicsAPI = UC::GraphicsAPI::Vulkan;
+            app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
+        }
+
+#endif
+
+#if defined(RS64_OPENXR)
+        hdr_blocked_ = vr;
+#endif
+
+#if defined(_WIN32)
+        const rs64::video::HdrDisplay setup_display = rs64::video::query_hdr_display(window_handle.window);
+#else
+        const rs64::video::HdrDisplay setup_display = rs64::video::query_hdr_display(nullptr);
+#endif
+
+        rs64lights::hdrConfig().request.store(hdr_request(!setup_display.known || setup_display.hdr_on));
         setup_result = map_result(app->setup(thread_id));
+
+#if defined(RS64_OPENXR)
+
+        if (vr && (setup_result == ultramodern::renderer::SetupResult::Success)) {
+            rs64::vr::start_session(*app);
+        }
+
+#endif
 
 #ifdef __ANDROID__
 
@@ -623,6 +1513,7 @@ public:
         else {
             // setup() snapshots enhancementConfig before the edits above; push them through.
             app->updateEnhancementConfig();
+            rs64::video::set_ray_query_supported(app->device && app->device->getCapabilities().rayQuery);
 
             fprintf(stderr, "[RT64] enhancementConfig: presentMode=%d forceBranch=%d textureLOD.scale=%d\n",
                     (int)app->enhancementConfig.presentation.mode,
@@ -630,25 +1521,17 @@ public:
                     (int)app->enhancementConfig.textureLOD.scale);
             fflush(stderr);
 
-            // ROGUESQ_TEXTURE_PACK=<dir-or-zip>: RT64 replacement directory (rt64.json + DDS/PNG).
-            if (const char* tp = env_str("ROGUESQ_TEXTURE_PACK")) {
-                if (app->textureCache)
-                {
-                    std::vector<RT64::ReplacementDirectory> dirs;
-                    dirs.emplace_back(std::filesystem::path(tp));
-                    bool ok = app->textureCache->loadReplacementDirectories(dirs);
-                    app->textureCache->textureMap.replacementMapEnabled = ok;
+            const std::filesystem::path pack = startup_texture_pack();
 
-                    fprintf(stderr, "[RT64] texture pack '%s' load %s\n", tp, ok ? "OK" : "FAILED");
-                    fflush(stderr);
-                }
+            if (!pack.empty()) {
+                load_texture_pack(app.get(), pack);
             }
 
             // ROGUESQ_TEXTURE_DUMP_DIR=<dir>: start RT64's texture dumper at boot (the inspector's "Start dumping textures").
             if (const char* dd = env_str("ROGUESQ_TEXTURE_DUMP_DIR")) {
                 if (app->state) {
-                    std::filesystem::create_directories(dd);
-                    app->state->dumpingTexturesDirectory = std::filesystem::path(dd);
+                    app->state->dumpingTexturesDirectory = path_from_env(dd);
+                    std::filesystem::create_directories(app->state->dumpingTexturesDirectory);
 
                     fprintf(stderr, "[RT64] dumping textures to '%s'\n", dd);
                     fflush(stderr);
@@ -699,19 +1582,17 @@ public:
     void send_dl(const OSTask* task) override
     {
 
+#ifdef RS64_MCP
+        rs64_mcp_note_dl();
+#endif
+
+        rs64_nav_frame();
+
         if (!app) return;
+        if (rebuild_renderer_if_lost() || !app) return;
 
-        rebuild_renderer_if_lost();
-
-        if (!app) return;
-
-        static const int s_task_delay_ms = env_int("ROGUESQ_GFX_TASK_DELAY_MS", 0);
-
-        if (s_task_delay_ms > 0)
-            std::this_thread::sleep_for(std::chrono::milliseconds(s_task_delay_ms));
-
-        dump_ucode_once(task);
-        log_task(task);
+        diag().dump_ucode_once(task);
+        diag().log_task(task);
 
 #ifdef __ANDROID__
 
@@ -732,6 +1613,8 @@ public:
 
         ++vi_count_;
 
+        rs64_renderdoc_poll();
+
         if (ultramodern::renderer::ViRegs* vi0 = ultramodern::renderer::get_vi_regs())
         {
             game_vi_origin_ = vi0->VI_ORIGIN_REG & 0x00FFFFFFu;
@@ -739,8 +1622,13 @@ public:
         }
 
         apply_vi_overrides();
-        log_transition_lum();
-        drive_buffer_arbiter();
+
+        if (app->presentQueue)
+        {
+            rs64::video::set_ssaa_base(app->presentQueue->ext.sharedResources->ssaaBaseScale.load(std::memory_order_relaxed));
+        }
+
+        diag().log_transition_lum();
         drive_boot_target();
         poll_gamestate();
 
@@ -752,10 +1640,11 @@ public:
         }
 
         rs64_nav_tick((uint8_t*)app->core.RDRAM, g_active_overlay);
-        dump_rdram_if_armed();
-        watch_rdram();
+        diag().dump_rdram_if_armed();
+        diag().watch_rdram();
         rs64_reloc_guard_tick((uint8_t*)app->core.RDRAM);
-        data_bp_tick();
+        rs64_ls_present((uint8_t*)app->core.RDRAM, g_active_overlay);
+        diag().data_bp_tick();
 
         // ROGUESQ_LOG_HEURISTICS=1: firing counts of F5 render heuristics under retirement review.
         static const bool s_heur = env_on("ROGUESQ_LOG_HEURISTICS");
@@ -764,150 +1653,86 @@ public:
             fprintf(stderr, "[heur] vi=#%d op0A=%u b4_filler=%u attrib_deflicker=%u\n",
                     vi_count_, g_f5_heur[0], g_f5_heur[2], g_f5_heur[3]);
 
-        log_vi_state();
+        diag().log_vi_state();
+
+        // Menu display settings: MSAA recreates the render targets first, as the F1 inspector does.
+        // A demo's cutscene stays at the game's own rate (it runs real frames at the mission rate), and so does the Taloraan demo, whose cloud floor and sheets step under tweening.
+        const uint8_t* demo_ram = (const uint8_t*)app->core.RDRAM;
+        const bool demo_play = rs64::ls::demo_active(demo_ram) && !rs64_state_in_cinematic() && rs64::mips::rw(demo_ram, 0x80130B70u) != kTaloraanLevel;
+        const rs64::video::ApplyResult menu_cfg = rs64::video::apply_pending(app->userConfig, demo_play);
+
+        if (menu_cfg.msaa) app->updateMultisampling();
+        if (menu_cfg.changed) app->updateUserConfig(menu_cfg.discard_fbs);
+
+        load_pending_texture_pack(app.get());
+
+        // Missions and the front end each start with only their own render targets: earlier screens' would stay allocated (3.5 GB at MSAA 8X, issue #88).
+        static bool s_in_mission = false;
+        static bool s_in_menu = false;
+        const char* rt_state = rs64_state_current_id();
+
+        // The unknown state between two screens keeps the last one's flags, or menu -> unknown -> menu would release twice.
+        if (std::strcmp(rt_state, "unknown") != 0)
+        {
+            const bool in_mission = std::strcmp(rt_state, "mission") == 0;
+            const bool in_menu = std::strncmp(rt_state, "menu", 4) == 0;
+
+            if ((in_mission && !s_in_mission) || (in_menu && !s_in_menu))
+            {
+                app->releaseRenderTargets();
+                fprintf(stderr, "[RT64] %s: released the earlier screens' render targets\n", rt_state);
+            }
+
+            s_in_mission = in_mission;
+            s_in_menu = in_menu;
+        }
+
+        rs64_sound_settings_sync(demo_ram);
         maybe_persist_video_cfg();
+
+#if defined(_WIN32)
+        rs64::video::refresh_hdr_display(window_handle_.window, 120);
+#elif defined(__ANDROID__)
+        rs64::video::refresh_hdr_display(nullptr, 120);
+#endif
+
+        push_hdr_config();
+
         const auto pres0 = std::chrono::high_resolution_clock::now();
         app->updateScreen();
-        frame_profile(pres0);
+        diag().frame_profile(pres0);
+        finish_precompile();
     }
 
-    // ROGUESQ_LOG_FRAME_PROFILE=1: once/sec, attribute frame time to its phases so a busy-scene
-    // drop can be classified CPU-bound (DL walk/submit), GPU/present-bound, or sim/pacing-bound.
-    //   present : actual presents/sec (the real framerate)
-    //   period  : wall time between presents, ms (min/avg/max) -- spikes = the drops
-    //   dl      : processDisplayLists us/present (CPU DL translate+submit) + tasks/present
-    //   present : app->updateScreen() us (submit + any GPU/vsync wait)
-    //   other   : period - dl - present = game-thread sim + scheduler + idle
-    void frame_profile(std::chrono::high_resolution_clock::time_point pres0)
+    // --precompile-shaders: once every queued shader is compiled, keep the pipeline cache and quit.
+    void finish_precompile()
     {
 
-        static const bool s_on = env_on("ROGUESQ_LOG_FRAME_PROFILE", false);
+        static const bool s_precompile = env_on("ROGUESQ_PRECOMPILE_SHADERS");
+        static bool s_done = false;
 
-        if (!s_on) return;
-
-        const auto now = std::chrono::high_resolution_clock::now();
-        const long long pres_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(now - pres0).count();
-
-        static bool s_have_prev = false;
-        static std::chrono::high_resolution_clock::time_point s_prev, s_win0;
-        static long long s_pdl_base = 0, s_task_base = 0, s_fsync_base = 0, s_fsyncn_base = 0;
-        static long long s_period_min = 0, s_period_max = 0, s_period_sum = 0;
-        static long long s_pres_sum = 0, s_pres_max = 0;
-        static int s_frames = 0;
-
-        if (!s_have_prev) {
-            s_have_prev = true;
-            s_prev = now;
-            s_win0 = now;
-            s_pdl_base = g_rs64_pdl_us_total;
-            s_task_base = g_rs64_pdl_task_total;
-            s_fsync_base = g_rs64_fsync_us_total;
-            s_fsyncn_base = g_rs64_fsync_count;
-            s_period_min = s_period_max = s_period_sum = 0;
-            s_frames = 0;
-            s_pres_sum = s_pres_max = 0;
-
+        if (!s_precompile || s_done)
+        {
             return;
         }
 
-        const long long period_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(now - s_prev).count();
-        s_prev = now;
+        uint32_t pending = 0;
+        uint32_t compiled = 0;
+        bool draws_wait = false;
 
-        // Per-hitch attribution: on a long present interval, dump the most-recent walk + snapshot
-        // costs so a 30-76ms spike can be routed to walk-bound / memcpy-bound / pacing-bound.
-        //   walk_last : last F5 processDisplayLists (Gfx Thread) us -- includes any GPU-barrier wait
-        //   snap_us   : last RDRAM snapshot memcpy (game thread) us
-        //   present_us: this update_screen() us (submit + present wait)
-        constexpr long long kHitchUs = 25000;
+        RT64::GetShaderCompileStatus(pending, compiled, draws_wait);
 
-        if (period_us > kHitchUs)
+        // With ray tracing saved as on, its shaders build from startup too.
+        if ((pending != 0) || (compiled == 0) || app->shaderLibrary->rs64Traced->busy())
         {
-            fprintf(stderr,
-                "[frameprof HITCH] period=%.1fms walk_last=%.1fms snap=%.1fms present=%.2fms\n",
-                period_us / 1000.0, g_rs64_pdl_us / 1000.0, g_rs64_snap_us / 1000.0,
-                pres_us / 1000.0);
+            return;
         }
 
-        if (s_frames == 0 || period_us < s_period_min) s_period_min = period_us;
-        if (period_us > s_period_max) s_period_max = period_us;
+        s_done = true;
+        app->device->savePipelineCache();
 
-        s_period_sum += period_us;
-        s_pres_sum += pres_us;
-
-        if (pres_us > s_pres_max) s_pres_max = pres_us;
-
-        ++s_frames;
-
-        const long long win_us =
-            std::chrono::duration_cast<std::chrono::microseconds>(now - s_win0).count();
-
-        if (win_us >= 1000000 && s_frames > 0)
-        {
-            const long long dl_us = g_rs64_pdl_us_total - s_pdl_base;
-            const long long dl_tasks = g_rs64_pdl_task_total - s_task_base;
-            const double fps = s_frames * 1e6 / (double)win_us;
-
-            const long long fsync_us = g_rs64_fsync_us_total - s_fsync_base;
-            const long long fsync_n = g_rs64_fsync_count - s_fsyncn_base;
-
-            fprintf(stderr,
-                "[frameprof] present=%.1f fps | period ms min/avg/max=%.1f/%.1f/%.1f | "
-                "dl us/frame=%.0f tasks/frame=%.1f | present us avg/max=%.0f/%lld | other ms/frame=%.1f\n",
-                fps,
-                s_period_min / 1000.0, (s_period_sum / (double)s_frames) / 1000.0, s_period_max / 1000.0,
-                dl_us / (double)s_frames, dl_tasks / (double)s_frames,
-                s_pres_sum / (double)s_frames, s_pres_max,
-                ((s_period_sum - dl_us - s_pres_sum) / (double)s_frames) / 1000.0);
-            fprintf(stderr,
-                "[syncprof] fullSync %.1f ms/s over %lld calls (avg %.1f ms/call) | %.1f ms/frame | walk %.1f ms/frame\n",
-                fsync_us / 1000.0, fsync_n, fsync_n ? (fsync_us / 1000.0) / (double)fsync_n : 0.0,
-                (fsync_us / (double)s_frames) / 1000.0,
-                (dl_us / (double)s_frames) / 1000.0);
-#ifdef __SWITCH__
-            // Switch: explicit waits inside the display-list walk and fullSync, and the process CPU share per thread role.
-            {
-                using WP = RT64::WaitProf;
-                static int64_t lastNs[WP::CatCount][WP::PhaseCount] = {};
-                WP::Data &wd = WP::data();
-                const double framesD = double(s_frames);
-                static const char *const catName[WP::CatCount] = { "worker", "uploader", "tex", "queue", "pipe" };
-                double walkWait = 0.0, fsyncWait = 0.0;
-                char walkCats[192], fsyncCats[192];
-                size_t wu = 0, fu = 0;
-                walkCats[0] = fsyncCats[0] = '\0';
-                for (uint32_t c = 0; c < WP::CatCount; c++) {
-                    const int64_t w = wd.ns[c][1].load(std::memory_order_relaxed);
-                    const int64_t f = wd.ns[c][2].load(std::memory_order_relaxed);
-                    const double wms = double(w - lastNs[c][1]) / 1e6 / framesD;
-                    const double fms = double(f - lastNs[c][2]) / 1e6 / framesD;
-                    lastNs[c][1] = w;
-                    lastNs[c][2] = f;
-                    walkWait += wms;
-                    fsyncWait += fms;
-                    if (wu < sizeof(walkCats) - 24) wu += snprintf(walkCats + wu, sizeof(walkCats) - wu, "%s%s=%.1f", c ? " " : "", catName[c], wms);
-                    if (fu < sizeof(fsyncCats) - 24) fu += snprintf(fsyncCats + fu, sizeof(fsyncCats) - fu, "%s%s=%.1f", c ? " " : "", catName[c], fms);
-                }
-                const double walkTotal = dl_us / 1000.0 / framesD;
-                const double fsyncTotal = fsync_us / 1000.0 / framesD;
-                fprintf(stderr, "[waitprof] walk total=%.1f wait=%.1f compute=%.1f (%s) | fsync total=%.1f wait=%.1f compute=%.1f (%s) ms/frame\n",
-                    walkTotal, walkWait, (walkTotal > walkWait) ? (walkTotal - walkWait) : 0.0, walkCats,
-                    fsyncTotal, fsyncWait, (fsyncTotal > fsyncWait) ? (fsyncTotal - fsyncWait) : 0.0, fsyncCats);
-                char cpu[160];
-                cvnx_thread_cpu_report(cpu, sizeof(cpu));
-                fprintf(stderr, "[threads] %s\n", cpu);
-            }
-#endif
-            s_win0 = now;
-            s_pdl_base = g_rs64_pdl_us_total;
-            s_task_base = g_rs64_pdl_task_total;
-            s_fsync_base = g_rs64_fsync_us_total;
-            s_fsyncn_base = g_rs64_fsync_count;
-            s_period_min = s_period_max = s_period_sum = 0;
-            s_frames = 0;
-            s_pres_sum = s_pres_max = 0;
-        }
+        fprintf(stderr, "[precompile] %u shaders compiled and kept for later launches\n", compiled);
+        rs64_menu_request_quit();
     }
 
     void shutdown() override {
@@ -937,6 +1762,20 @@ private:
     uint8_t* rdram_ = nullptr;
     ultramodern::renderer::WindowHandle window_handle_{};
     bool debug_ = false;
+    int vi_count_ = 0;
+    uint32_t game_vi_origin_ = 0;     // VI origin/width as the game set them, before apply_vi_overrides
+    uint32_t game_vi_width_ = 0;
+    std::string video_cfg_path_;      // roguesq_video.json next to the exe ("" = disabled)
+    bool hdr_blocked_ = false;
+    std::string video_cfg_snapshot_;  // last-persisted userConfig json; F1-menu edits rewrite the file
+
+    struct VideoCfgPin {
+        json live;
+        json saved;
+    };
+
+    std::map<std::string, VideoCfgPin> video_cfg_pins_;
+    bool replay_playlist_ = false;
 
     // A lost GPU device never recovers; rebuild RT64 on the same window. Rebuilds back off (1 s, doubling to 16 s) while losses keep recurring so a persistent fault can't spin.
     // ROGUESQ_NO_DEVICE_LOST_RECOVERY=1 disables. Runs on the gfx thread, which is the only caller of send_dl/update_screen.
@@ -951,12 +1790,22 @@ private:
         }
 
         using clock = std::chrono::steady_clock;
+
         static clock::time_point s_last_rebuild{};
+        static clock::time_point s_lost_since{};
+        static bool s_lost_seen = false;
         static std::chrono::milliseconds s_backoff{ 0 };
         static int s_rebuilds = 0;
         const auto now = clock::now();
 
-        if ((s_rebuilds > 0) && (now - s_last_rebuild < s_backoff))
+        // A device made while the driver is still resetting the GPU is lost too, so a hang gets a second to recover first.
+        if (!s_lost_seen)
+        {
+            s_lost_seen = true;
+            s_lost_since = now;
+        }
+
+        if ((now - s_lost_since < std::chrono::milliseconds(1000)) || ((s_rebuilds > 0) && (now - s_last_rebuild < s_backoff)))
         {
             return true;
         }
@@ -975,11 +1824,13 @@ private:
 
         fprintf(stderr, "[RT64] GPU device lost, rebuilding renderer (#%d, next retry backoff %lld ms)\n", s_rebuilds, (long long)s_backoff.count());
         fflush(stderr);
+
         g_rt64_app.store(nullptr);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         app->end();
         app.reset();
         create_app();
+        s_lost_seen = false;
 
         fprintf(stderr, "[RT64] renderer rebuild %s\n", app ? "succeeded" : "FAILED");
         fflush(stderr);
@@ -987,195 +1838,112 @@ private:
         return true;
     }
 
-    int vi_count_ = 0;
-    uint32_t game_vi_origin_ = 0;     // VI origin/width as the game set them, before apply_vi_overrides
-    uint32_t game_vi_width_ = 0;
-    std::string video_cfg_path_;      // roguesq_video.json next to the exe ("" = disabled)
-    std::string video_cfg_snapshot_;  // last-persisted userConfig json; F1-menu edits rewrite the file
+    rs64::video::RenderDiag diag() const {
+        return { app.get(), vi_count_, game_vi_origin_, game_vi_width_ };
+    }
+
+    // A replay plays with the widescreen and DRAW DISTANCE it was recorded with (they change the object culls), set before the save snapshot so the file keeps the player's own.
+    void apply_replay_display()
+    {
+
+        const char* list = env_str("ROGUESQ_LS_REPLAY");
+
+        // A playlist (a;b;...) starts with the first entry's display; lockstep.cpp switches it for each later one.
+        const std::string path = list ? std::string(list).substr(0, std::string(list).find(';')) : std::string();
+        rs64::ls::SessionHeader h;
+        std::vector<rs64::ls::FrameInput> frames;
+        std::map<uint32_t, std::vector<uint8_t>> song;
+
+        if (path.empty() || !rs64::ls::load_replay(path.c_str(), &h, &frames, &song) || h.draw_pct == 0)
+        {
+            return;
+        }
+
+        using UC = RT64::UserConfiguration;
+
+        app->userConfig.aspectRatio = h.widescreen ? UC::AspectRatio::Expand : UC::AspectRatio::Original;
+        rs64::video::set_draw_distance((float)h.draw_pct / 100.0f);
+
+        fprintf(stderr, "[ls] replay display: widescreen=%u draw=%.2f (from the recording)\n", h.widescreen, h.draw_pct / 100.0);
+    }
+
+    int hdr_request(bool display_hdr) const
+    {
+        return (rs64::video::hdr_output() && display_hdr && !hdr_blocked_) ? preferred_hdr_space() : 0;
+    }
+
+    // Asks for HDR while HDR output is on and the monitor has HDR on (the present thread rebuilds the swap chain on a change), and resolves the settings' 0 (follow the monitor) to nits for the encode pass.
+    void push_hdr_config()
+    {
+
+        rs64lights::HdrConfig& hdr = rs64lights::hdrConfig();
+        const rs64::video::HdrDisplay display = rs64::video::hdr_display();
+
+#if defined(_WIN32) || defined(__ANDROID__)
+
+        if (display.known)
+        {
+            hdr.request.store(hdr_request(display.hdr_on));
+        }
+
+#else
+        hdr.request.store(hdr_request(true));
+#endif
+
+        const float set_white = rs64::video::hdr_paper_white();
+        const float set_peak = rs64::video::hdr_peak();
+        const float monitor_white = display.known ? display.sdr_white_nits : 200.0f;
+        const float monitor_peak = (display.max_nits > 0.0f) ? display.max_nits : 1000.0f;
+        const float white = (set_white > 0.0f) ? set_white : monitor_white;
+        const float peak = std::max((set_peak > 0.0f) ? set_peak : monitor_peak, white);
+
+        hdr.paperWhite.store(white);
+        hdr.peak.store(peak);
+        hdr.boost.store(rs64::video::hdr_boost() / 100.0f);
+    }
 
     // Persist F1-menu display changes back to roguesq_video.json. The menu edits app->userConfig
     // in place (State::ext.userConfig points at it), so a throttled dirty-check catches changes.
     void maybe_persist_video_cfg()
     {
 
-        if (video_cfg_path_.empty() || !app) return;
+        if (video_cfg_path_.empty() || !app || rs64::video::demo_interpolating()) return;
         if ((vi_count_ % 15) != 0) return;                 // ~4x/sec; config changes are rare
 
         std::string cur;
+
         try { cur = rs64::video::to_friendly(app->userConfig).dump(); } catch (...) { return; }
 
         if (cur == video_cfg_snapshot_) return;
 
         video_cfg_snapshot_ = cur;
-        std::ofstream out(video_cfg_path_, std::ios::trunc);
 
-        if (out.is_open())
+        std::string text;
+
+        try {
+            json j = json::parse(cur);
+
+            for (auto it = video_cfg_pins_.begin(); it != video_cfg_pins_.end();) {
+                if (replay_playlist_ || j[it->first] == it->second.live) {
+                    j[it->first] = it->second.saved;
+                    ++it;
+                } else {
+                    it = video_cfg_pins_.erase(it);
+                }
+            }
+
+            text = j.dump(2) + "\n";
+        } catch (...) {
+            return;
+        }
+
+        if (rs64::settings::write_file(video_cfg_path_, text))
         {
-            try { out << json::parse(cur).dump(2) << "\n"; } catch (...) {}
-
             fprintf(stderr, "[RT64] saved %s (menu change)\n", video_cfg_path_.c_str());
         }
     }
 
-    // ROGUESQ_WATCH_ADDRS=<addr>[,<addr>...]: log each listed RDRAM word when it changes, per VI.
-    void watch_rdram() {
-
-        static const char* s_spec = env_str("ROGUESQ_WATCH_ADDRS");
-
-        if (!s_spec || !app->core.RDRAM) return;
-
-        static uint32_t s_waddr[16], s_wlast[16];
-        static int s_n = -1;
-
-        if (s_n < 0) {
-            s_n = 0;
-
-            for (const char* p = s_spec; *p && s_n < 16; )
-            {
-                s_waddr[s_n] = (uint32_t)std::strtoul(p, (char**)&p, 16) & 0x00FFFFFCu;
-                s_wlast[s_n] = rd32(s_waddr[s_n]);
-
-                fprintf(stderr, "[watch] vi=#%d %08X = %08X (initial)\n", vi_count_, 0x80000000u | s_waddr[s_n], s_wlast[s_n]);
-                ++s_n;
-
-                if (*p == ',') ++p;
-                else break;
-            }
-        }
-
-        for (int i = 0; i < s_n; ++i)
-        {
-            const uint32_t v = rd32(s_waddr[i]);
-
-            if (v == s_wlast[i]) continue;
-
-            fprintf(stderr, "[watch] vi=#%d %08X %08X -> %08X\n", vi_count_, 0x80000000u | s_waddr[i], s_wlast[i], v);
-            s_wlast[i] = v;
-        }
-    }
-
-    // ROGUESQ_DATA_BP=<addr>: hardware write-watch on that word, armed at ROGUESQ_DATA_BP_ARM_VI.
-    void data_bp_tick()
-    {
-
-#ifdef _WIN32
-
-        static const char* s_bp = env_str("ROGUESQ_DATA_BP");
-
-        if (!s_bp || !app->core.RDRAM) return;
-
-        static const int s_arm_vi = env_int("ROGUESQ_DATA_BP_ARM_VI", 1);
-        static bool s_armed = false;
-
-        // Re-arm every 30 VIs so game threads created after the first arm (per-screen workers) are watched too.
-        if (vi_count_ >= s_arm_vi && (!s_armed || (vi_count_ % 30) == 0))
-        {
-            s_armed = true;
-            const uint32_t a = (uint32_t)std::strtoul(s_bp, nullptr, 16) & 0x00FFFFFCu;
-
-            // ROGUESQ_DATA_BP2=<addr>: a second watched word (DR1).
-            if (const char* bp2 = env_str("ROGUESQ_DATA_BP2"))
-            {
-                rs64_data_bp_set2(app->core.RDRAM + ((uint32_t)std::strtoul(bp2, nullptr, 16) & 0x00FFFFFCu));
-            }
-
-            rs64_data_bp_arm(app->core.RDRAM + a);
-        }
-
-        if (s_armed) rs64_data_bp_drain(vi_count_);
-
-#endif
-    }
-
-    // RDRAM accessors, byte-swapped (index ^ 3) and bounds-checked.
-    uint8_t rd8(uint32_t addr) const {
-
-        if (!app->core.RDRAM || addr >= 0x01000000) return 0;
-
-        return app->core.RDRAM[addr ^ 3];
-    }
-    uint32_t rd32(uint32_t addr) const
-    {
-
-        return (uint32_t(rd8(addr)) << 24) | (uint32_t(rd8(addr + 1)) << 16) |
-               (uint32_t(rd8(addr + 2)) << 8) | uint32_t(rd8(addr + 3));
-    }
-    void wr8(uint32_t addr, uint8_t v)
-    {
-        if (app->core.RDRAM && addr < 0x01000000) app->core.RDRAM[addr ^ 3] = v;
-    }
-    void wr32(uint32_t addr, uint32_t v) {
-
-        wr8(addr, uint8_t(v >> 24)); wr8(addr + 1, uint8_t(v >> 16));
-        wr8(addr + 2, uint8_t(v >> 8)); wr8(addr + 3, uint8_t(v));
-    }
-
     // ---- send_dl ----
-
-    // ROGUESQ_DUMP_UCODE=path: one-shot IMEM + DMEM dump for offline disassembly.
-    void dump_ucode_once(const OSTask* task)
-    {
-
-        static const char* s_path = env_str("ROGUESQ_DUMP_UCODE");
-        static bool s_done = false;
-
-        if (!s_path || s_done) return;
-
-        s_done = true;
-        const uint32_t ucode_phys = (uint32_t)task->t.ucode & 0x3FFFFFF;
-        const uint32_t udata_phys = (uint32_t)task->t.ucode_data & 0x3FFFFFF;
-        const uint32_t udata_size = task->t.ucode_data_size ? task->t.ucode_data_size : 0x800;
-
-        auto write_region = [&](const char* suffix, uint32_t phys, uint32_t size) {
-
-            char path[512];
-            snprintf(path, sizeof path, "%s.%s.bin", s_path, suffix);
-            FILE* f = recomp::os::fopen(path, "wb");
-
-            if (!f) return;
-
-            std::vector<uint8_t> buf(size);
-
-            for (uint32_t i = 0; i < size; ++i) buf[i] = rd8(phys + i);
-
-            fwrite(buf.data(), 1, size, f);
-            fclose(f);
-
-            fprintf(stderr, "[dump-ucode] wrote %u bytes to %s (src=0x%08X)\n", size, path, phys);
-        };
-
-        write_region("imem", ucode_phys, 0x2000);
-        write_region("dmem", udata_phys, udata_size);
-        fflush(stderr);
-    }
-
-    // First 8 tasks, every 64th, and every ucode change.
-    void log_task(const OSTask* task)
-    {
-
-        if (!recomp::dbg::log_heartbeat()) return;
-
-        static int s_count = 0;
-        static uint32_t s_last_ucode = 0, s_last_data = 0;
-        int n = ++s_count;
-        const bool ucode_changed = (task->t.ucode != s_last_ucode) || (task->t.ucode_data != s_last_data);
-        s_last_ucode = task->t.ucode;
-        s_last_data = task->t.ucode_data;
-
-        if (n <= 8 || (n & 63) == 0 || ucode_changed)
-        {
-            fprintf(stderr,
-                "[hle send_dl #%d]%s type=%u ucode=0x%08X data=0x%08X dl=0x%08X size=%u wq=%d pq=%d\n",
-                n, ucode_changed ? " [UCODE-CHANGE]" : "",
-                (unsigned)task->t.type, (unsigned)task->t.ucode,
-                (unsigned)task->t.ucode_data, (unsigned)task->t.data_ptr,
-                (unsigned)task->t.data_size, workload_cursor(), present_cursor());
-            fflush(stderr);
-        }
-    }
-
-    int workload_cursor() const { return app->workloadQueue ? (int)app->workloadQueue->writeCursor : -1; }
-    int present_cursor() const { return app->presentQueue ? (int)app->presentQueue->writeCursor : -1; }
 
     void run_hle_task(const OSTask* task)
     {
@@ -1220,6 +1988,7 @@ private:
 #ifdef _WIN32
 
         static std::atomic<int> s_seh_streak{0};
+
         __try {
             process_hle_task(task);
             s_seh_streak.store(0, std::memory_order_relaxed);
@@ -1261,19 +2030,23 @@ private:
     void process_hle_task(const OSTask* task)
     {
 
-        const int wq_pre = workload_cursor(), pq_pre = present_cursor();
+        const int wq_pre = diag().workload_cursor(), pq_pre = diag().present_cursor();
 
         // Parse from the task-start RDRAM snapshot (events.cpp) when one exists; RT64 writes
         // back to live RDRAM.
         uint8_t* const parseMem = g_rs64_parse_rdram ? g_rs64_parse_rdram : app->core.RDRAM;
+
         rs64_neutralize_matpool_cimg(parseMem, (uint32_t)task->t.data_ptr & 0x3FFFFFF);
+
         const auto pdl0 = std::chrono::high_resolution_clock::now();
+
         app->state->RDRAM = parseMem;
         app->state->writeBackRDRAM = (parseMem != app->core.RDRAM) ? app->core.RDRAM : nullptr;
         app->emulatorConfig.framebuffer.writeBack = rs64::video::framebuffer_writeback();
 
         // ROGUESQ_FB_COPY_GPU=0: textures read from a known framebuffer come from RDRAM instead of RT64's GPU render-target copy (A/B for fb-as-texture alignment).
         static const bool s_fb_copy_gpu = env_on("ROGUESQ_FB_COPY_GPU", true);
+
         app->emulatorConfig.framebuffer.copyWithGPU = s_fb_copy_gpu;
         {
 #ifdef __SWITCH__
@@ -1283,10 +2056,12 @@ private:
         }
         app->state->RDRAM = app->core.RDRAM;
         app->state->writeBackRDRAM = nullptr;
+
         g_rs64_pdl_us = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::high_resolution_clock::now() - pdl0).count();
         g_rs64_pdl_us_total += g_rs64_pdl_us;
         g_rs64_pdl_task_total += 1;
+
         rs64_sanitize_fb_registry();
 
         static int s_n = 0;
@@ -1299,7 +2074,7 @@ private:
             const size_t prev = (wc + q.workloads.size() - 1) % q.workloads.size();
 
             fprintf(stderr, "[hle send_dl #%d post] wq=%d->%d pq=%d->%d nextFbPairs=%u prevFbPairs=%u\n",
-                    n, wq_pre, workload_cursor(), pq_pre, present_cursor(),
+                    n, wq_pre, diag().workload_cursor(), pq_pre, diag().present_cursor(),
                     (unsigned)q.workloads[wc].fbPairCount, (unsigned)q.workloads[prev].fbPairCount);
             fflush(stderr);
         }
@@ -1322,99 +2097,6 @@ private:
     }
 
     // ---- update_screen ----
-
-    // ROGUESQ_LOG_TRANSITION=1: for 180 VIs after each mode-change clear, sample the scanned-out buffer in RDRAM (RT64 writes rendered frames back) and log how white it is.
-    // Keeps the last 240 VI lines and dumps them when a clear fires, so the frames leading into a mode change are visible too.
-    void log_transition_lum()
-    {
-
-        static const bool s_on = env_on("ROGUESQ_LOG_TRANSITION");
-
-        if (!s_on || !app->core.RDRAM) return;
-
-        constexpr int kRing = 240;
-        static std::string s_ring[kRing];
-        static int s_head = 0;
-        static uint32_t s_seq = 0;
-        static int s_left = 0;
-
-        if (g_rs64_clear_seq != s_seq)
-        {
-            s_seq = g_rs64_clear_seq;
-            s_left = 180;
-
-            fprintf(stderr, "[transition] ---- last %d VIs before clear #%u ----\n", kRing, s_seq);
-
-            for (int i = 0; i < kRing; ++i) {
-                const std::string& e = s_ring[(s_head + i) % kRing];
-
-                if (!e.empty()) fprintf(stderr, "%s\n", e.c_str());
-            }
-
-            fprintf(stderr, "[transition] ---- end ring ----\n");
-        }
-
-        ultramodern::renderer::ViRegs* vi = ultramodern::renderer::get_vi_regs();
-
-        if (!vi) return;
-
-        const uint32_t origin = vi->VI_ORIGIN_REG & 0x00FFFFFFu;
-        const uint32_t w = vi->VI_WIDTH_REG;
-        const uint32_t bpp = ((vi->VI_STATUS_REG & 3u) == 3u) ? 4u : 2u;
-
-        if (w < 16 || w > 1024 || origin == 0) return;
-
-        const uint32_t bytes = g_rs64_clear_bytes;
-        uint32_t h = bytes ? bytes / (w * bpp) : 240u;
-
-        if (h < 8 || h > 480) h = 240;
-
-        int white = 0, n = 0;
-        uint32_t sum = 0;
-
-        for (uint32_t gy = 0; gy < 24; ++gy) {
-            for (uint32_t gx = 0; gx < 32; ++gx)
-            {
-                const uint32_t x = (gx * w) / 32 + w / 64, y = (gy * h) / 24 + h / 48;
-                const uint32_t a = origin + (y * w + x) * bpp;
-                uint32_t r, g, b;
-
-                if (bpp == 2) {
-                    const uint32_t hi = rd8(a), lo = rd8(a + 1);
-                    r = (hi >> 3) << 3;
-                    g = (((hi & 7) << 2) | (lo >> 6)) << 3;
-                    b = ((lo >> 1) & 31) << 3;
-                }
-                else {
-                    r = rd8(a);
-                    g = rd8(a + 1);
-                    b = rd8(a + 2);
-                }
-
-                const uint32_t l = (r * 3 + g * 6 + b) / 10;
-                sum += l;
-
-                if (l >= 220) ++white;
-
-                ++n;
-            }
-        }
-
-        const long long ms = (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() % 100000;
-        char line[256];
-        snprintf(line, sizeof line, "[transition] vi-lum t=%05lld vi=#%d origin=0x%06X w=%u game=0x%06X/%u hstart=0x%X vstart=0x%X white=%d/%d mean=%u",
-                 ms, vi_count_, origin, w, game_vi_origin_, game_vi_width_, vi->VI_H_START_REG, vi->VI_V_START_REG, white, n, sum / (uint32_t)n);
-
-        if (s_left > 0) {
-            --s_left;
-
-            fprintf(stderr, "%s\n", line);
-        }
-        else {
-            s_ring[s_head] = line;
-            s_head = (s_head + 1) % kRing;
-        }
-    }
 
     // Present-side VI register overrides. The menu fix is the load-bearing one; the FORCE_*
     // switches are A/B levers for it.
@@ -1461,6 +2143,7 @@ private:
         // Hold the redirect while a mode-change clear is pending or gated, at most 30 VIs: the redirect may be what lets this screen present at all.
         static int s_heldVis = 0;
         const bool held = g_rs64_cpu_cleared_fb.load(std::memory_order_acquire) != 0 || g_rs64_transition_gate_fb.load(std::memory_order_acquire) != 0;
+
         s_heldVis = held ? (s_heldVis + 1) : 0;
 
         if (held && s_heldVis <= 30) return;
@@ -1472,7 +2155,13 @@ private:
         // Only redirect to a buffer that is still being drawn. The mission text crawl draws
         // only triangles into a 640-wide buffer, so the texrect-based most-drawn value stays
         // on the 512-wide hangar buffer and would black out the crawl. ROGUESQ_MENU_FIX_STALE_MS.
-        static const uint64_t s_stale_ms = [](){ uint32_t v = env_u32("ROGUESQ_MENU_FIX_STALE_MS"); return v ? v : 250u; }();
+        static const uint64_t s_stale_ms = [](){
+
+            const uint32_t v = env_u32("ROGUESQ_MENU_FIX_STALE_MS");
+
+            return v ? v : 250u;
+        }();
+
         const uint64_t now_ms = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::steady_clock::now().time_since_epoch()).count();
 
@@ -1502,76 +2191,13 @@ private:
         if (s_vfix && vi->VI_Y_SCALE_REG == 0x400) vi->VI_Y_SCALE_REG = 0x800;
     }
 
-    // Host-side buffer-arbiter consumer for the legacy host-paced loop: advances the slot that
-    // just went on screen 4 PRESENTED -> 5 DISPLAYED and frees the previous one (5 -> 0, posting
-    // the free token on 0x80128CF0). Never touches producer-owned states 2/3. Off when VI-driven;
-    // ROGUESQ_FORCE_BUFFER_PROGRESS=0 disables. ROGUESQ_DUMP_ARBITER=1 logs.
-    void drive_buffer_arbiter()
-    {
-
-        static const bool s_on = env_on("ROGUESQ_FORCE_BUFFER_PROGRESS", true) && !rs64_vi_driven();
-
-        if (!s_on || !app->core.RDRAM) return;
-
-        static const bool s_dump = env_on("ROGUESQ_DUMP_ARBITER");
-        constexpr uint32_t STATE_BASE = 0x128EAA, COUNT_ADDR = 0x128EAD, FBPTR_BASE = 0x128E98;
-        const uint8_t total = rd8(COUNT_ADDR);
-
-        if (total == 0 || total > 8 || !g_last_swap_fb) return;
-
-        const uint32_t want = g_last_swap_fb & 0x03FFF000u;
-        int matched = -1;
-
-        for (uint8_t i = 0; i < total; i++)
-        {
-            if ((rd32(FBPTR_BASE + 4u * i) & 0x03FFF000u) == want) { matched = (int)i; break; }
-        }
-
-        static int s_prev = -1;
-        static unsigned s_tick = 0;
-        const bool log = s_dump && (++s_tick & 63) == 1;
-
-        if (matched < 0)
-        {
-            if (log) { fprintf(stderr, "[arbiter-host] no slot matches swap fb 0x%08X (miss #%u)\n", (unsigned)g_last_swap_fb, s_tick); fflush(stderr); }
-
-            return;
-        }
-
-        const uint8_t mst = rd8(STATE_BASE + (uint32_t)matched);
-        uint8_t pst = 0xFF;
-        bool did45 = false, did50 = false;
-
-        if (mst == 4) { wr8(STATE_BASE + (uint32_t)matched, 5); did45 = true; }
-
-        if (s_prev >= 0 && s_prev != matched) {
-            pst = rd8(STATE_BASE + (uint32_t)s_prev);
-
-            if (pst == 5)
-            {
-                wr8(STATE_BASE + (uint32_t)s_prev, 0);
-                did50 = true;
-                ultramodern::enqueue_external_message((PTR(OSMesgQueue))0x80128CF0u, (OSMesg)0, false, false);
-            }
-        }
-
-        if (log)
-        {
-            fprintf(stderr, "[arbiter-host] match slot=%d st=%u prev=%d pst=%u total=%u 45=%d 50=%d\n",
-                    matched, mst, s_prev, pst, total, did45, did50);
-            fflush(stderr);
-        }
-
-        s_prev = matched;
-    }
-
     // ROGUESQ_BOOT_TARGET=menu | demo:N | level:<id>[,craft]. menu/demo fast-forward the intro
     // and press START (the game's own title skip) once the cinematic overlay is up, stopping when
     // the menu overlay is resident. level:<id> launches from the game thread (rs64_boot_target_level
     // in upstream_compat.cpp), so it gets the fast-forward only.
     // ROGUESQ_CINE_FASTFWD=N adds N per present to the submitted-frame counter the cinematic times from (0x8011A890) until
     // the cutscene's end frame, so the timeline completes through the game's own logic.
-    // ROGUESQ_SKIP_DEMO=<n> (alias ROGUESQ_SKIP_TO_JADEMOON=1 for n=1) pins the attract demoId
+    // ROGUESQ_FORCE_DEMO=<n> pins the attract demoId
     // (0x80130B54) and its cycle byte so that demo loops. 0=Tatooine 1=JadeMoon 2=KileII
     // 3=Taloraan 4=Fest 5=TrenchRun.
     void drive_boot_target()
@@ -1602,10 +2228,9 @@ private:
 
         static const int s_ffwd = env_int("ROGUESQ_CINE_FASTFWD", (s_mode != BOOT_OFF) ? 400 : 0);
 
-        static const int s_skip_demo = [](){
+        static const int s_force_demo = [](){
 
-            if (env_str("ROGUESQ_SKIP_DEMO")) return env_int("ROGUESQ_SKIP_DEMO");
-            if (env_on("ROGUESQ_SKIP_TO_JADEMOON")) return 1;
+            if (env_str("ROGUESQ_FORCE_DEMO")) return env_int("ROGUESQ_FORCE_DEMO");
 
             return (s_mode == BOOT_DEMO) ? s_demo_arg : -1;
         }();
@@ -1613,15 +2238,17 @@ private:
         if (!app->core.RDRAM) return;
 
         if (s_ffwd > 0) {
-            const uint32_t cut = rd32(0x0B1904);
+            const uint32_t cut = diag().rd32(0x0B1904);
 
             if (cut >= 0x80000000u && cut < 0x80800000u)
             {
-                const uint32_t gate = rd32(0x0B0B28);
-                const uint32_t end_frame = rd32((cut - 0x80000000u) + 0x44);
+                const uint32_t gate = diag().rd32(0x0B0B28);
+                const uint32_t end_frame = diag().rd32((cut - 0x80000000u) + 0x44);
 
-                if (end_frame > 0x10 && end_frame < 0x100000u && gate < (end_frame - 0xA)) {
-                    wr32(0x11A890, rd32(0x11A890) + (uint32_t)s_ffwd);
+                if (end_frame > 0x10 && end_frame < 0x100000u && gate < (end_frame - 0xA))
+                {
+                    diag().wr32(0x11A890, diag().rd32(0x11A890) + (uint32_t)s_ffwd);
+
                     static int s_log = 0;
 
                     if ((s_log++ & 127) == 0)
@@ -1637,6 +2264,16 @@ private:
         {
             static bool s_seen_cine = false, s_skip_done = false;
 
+            // Past frame 95 the boot intro takes START only once the pilot has seen it (isUnlockBitSet(0), bit 0 of 0x8013A663); a fresh pilot gets the bit while it plays.
+            constexpr uint32_t kSeenBits = 0x13A663u;
+            static bool s_unset_seen = false;
+
+            if (g_active_overlay == 2 && !s_seen_cine && !s_skip_done)
+            {
+                s_unset_seen = (diag().rd8(kSeenBits) & 1u) == 0;
+                diag().wr8(kSeenBits, diag().rd8(kSeenBits) | 1u);
+            }
+
             if (g_active_overlay == 2) s_seen_cine = true;
 
             if (!s_skip_done && s_seen_cine && g_active_overlay == 1)
@@ -1644,350 +2281,83 @@ private:
                 s_skip_done = true;
                 g_boot_pulse_start = 0;
 
+                if (s_unset_seen) diag().wr8(kSeenBits, diag().rd8(kSeenBits) & ~1u);
+
                 fprintf(stderr, "[boot-skip] menu handoff reached; START pulse off\n");
                 fflush(stderr);
             }
 
             // All nav targets reach the front-end menu; pulse START through the intro handoff.
             // (demo-immediate is blocked by the custom menu displacing the attract idle path.)
-            g_boot_pulse_start = (s_skip_done || g_active_overlay != 2) ? 0 : 1;
+            g_boot_pulse_start = (s_skip_done || g_active_overlay != 2 || rs64::sound_test::active()) ? 0 : 1;
         }
 
-        if (s_skip_demo >= 0 && s_skip_demo <= 5) {
-            wr8(0x130B54, (uint8_t)s_skip_demo);
-            wr8(0x130B55, 0);
+        if (s_force_demo >= 0 && s_force_demo <= 5) {
+            diag().wr8(0x130B54, (uint8_t)s_force_demo);
+            diag().wr8(0x130B55, 0);
         }
     }
 
-    // ROGUESQ_LOG_GAMESTATE=1: log engine globals (docs/game-architecture.md) on change and
-    // every 512 presents. gateCtr vs cuts44 shows whether the cinematic timeline is advancing.
+    // The game-state classifier every present, then the ROGUESQ_LOG_GAMESTATE trace.
     void poll_gamestate()
     {
 
         if (!app->core.RDRAM) return;
 
-        rs64_state_poll((const uint8_t*)app->core.RDRAM);   // every present: the nav sequencer needs
+        // Every present: the nav sequencer needs fresh state to catch fast menu screens.
+        rs64_state_poll((const uint8_t*)app->core.RDRAM);
+        rs64::discord::poll((const uint8_t*)app->core.RDRAM);
+        log_mission_frame_times(app.get());
 
-                                                            // fresh state to catch fast menu screens
-        if ((vi_count_ & 63) != 0) return;
+        diag().log_gamestate();
 
-        static const bool s_on = env_on("ROGUESQ_LOG_GAMESTATE");
+        // ROGUESQ_LOG_GPU_MEM=1: the GPU allocator's per-heap use on every game-state change, to tell level loads from leftovers, and 30 presents after an MSAA change, once its targets are rebuilt.
+        static const bool s_gpu_mem = env_on("ROGUESQ_LOG_GPU_MEM");
+        static std::string s_gpu_mem_state;
+        static uint32_t s_gpu_mem_msaa = 0;
+        static int s_gpu_mem_msaa_wait = -1;
+        const char* st = rs64_state_current_id();
+        const uint32_t msaa = app->userConfig.msaaSampleCount();
 
-        if (!s_on) return;
+        if (s_gpu_mem && s_gpu_mem_msaa != 0 && msaa != s_gpu_mem_msaa) s_gpu_mem_msaa_wait = 30;
 
-        struct Snap {
-            uint8_t level, craft, cineStage, u20, u21, u22, screen, menuId, sub;
-            uint32_t cineState, cutscene, menuPtr;
-            int sceneId;
-            bool operator==(const Snap& o) const
-            {
+        s_gpu_mem_msaa = msaa;
 
-                return level == o.level && craft == o.craft && cineStage == o.cineStage &&
-                       u20 == o.u20 && u21 == o.u21 && u22 == o.u22 && screen == o.screen &&
-                       menuId == o.menuId && menuPtr == o.menuPtr && sceneId == o.sceneId &&
-                       sub == o.sub &&
-                       cineState == o.cineState && cutscene == o.cutscene;
-            }
-        };
-
-        Snap s{};
-        s.sceneId = g_current_scene;
-        s.level = rd8(0x130B70);
-        s.craft = rd8(0x130B41);
-        s.cineState = rd32(0x0B0934);
-        s.cineStage = rd8(0x0B0938);
-        s.cutscene = rd32(0x0B1904);
-        s.u20 = rd8(0x130B60);
-        s.u21 = rd8(0x130B61);
-        s.u22 = rd8(0x130B62);
-        s.screen = rd8(0x130B14);
-        s.menuId = rd8(0x0CE734);
-        s.menuPtr = rd32(0x0CE730);
-        s.sub = rd8(0x0CE626);
-        const uint8_t b04 = rd8(0x130B44), b1f = rd8(0x130B5F), b25 = rd8(0x130B65);
-        const uint32_t gateCtr = rd32(0x0B0B28);
-        const bool cut_ok = s.cutscene >= 0x80000000u && s.cutscene < 0x80800000u;
-        const uint32_t cuts44 = cut_ok ? rd32((s.cutscene - 0x80000000u) + 0x44) : 0;
-
-        static Snap s_last{};
-        static bool s_have_last = false;
-        const bool changed = !s_have_last || !(s == s_last);
-
-        if (!changed && (vi_count_ & 511) != 0) return;
-
-        fprintf(stderr,
-            "[gamestate vi=#%d] state=%s scene=%d menuId=%u sub=%u menuPtr=0x%08X screen=%u level=%u craft=%u b04=%u b1f=%u b25=%u u20=%u u21=%u u22=%u cineState=0x%08X cineStage=%u cutscene=0x%08X gateCtr=%u cuts44=%u%s\n",
-            vi_count_, rs64_state_current_id(), g_current_scene, s.menuId, s.sub, s.menuPtr, s.screen, s.level, s.craft, b04, b1f, b25, s.u20, s.u21, s.u22,
-            s.cineState, s.cineStage, s.cutscene, gateCtr, cuts44, changed ? " [CHANGED]" : "");
-
-        if (cut_ok) {
-            const uint32_t off = s.cutscene - 0x80000000u;
-
-            fprintf(stderr, "  cutscene-filename: \"");
-
-            for (int i = 0; i < 32; i++) {
-                const uint8_t b = rd8(off + i);
-
-                if (b == 0) break;
-
-                fputc((b >= 0x20 && b < 0x7F) ? b : '?', stderr);
-            }
-
-            fprintf(stderr, "\"\n");
-        }
-
-        fflush(stderr);
-        s_last = s;
-        s_have_last = true;
-    }
-
-    // One-shot RDRAM dump (un-swizzled to MIPS byte order, same layout as a PJ64 dump) for
-    // tools/validate/rdram_golden_diff.py. Triggers, first match wins:
-    //   ROGUESQ_DUMP_RDRAM_AT_VI=<n>              present number
-    //   ROGUESQ_DUMP_RDRAM_ON_CINE_ITER=<n>       cinematic loop iteration (rs64_cine_iter_get)
-    //   ROGUESQ_DUMP_RDRAM_ON_CINE_STALL=<ms>     cinematic frame counter (0x8013889C) unchanged that long
-    //   ROGUESQ_DUMP_RDRAM_ON_SCENE=<id>[,settle] g_current_scene held for settle presents (default 60)
-    //   ROGUESQ_DUMP_RDRAM_ON_SCREEN=<n|menu[,settle]>  screenState == n, or menu overlay after the cinematic
-    // Path: ROGUESQ_DUMP_RDRAM_PATH, default dumps/rdram_<tag>.bin.
-    void dump_rdram_if_armed()
-    {
-        // ROGUESQ_DUMP_RDRAM_ON_STATE=<id>[,<id>...]: multi-milestone dump keyed to the game-state
-        // classifier -- dumps dumps/rdram_state_<id>.bin the first present each listed state becomes
-        // current, ALL in one run (unlike the one-shot triggers below). Feeds tools/validate/state_diff.ps1.
-        static const char* s_on_state = env_str("ROGUESQ_DUMP_RDRAM_ON_STATE");
-
-        if (s_on_state && app->core.RDRAM)
+        if (s_gpu_mem && app->device && (s_gpu_mem_state != st || s_gpu_mem_msaa_wait == 0))
         {
-            static char s_buf[256];
-            static const char* s_ids[16];
-            static bool s_iddone[16];
-            static int s_held[16];
-            static const int s_settle = env_int("ROGUESQ_DUMP_RDRAM_STATE_SETTLE", 0);
-            static int s_nids = -1;
-
-            if (s_nids < 0) {
-                std::snprintf(s_buf, sizeof s_buf, "%s", s_on_state);
-                s_nids = 0;
-
-                for (char* p = s_buf; *p && s_nids < 16; ) {
-                    s_ids[s_nids] = p;
-                    s_iddone[s_nids] = false;
-                    s_held[s_nids] = 0;
-                    ++s_nids;
-                    char* c = std::strchr(p, ',');
-
-                    if (!c) break;
-
-                    *c = 0;
-                    p = c + 1;
-                }
-            }
-
-            const char* cur = rs64_state_current_id();
-
-            for (int i = 0; i < s_nids; ++i)
-            {
-                if (s_iddone[i]) continue;
-                if (std::strcmp(cur, s_ids[i]) != 0) { s_held[i] = 0; continue; }
-                if (++s_held[i] <= s_settle) continue;
-
-                s_iddone[i] = true;
-                char path[512];
-                std::snprintf(path, sizeof path, "dumps/rdram_state_%s.bin", s_ids[i]);
-                FILE* f = recomp::os::fopen(path, "wb");
-
-                if (f) {
-                    static uint8_t sbuf[0x10000];
-
-                    for (uint32_t base = 0; base < 0x800000u; base += sizeof sbuf)
-                    {
-                        for (uint32_t j = 0; j < sizeof sbuf; ++j) sbuf[j] = app->core.RDRAM[(base + j) ^ 3];
-
-                        fwrite(sbuf, 1, sizeof sbuf, f);
-                    }
-
-                    fclose(f);
-                }
-
-                fprintf(stderr, "[rdram-dump] state=%s vi=#%d -> %s (%s)\n", s_ids[i], vi_count_, path, f ? "ok" : "OPEN FAILED");
-                fflush(stderr);
-            }
-        }
-
-        static const char* s_at_vi = env_str("ROGUESQ_DUMP_RDRAM_AT_VI");
-        static const char* s_on_cine = env_str("ROGUESQ_DUMP_RDRAM_ON_CINE_ITER");
-        static const char* s_on_stall = env_str("ROGUESQ_DUMP_RDRAM_ON_CINE_STALL");
-        static const char* s_on_scene = env_str("ROGUESQ_DUMP_RDRAM_ON_SCENE");
-        static const char* s_on_screen = env_str("ROGUESQ_DUMP_RDRAM_ON_SCREEN");
-        static bool s_done = false, s_seen_cine = false;
-
-        if (s_done || !app->core.RDRAM || !(s_at_vi || s_on_cine || s_on_stall || s_on_scene || s_on_screen)) return;
-
-        const uint8_t screenState = rd8(0x130B14);
-
-        if (screenState >= 6 || g_active_overlay == 2) s_seen_cine = true;
-
-        char tag[48] = {0};
-
-        if (s_at_vi)
-        {
-            if (vi_count_ < std::atoi(s_at_vi)) return;
-
-            std::snprintf(tag, sizeof tag, "vi_%d", vi_count_);
-        } else if (s_on_cine) {
-            // Comma-separated list: one dump per listed iteration (ROGUESQ_DUMP_RDRAM_PATH ignored for lists).
-            static std::vector<unsigned long long> s_iters;
-            static size_t s_next = 0;
-
-            if (s_iters.empty()) { for (const char* c = s_on_cine; *c; ) { s_iters.push_back((unsigned long long)std::strtoull(c, (char**)&c, 10)); if (*c == ',') ++c; else break; } if (s_iters.empty()) s_iters.push_back(0); }
-
-            const unsigned long long it = rs64_cine_iter_get();
-
-            if (s_next >= s_iters.size() || it < s_iters[s_next]) return;
-
-            ++s_next;
-            std::snprintf(tag, sizeof tag, "cine_iter%llu", it);
-
-            if (s_next < s_iters.size()) {
-                char path2[512];
-                std::snprintf(path2, sizeof path2, "dumps/rdram_%s.bin", tag);
-
-                if (FILE* f2 = recomp::os::fopen(path2, "wb"))
-                {
-                    static uint8_t buf2[0x10000];
-
-                    for (uint32_t base = 0; base < 0x800000u; base += sizeof buf2)
-                    {
-                        for (uint32_t i = 0; i < sizeof buf2; ++i) buf2[i] = app->core.RDRAM[(base + i) ^ 3];
-
-                        fwrite(buf2, 1, sizeof buf2, f2);
-                    }
-
-                    fclose(f2);
-
-                    fprintf(stderr, "[rdram-dump] vi=#%u cine_iter=%llu -> %s (ok)\n", vi_count_, it, path2);
-                    fflush(stderr);
-                }
-
-                return;
-            }
-        } else if (s_on_stall) {
-            const uint32_t it = rd32(0x13889C);
-            static uint32_t s_last_it = 0;
-            static uint64_t s_last_ms = 0;
-            const uint64_t now = (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
-                std::chrono::steady_clock::now().time_since_epoch()).count();
-
-            if (it != s_last_it) { s_last_it = it; s_last_ms = now; return; }
-            if (it == 0 || !s_last_ms || now - s_last_ms < (uint64_t)std::atoll(s_on_stall)) return;
-
-            std::snprintf(tag, sizeof tag, "cine_stall_iter%u", it);
-        } else if (s_on_scene) {
-            const int want = std::atoi(s_on_scene);
-            const char* comma = std::strchr(s_on_scene, ',');
-            const int settle = comma ? std::atoi(comma + 1) : 60;
-            static int s_held = 0;
-            s_held = (g_current_scene == want) ? s_held + 1 : 0;
-
-            if (s_held < settle) return;
-
-            std::snprintf(tag, sizeof tag, "scene_%d", want);
-        } else {
-            const bool want_menu = (s_on_screen[0] == 'm');
-            const char* comma = std::strchr(s_on_screen, ',');
-            const int settle = comma ? std::atoi(comma + 1) : 0;
-            const bool cond = want_menu ? (s_seen_cine && g_active_overlay == 1)
-                                        : (screenState == (uint8_t)std::atoi(s_on_screen));
-            static int s_held = 0;
-            s_held = cond ? s_held + 1 : 0;
-
-            if (!cond || s_held <= settle) return;
-
-            std::snprintf(tag, sizeof tag, "screen_%u", screenState);
-        }
-
-        s_done = true;
-        char path[512];
-
-        if (const char* p = env_str("ROGUESQ_DUMP_RDRAM_PATH")) std::snprintf(path, sizeof path, "%s", p);
-        else std::snprintf(path, sizeof path, "dumps/rdram_%s.bin", tag);
-
-        FILE* f = recomp::os::fopen(path, "wb");
-
-        if (f) {
-            static uint8_t buf[0x10000];
-
-            for (uint32_t base = 0; base < 0x800000u; base += sizeof buf)
-            {
-                for (uint32_t i = 0; i < sizeof buf; ++i) buf[i] = app->core.RDRAM[(base + i) ^ 3];
-
-                fwrite(buf, 1, sizeof buf, f);
-            }
-
-            fclose(f);
-        }
-
-        fprintf(stderr, "[rdram-dump] vi=#%d screen=%u -> %s (%s)\n", vi_count_, screenState, path, f ? "ok" : "OPEN FAILED");
-        fflush(stderr);
-    }
-
-    // First 4 presents and every 64th: VI regs, queue cursors, and whether the scanout buffer
-    // has any pixel data.
-    void log_vi_state()
-    {
-        // ROGUESQ_LOG_VI_CHANGES=1: the VI registers as presented (after the menu fix) whenever any of them changes.
-        static const bool s_vi_changes = env_on("ROGUESQ_LOG_VI_CHANGES");
-
-        if (s_vi_changes)
-        {
-            const ultramodern::renderer::ViRegs* v = ultramodern::renderer::get_vi_regs();
-            static uint32_t s_prev[7] = {};
-            const uint32_t cur[7] = { v->VI_ORIGIN_REG, v->VI_WIDTH_REG, v->VI_X_SCALE_REG, v->VI_Y_SCALE_REG, v->VI_H_START_REG, v->VI_V_START_REG, v->VI_STATUS_REG };
-
-            if (std::memcmp(cur, s_prev, sizeof(cur)) != 0)
-            {
-                std::memcpy(s_prev, cur, sizeof(cur));
-
-                fprintf(stderr, "[vi-change] #%d origin=%08X width=%u xscale=%X yscale=%X hstart=%X vstart=%X status=%X drawn=%06X dw=%u\n",
-                        vi_count_, cur[0], cur[1], cur[2], cur[3], cur[4], cur[5], cur[6], (unsigned)g_most_drawn_fb, (unsigned)g_most_drawn_fb_width);
-            }
-        }
-
-        if (!recomp::dbg::log_heartbeat()) return;
-
-        static bool s_filter_logged = false;
-
-        if (!s_filter_logged && app->appWindow && app->appWindow->sdlEventFilterInstalled)
-        {
-            fprintf(stderr, "[RT64] sdlEventFilter NOW installed at update_screen #%d (sdlWindow=%p)\n",
-                    vi_count_, (void*)app->appWindow->sdlWindow);
+            s_gpu_mem_state = st;
+            fprintf(stderr, "[gpu-mem] state=%s msaa=%ux %s\n", st, msaa, app->device->memoryStats().c_str());
             fflush(stderr);
-            s_filter_logged = true;
         }
 
-        if (vi_count_ > 4 && (vi_count_ & 63) != 0) return;
-
-        ultramodern::renderer::ViRegs* vi = ultramodern::renderer::get_vi_regs();
-        const uint32_t origin = vi->VI_ORIGIN_REG & 0x00FFFFFF;
-        uint32_t any_nonzero = 0;
-
-        if (app->core.RDRAM && origin > 0 && origin + 16 < 0x800000)
-        {
-            for (int i = 0; i < 16; i++) any_nonzero |= app->core.RDRAM[origin + i];
-        }
-
-        fprintf(stderr,
-            "[vi] update_screen #%d origin=0x%08X width=%u status=0x%X xscale=0x%X yscale=0x%X v_current=%u nonzero=%d pq.wc=%d wq.wc=%d drawn=0x%08X dw=%u\n",
-            vi_count_, vi->VI_ORIGIN_REG, vi->VI_WIDTH_REG, vi->VI_STATUS_REG, vi->VI_X_SCALE_REG, vi->VI_Y_SCALE_REG, vi->VI_V_CURRENT_LINE_REG,
-            any_nonzero != 0, present_cursor(), workload_cursor(),
-            (unsigned)g_most_drawn_fb, (unsigned)g_most_drawn_fb_width);
-        fflush(stderr);
+        if (s_gpu_mem_msaa_wait >= 0) --s_gpu_mem_msaa_wait;
     }
 };
 
 std::unique_ptr<ultramodern::renderer::RendererContext>
 create_render_context(uint8_t* rdram, ultramodern::renderer::WindowHandle window, bool developer_mode)
 {
+
+#if defined(__EMSCRIPTEN__)
+
+    // RT64 specializes its raster shaders before handing them over, so constants left here are a bug.
+    plume::webgpuSetShaderConverter([](const std::vector<uint32_t>& spirv, const plume::RenderSpecConstant*, uint32_t specConstantsCount, std::string& wgsl, std::string& error) {
+
+        if (specConstantsCount > 0)
+        {
+            error = "the browser build can't convert unspecialized shaders";
+            return false;
+        }
+
+        rs64::wgsl::ConvertResult result = rs64::wgsl::convert_here(spirv);
+
+        wgsl = std::move(result.wgsl);
+        error = std::move(result.error);
+        return result.ok;
+    });
+
+#endif
+
     return std::make_unique<RT64Context>(rdram, window, developer_mode);
 }
 } // namespace recomp

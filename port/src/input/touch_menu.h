@@ -6,7 +6,7 @@
 #include "input/touch_input.h"
 
 // Menu awareness for touch: context from the game-state classifier, and tap-to-select on the
-// front-end menu (gCurrentMenuData @ 0x800CE730, layout in docs/adding-menus-and-buttons.md).
+// front-end menu (gCurrentMenuData @ 0x800CE730, layout in docs/guides/adding-menus-and-buttons.md).
 namespace rs64::touch {
     // Context from the loaded overlay (g_active_overlay: 0 mission, 1 menu, 2 cinematic, -1 none), refined by
     // the classifier id on menu screens, the pause master word, and the attract-demo bit.
@@ -37,7 +37,7 @@ namespace rs64::touch {
     // 320x240 game-screen point -> normalized window coords (same presentation box as the hit boxes).
     void n64_to_window(float px, float py, float win_w, float win_h, float* nx, float* ny);
 
-    // SELECT GAME (menu.account.enter_name): a tap on a side save slot steps toward it.
+    // SELECT GAME (menu.select_game): a tap on a side save slot steps toward it.
     TapAction select_game_tap(float x, float y, float win_w, float win_h);
     // SELECT LEVEL: the ◁/▷ arrows in the bottom corners step levels; the bottom "PRESS C FOR LEVEL DESCRIPTION" line
     // presses C. This screen fills the window, so window coords.
@@ -53,11 +53,11 @@ namespace rs64::touch {
     TapAction craft_select_tap(float x, float y);
 
     // Pilot-flow screens, from the menu overlay's screen u16 @0x800CFF50 (2 menu tree, 1 SELECT LEVEL, 0 SELECT YOUR CRAFT);
-    // SELECT GAME is the menu tree with menu id 1 and entry 0 typed as a save slot (0x800CE758 == 3). Menu overlay only.
+    // SELECT GAME is the menu tree with menu id 1 and entry 0 typed as a save slot (row type byte gCurrentMenuData+0x188 == 3). Menu overlay only.
     enum class AccountScreen { NotAccount, SelectGame, Levels, Craft };
     AccountScreen account_screen(const uint8_t* rdram);
 
-    // SOUND SETTINGS volume bar under a music/sfx/speech entry (sub-types 21/22/23), shown while that slider is being edited.
+    // Volume bar under a music/sfx/speech entry (sub-types 21/22/23; mod sliders use 21 on any page), shown while that slider is being edited.
     struct SliderBar {
         int channel;     // 0 music, 1 sfx, 2 speech (byte at 0x80130B60 + channel)
         float x0, x1;    // window x of value 0 and value 128

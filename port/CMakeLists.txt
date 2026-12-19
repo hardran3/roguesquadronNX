@@ -19,11 +19,33 @@ if (WIN32)
     add_compile_definitions(NOMINMAX _DISABLE_CONSTEXPR_MUTEX_CONSTRUCTOR)
 endif()
 
+# The browser build: every object needs threads (shared memory) and wasm exceptions, which librecomp's thread recovery uses.
+if (EMSCRIPTEN)
+    add_compile_options(-pthread -fwasm-exceptions)
+    add_link_options(-pthread -fwasm-exceptions)
+endif()
+
+# MSBuild compiles a project's sources one at a time under ClangCL without the multi-tool task.
+if (CMAKE_GENERATOR MATCHES "Visual Studio")
+    set(CMAKE_VS_GLOBALS "UseMultiToolTask=true" "EnforceProcessCountAcrossBuilds=true")
+endif()
+
 # Turns off MSVC debug iterators (and their bounds checks) across the whole build for faster Debug runs. Both defines are needed to keep the libs link-compatible.
 option(ROGUESQ_NO_ITER_DEBUG "Disable MSVC debug iterators (skip bounds checks)" OFF)
 if(WIN32 AND ROGUESQ_NO_ITER_DEBUG)
     add_compile_definitions(_HAS_ITERATOR_DEBUGGING=0 _ITERATOR_DEBUG_LEVEL=0)
     message(STATUS "MSVC debug iterators DISABLED (vector bounds checks off)")
+endif()
+
+set(RS64_MCP "AUTO" CACHE STRING "Build the RT64 MCP bridge (tools/debug/mcp): AUTO = Debug builds only, ON = every config, OFF = none")
+set_property(CACHE RS64_MCP PROPERTY STRINGS AUTO ON OFF)
+
+if (RS64_MCP STREQUAL "AUTO")
+    set(RS64_MCP_GENEX "$<CONFIG:Debug>")
+elseif (RS64_MCP)
+    set(RS64_MCP_GENEX "1")
+else()
+    set(RS64_MCP_GENEX "0")
 endif()
 
 
@@ -67,12 +89,28 @@ if (ANDROID OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_library(SDL2::SDL2 ALIAS SDL2-static)
     endif()
 endif()
+# The browser build uses Emscripten's SDL2 port.
+if (EMSCRIPTEN)
+    add_library(SDL2::SDL2 INTERFACE IMPORTED)
+    set_target_properties(SDL2::SDL2 PROPERTIES INTERFACE_COMPILE_OPTIONS "-sUSE_SDL=2" INTERFACE_LINK_OPTIONS "-sUSE_SDL=2"
+        INTERFACE_INCLUDE_DIRECTORIES "${EMSCRIPTEN_SYSROOT}/include/SDL2")
+endif()
 # RT64's file dialogs (inspector only) go through xdg-desktop-portal over D-Bus instead of linking GTK.
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(NFD_PORTAL ON CACHE BOOL "" FORCE)
 endif()
 
 # ---- RT64 renderer ----
+if (MSVC)
+    # Control Flow Guard: a corrupted native indirect call can only reach a real function entry.
+    add_compile_options(/guard:cf)
+    add_link_options(/guard:cf)
+endif()
+
+if (APPLE)
+    add_compile_options("$<$<COMPILE_LANGUAGE:CXX,OBJCXX>:-include${CMAKE_SOURCE_DIR}/include/macos/macos_libcxx_prelude.h>")
+endif()
+
 set(RT64_STATIC TRUE)
 set(RT64_SDL_WINDOW_VULKAN TRUE)
 add_compile_definitions(HLSL_CPU)
@@ -81,6 +119,15 @@ if (WIN32 AND CMAKE_SIZEOF_VOID_P EQUAL 4)
     add_compile_definitions(ImTextureID=unsigned\ long\ long)
 endif()
 add_subdirectory(${CMAKE_SOURCE_DIR}/lib/rt64 ${CMAKE_BINARY_DIR}/rt64)
+# plume only borrows SDL's include path, so without this it can compile before SDL has copied its headers there.
+if (TARGET sdl_headers_copy)
+    add_dependencies(plume sdl_headers_copy)
+endif()
+
+set(RS64_DAWN_DIR "" CACHE PATH "Dawn release package with Tint, for the browser build's WGSL shaders (rs64_web_shaders)")
+if (RS64_DAWN_DIR)
+    include(${CMAKE_SOURCE_DIR}/tools/wgsl/web_shaders.cmake)
+endif()
 
 # ---- N64ModernRuntime (ultramodern + librecomp) ----
 add_subdirectory(${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime ${CMAKE_BINARY_DIR}/N64ModernRuntime)
@@ -89,6 +136,15 @@ add_subdirectory(${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime ${CMAKE_BINARY_DIR}/N6
 # ---- RecompiledFuncs ----
 # N64Recomp output; gitignored (derived from the ROM). Regenerate with the regen_funcs target.
 set(RECOMP_FUNCS_DIR "${CMAKE_SOURCE_DIR}/RecompiledFuncs")
+
+# The browser build compiles RecompiledFuncsWeb, which has the co-op relocation recompiled in (regen_funcs_web in the desktop build).
+if (EMSCRIPTEN)
+    set(RECOMP_FUNCS_DIR "${CMAKE_SOURCE_DIR}/RecompiledFuncsWeb")
+
+    if (NOT EXISTS "${RECOMP_FUNCS_DIR}/moved_ranges.inl")
+        message(FATAL_ERROR "The browser build needs RecompiledFuncsWeb; run: cmake --build build --config Debug --target regen_funcs_web")
+    endif()
+endif()
 
 add_library(RecompiledFuncs STATIC)
 
@@ -103,17 +159,21 @@ if (MSVC)
     target_compile_definitions(RecompiledFuncs PRIVATE _CRT_SECURE_NO_WARNINGS)
     # mem_wu.h adds the unsigned-word MEM_WU macro that upstream recomp.h lacks.
     target_compile_options(RecompiledFuncs PRIVATE
-        /FI${CMAKE_SOURCE_DIR}/include/mem_wu.h)
+        /FI${CMAKE_SOURCE_DIR}/include/mem_wu.h
+        /FI${CMAKE_SOURCE_DIR}/include/recomp_imports.h)
     # The recompiled code type-puns RDRAM through MEM_*; strict aliasing miscompiles it at -O2.
     target_compile_options(RecompiledFuncs PRIVATE -fno-strict-aliasing)
     target_compile_definitions(RecompiledFuncs PRIVATE main=rs_main)
 else()
     target_compile_definitions(RecompiledFuncs PRIVATE main=rs_main)
+    # The N64 rounds each mul.s and add.s: a fused multiply-add (aarch64 GCC and Clang default) changes game math and breaks replays and co-op against x64.
     target_compile_options(RecompiledFuncs PRIVATE
         -fno-strict-aliasing
+        -ffp-contract=off
         -Wno-unused-variable
         $<$<COMPILE_LANGUAGE:C>:-Wno-implicit-function-declaration>
-        -include "${CMAKE_SOURCE_DIR}/include/mem_wu.h"
+        "SHELL:-include ${CMAKE_SOURCE_DIR}/include/mem_wu.h"
+        "SHELL:-include ${CMAKE_SOURCE_DIR}/include/recomp_imports.h"
     )
 endif()
 
@@ -160,6 +220,26 @@ add_custom_target(dump_syms
     COMMENT "Dumping syms/ from the decomp ELF"
     VERBATIM
 )
+# RecompiledFuncsWeb for the browser build: regen_funcs plus the co-op mod's relocation, which a browser can't apply at runtime. cmake --build build --config Debug --target regen_funcs_web
+if (NOT EMSCRIPTEN)
+    set(RS64_WEB_REGEN_DIR "${CMAKE_BINARY_DIR}/web_regen")
+    add_custom_target(regen_funcs_web
+        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR} -DPATCHES=${CMAKE_BINARY_DIR}/multiplayer-native/modtool/instruction_patches.json -DOUT=${RS64_WEB_REGEN_DIR}
+            -P "${CMAKE_SOURCE_DIR}/tools/mods/web_regen.cmake"
+        COMMAND ${N64RECOMP_EXE} "${RS64_WEB_REGEN_DIR}/rogue_squadron.web.toml"
+        WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
+        COMMENT "Regenerating RecompiledFuncsWeb (rogue_squadron.toml plus the co-op relocation)"
+        VERBATIM
+    )
+
+    # The co-op mod's subdirectory comes later in this file; the name resolves at generate time.
+    add_dependencies(regen_funcs_web multiplayer_native_manifest)
+
+    if (TARGET N64RecompCLI)
+        add_dependencies(regen_funcs_web N64RecompCLI)
+    endif()
+endif()
+
 # Build the recompiler first so a stale exe can't silently truncate the output.
 if (TARGET N64RecompCLI)
     add_dependencies(regen_funcs N64RecompCLI)
@@ -170,7 +250,7 @@ endif()
 # Base-game C in patches/src: compiled to MIPS with the code-mod toolchain, recompiled by N64Recomp (patches.toml) and registered with librecomp at boot (register_patches.cpp), as in Zelda64Recomp.
 include(${CMAKE_SOURCE_DIR}/tools/mods/code_mod.cmake)
 if (NOT EXISTS "${MIPS_GCC}" OR NOT EXISTS "${MIPS_LD}")
-    message(FATAL_ERROR "The patches build needs MIPS GCC and ld: set MIPS_TOOLCHAIN_DIR (now ${MIPS_TOOLCHAIN_DIR}) or MIPS_GCC and MIPS_LD.")
+    message(FATAL_ERROR "The patches build needs MIPS GCC and ld: set MIPS_TOOLCHAIN_DIR (now ${MIPS_TOOLCHAIN_DIR}) or MIPS_GCC and MIPS_LD, or on Ubuntu install gcc-mips-linux-gnu binutils-mips-linux-gnu.")
 endif()
 set(PATCHES_DIR ${CMAKE_SOURCE_DIR}/patches)
 set(PATCHES_OUT ${CMAKE_SOURCE_DIR}/RecompiledPatches)
@@ -196,13 +276,16 @@ add_custom_command(OUTPUT ${PATCHES_DIR}/patches.elf
     DEPENDS ${PATCH_OBJS} "${PATCHES_DIR}/patches.ld" "${PATCHES_DIR}/syms.ld"
     VERBATIM)
 set(PATCHES_RECOMP_DEPS "")
+set(PATCHES_N64RECOMP "${N64RECOMP_EXE}")
+# The recompiler of the config being built, so a fresh Release-only build doesn't look for a Debug one.
 if (TARGET N64RecompCLI AND N64RECOMP_EXE STREQUAL RS64_N64RECOMP_DEFAULT)
     set(PATCHES_RECOMP_DEPS N64RecompCLI)
+    set(PATCHES_N64RECOMP "$<TARGET_FILE:N64RecompCLI>")
 endif()
 add_custom_command(OUTPUT ${PATCHES_OUT}/patches.c ${PATCHES_OUT}/recomp_overlays.inl ${PATCHES_OUT}/funcs.h ${PATCHES_DIR}/patches.bin
-    COMMAND "${N64RECOMP_EXE}" "${CMAKE_SOURCE_DIR}/patches.toml"
+    COMMAND "${PATCHES_N64RECOMP}" "${CMAKE_SOURCE_DIR}/patches.toml"
     WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"
-    DEPENDS ${PATCHES_DIR}/patches.elf ${CMAKE_SOURCE_DIR}/patches.toml ${CMAKE_SOURCE_DIR}/syms/rogue_squadron.syms.toml ${CMAKE_SOURCE_DIR}/syms/rogue_squadron.datasyms.toml ${PATCHES_RECOMP_DEPS} "${N64RECOMP_EXE}"
+    DEPENDS ${PATCHES_DIR}/patches.elf ${CMAKE_SOURCE_DIR}/patches.toml ${CMAKE_SOURCE_DIR}/syms/rogue_squadron.syms.toml ${CMAKE_SOURCE_DIR}/syms/rogue_squadron.datasyms.toml ${PATCHES_RECOMP_DEPS} "${PATCHES_N64RECOMP}"
     COMMENT "Recompiling patches.elf"
     VERBATIM)
 add_custom_command(OUTPUT ${PATCHES_BUILD}/patches_bin.c ${PATCHES_BUILD}/patches_bin.h
@@ -219,8 +302,8 @@ target_include_directories(PatchesLib PRIVATE $<TARGET_PROPERTY:RecompiledFuncs,
 # Graphics are HLE through RT64; only the audio RSP ucodes (shared boot + MusyX synth, from rsp/*.toml) are recompiled.
 set(FACTOR5_BOOT_C  ${CMAKE_SOURCE_DIR}/build/factor5_ucode/factor5_boot_recompiled.c)
 set(MUSYX_AUDIO_C   ${CMAKE_SOURCE_DIR}/build/factor5_ucode/musyx_audio_recompiled.c)
-# RSPRecomp output is fixed up in place before it compiles (boot hand-off, MusyX task-complete return); unfixed audio ucode spins forever. Android reuses the host-fixed files.
-if (ANDROID)
+# RSPRecomp output is fixed up in place before it compiles (boot hand-off, MusyX task-complete return); unfixed audio ucode spins forever. Android, the macOS cross-build and the browser build reuse the host-fixed files.
+if (ANDROID OR EMSCRIPTEN OR (APPLE AND CMAKE_CROSSCOMPILING))
     foreach(ucode_c ${FACTOR5_BOOT_C} ${MUSYX_AUDIO_C})
         file(READ ${ucode_c} ucode_text)
         string(FIND "${ucode_text}" "/* fixup:" ucode_fixed)
@@ -247,50 +330,59 @@ set_source_files_properties(${FACTOR5_BOOT_C} ${MUSYX_AUDIO_C} PROPERTIES
     LANGUAGE CXX
     COMPILE_OPTIONS "${RSP_UCODE_ARCH_FLAGS};-Wno-unused-variable;$<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-missing-braces>;$<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-shift-op-parentheses>;$<$<CXX_COMPILER_ID:Clang,AppleClang>:-Wno-bitwise-op-parentheses>")
 
-# Generate the game-state table header from the canonical descriptor (state_model.toml).
-set(STATE_TABLE_INL ${CMAKE_SOURCE_DIR}/src/game/state_table.inl)
-if (ANDROID)
-    add_custom_target(gen_state_table)
-else()
-    add_executable(gen_state_table_tool ${CMAKE_SOURCE_DIR}/tools/state/gen_state_table.cpp)
-    set_target_properties(gen_state_table_tool PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-    target_link_libraries(gen_state_table_tool PRIVATE tomlplusplus::tomlplusplus)
-    add_custom_command(
-        OUTPUT ${STATE_TABLE_INL}
-        COMMAND gen_state_table_tool ${CMAKE_SOURCE_DIR}/tools/state/state_model.toml ${STATE_TABLE_INL}
-        DEPENDS gen_state_table_tool ${CMAKE_SOURCE_DIR}/tools/state/state_model.toml
-        COMMENT "Generating state_table.inl from state_model.toml")
-    add_custom_target(gen_state_table DEPENDS ${STATE_TABLE_INL})
-endif()
+include(${CMAKE_SOURCE_DIR}/tools/state/gen_state_table.cmake)
 
 set(RS64_MAIN_SOURCES
     ${CMAKE_SOURCE_DIR}/src/main/main.cpp
     ${CMAKE_SOURCE_DIR}/src/audio/audio.cpp
     ${CMAKE_SOURCE_DIR}/src/main/cli.cpp
     ${CMAKE_SOURCE_DIR}/src/main/crash.cpp
-    ${CMAKE_SOURCE_DIR}/src/main/debug_pollers.cpp
+    ${CMAKE_SOURCE_DIR}/src/main/discord_presence.cpp
     ${CMAKE_SOURCE_DIR}/src/input/input_host.cpp
+    ${CMAKE_SOURCE_DIR}/src/input/touch_host.cpp
     ${CMAKE_SOURCE_DIR}/src/main/ui_panels.cpp
+    ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib/imgui/backends/imgui_impl_sdlrenderer2.cpp
     ${CMAKE_SOURCE_DIR}/src/game/game_state.cpp
     ${CMAKE_SOURCE_DIR}/src/game/nav_sequencer.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/sound_test.cpp
     ${CMAKE_SOURCE_DIR}/src/input/input_bindings.cpp
     ${CMAKE_SOURCE_DIR}/src/input/rumble.cpp
     ${CMAKE_SOURCE_DIR}/src/input/touch_input.cpp
     ${CMAKE_SOURCE_DIR}/src/input/touch_menu.cpp
     ${CMAKE_SOURCE_DIR}/src/input/touch_config.cpp
     ${CMAKE_SOURCE_DIR}/src/video/video_config.cpp
-    ${CMAKE_SOURCE_DIR}/src/game/menu_config.cpp
+    ${CMAKE_SOURCE_DIR}/src/video/hdr_display.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/menus/menu_config.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/menus/controls_menu.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/menus/mods_menu.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/menus/menu_font.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/menus/menu_typing.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/menus/pause_menu.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/lang/lang.cpp
     ${CMAKE_SOURCE_DIR}/src/video/rt64_render_context.cpp
+    ${CMAKE_SOURCE_DIR}/src/video/render_diag.cpp
+    $<$<BOOL:${EMSCRIPTEN}>:${CMAKE_SOURCE_DIR}/src/video/web_shader_convert.cpp>
+    $<$<BOOL:${EMSCRIPTEN}>:${CMAKE_SOURCE_DIR}/src/audio/audio_web.cpp>
     ${CMAKE_SOURCE_DIR}/src/game/register_overlays.cpp
     ${CMAKE_SOURCE_DIR}/src/game/register_patches.cpp
     ${CMAKE_SOURCE_DIR}/src/game/upstream_compat.cpp
     ${CMAKE_SOURCE_DIR}/src/game/hook_helpers.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/mod_content/asset_overrides.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/mod_content/mod_level_hooks.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/mod_content/hangar_ships.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/static_standins.cpp
     ${CMAKE_SOURCE_DIR}/src/lockstep/lockstep_core.cpp
     ${CMAKE_SOURCE_DIR}/src/lockstep/lockstep.cpp
+    $<${RS64_MCP_GENEX}:${CMAKE_SOURCE_DIR}/src/lockstep/mcp_pause.cpp>
     ${CMAKE_SOURCE_DIR}/src/main/renderdoc_capture.cpp
+    $<${RS64_MCP_GENEX}:${CMAKE_SOURCE_DIR}/src/main/mcp_bridge.cpp>
     ${CMAKE_SOURCE_DIR}/src/host_api/host_api.cpp
     ${CMAKE_SOURCE_DIR}/src/host_api/host_api_game.cpp
     ${CMAKE_SOURCE_DIR}/src/game/builtin_hooks.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/achievements_block.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/banner.cpp
+    ${CMAKE_SOURCE_DIR}/src/game/launcher_events.cpp
+    ${CMAKE_SOURCE_DIR}/src/main/recomp_launcher.cpp
     ${FACTOR5_BOOT_C}
     ${MUSYX_AUDIO_C}
     $<$<PLATFORM_ID:Windows>:${CMAKE_SOURCE_DIR}/src/main/app.rc>
@@ -305,25 +397,117 @@ endif()
 if (ANDROID)
     add_library(RogueSquadron64Recomp SHARED ${RS64_MAIN_SOURCES} ${CMAKE_SOURCE_DIR}/src/main/android_host.cpp)
     set_target_properties(RogueSquadron64Recomp PROPERTIES OUTPUT_NAME main)
-    target_link_libraries(RogueSquadron64Recomp PRIVATE android log)
+    target_link_libraries(RogueSquadron64Recomp PRIVATE android log aaudio)
     target_link_options(RogueSquadron64Recomp PRIVATE -Wl,-z,max-page-size=16384)
+
+    # Discord status on Android needs the closed Discord Social SDK, found through Prefab when android/app/libs/discord_partner_sdk.aar exists.
+    # It links only into libdiscord_bridge.so, which the game opens by name, never into the game.
+    find_package(discord_partner_sdk CONFIG QUIET)
+
+    if (discord_partner_sdk_FOUND)
+        add_library(discord_bridge SHARED ${CMAKE_SOURCE_DIR}/src/main/discord_bridge.cpp)
+        target_include_directories(discord_bridge PRIVATE ${CMAKE_SOURCE_DIR}/src)
+        target_link_libraries(discord_bridge PRIVATE discord_partner_sdk::discord_partner_sdk)
+        target_link_options(discord_bridge PRIVATE -Wl,-z,max-page-size=16384)
+    endif()
 else()
     add_executable(RogueSquadron64Recomp ${RS64_MAIN_SOURCES})
 endif()
+
+# Native mods the game's CMake builds, one folder per config; stage_mods.cmake stages a listed mod from here before mods/.
+set(RS64_BUILT_MODS_DIR "${CMAKE_BINARY_DIR}/built_mods" CACHE PATH "Where native mods' finished folders go (Android's Gradle build points it at its own build dir to bundle them)")
+
+# main runs on a worker so the page's thread never blocks; memory is fixed (growth slows JS heap access with threads) at a size mobile Safari accepted in 2025 reports.
+if (EMSCRIPTEN)
+    target_link_options(RogueSquadron64Recomp PRIVATE
+        -sPROXY_TO_PTHREAD -sPTHREAD_POOL_SIZE=32 -sDEFAULT_PTHREAD_STACK_SIZE=1MB -sSTACK_SIZE=1MB
+        -sINITIAL_MEMORY=512MB -sMAXIMUM_MEMORY=512MB -sALLOW_MEMORY_GROWTH=0
+        -sEXIT_RUNTIME=0 -sINVOKE_RUN=0 -sEXPORTED_RUNTIME_METHODS=callMain,FS,ENV,IDBFS,UTF8ToString,HEAPU8,stringToNewUTF8 -lidbfs.js
+        -sEXPORTED_FUNCTIONS=_main,_malloc,_free -sAUDIO_WORKLET -sWASM_WORKERS
+        $<$<CONFIG:Debug>:-sSTACK_OVERFLOW_CHECK=1>)
+    target_include_directories(RogueSquadron64Recomp PRIVATE ${CMAKE_SOURCE_DIR}/tools/wgsl)
+
+    # The web mods in mods/platforms.json are packed into RogueSquadron64Recomp.data at /bundle/mods.
+    # shortcut: editing a mod's files alone doesn't relink, so the pack updates on the next link; add a stamp to LINK_DEPENDS if that bites.
+    set(RS64_WEB_MODS_DIR ${CMAKE_BINARY_DIR}/web_mods)
+    add_custom_target(web_mods
+        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/mods -DDST=${RS64_WEB_MODS_DIR} -DPLATFORM=web -DBUILT=${RS64_BUILT_MODS_DIR}/web -P "${CMAKE_SOURCE_DIR}/tools/mods/stage_mods.cmake"
+        VERBATIM)
+    add_dependencies(RogueSquadron64Recomp web_mods)
+    add_dependencies(web_mods multiplayer_native_web_folder)
+    target_link_options(RogueSquadron64Recomp PRIVATE "--preload-file=${RS64_WEB_MODS_DIR}@/bundle/mods")
+    set_property(TARGET RogueSquadron64Recomp APPEND PROPERTY LINK_DEPENDS ${CMAKE_SOURCE_DIR}/mods/platforms.json)
+
+    # The play page, its service worker, the shader converter (rs64tint) and the game icon sit next to the .js/.wasm, so the build folder can be served as is.
+    add_custom_command(TARGET RogueSquadron64Recomp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/tools/web/play/index.html ${CMAKE_SOURCE_DIR}/tools/web/play/coi-serviceworker.js ${CMAKE_SOURCE_DIR}/tools/web/play/rs64tint.js ${CMAKE_SOURCE_DIR}/tools/web/play/rs64tint.wasm ${CMAKE_SOURCE_DIR}/favicon.ico $<TARGET_FILE_DIR:RogueSquadron64Recomp>
+        VERBATIM)
+
+    # Browser test: cmake --build build-web --target web_shader_convert_test, then open web_shader_convert_test.html from build-web.
+    set(RS64_WEB_TEST_SPIRV ${CMAKE_BINARY_DIR}/src/shaders/ComposePS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/RSPSmoothNormalCS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/RS64ShadowsPS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/RS64ShadowsSoftPS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/RS64LightsShadowedPS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/RS64FogShaftsPS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/RS64HazeShaftsPS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/RS64HazeUpsamplePS.hlsl.spirv.c)
+    set_source_files_properties(${RS64_WEB_TEST_SPIRV} PROPERTIES GENERATED TRUE)
+    add_executable(web_shader_convert_test EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/wasm/web_shader_convert_test.cpp ${CMAKE_SOURCE_DIR}/src/video/web_shader_convert.cpp ${RS64_WEB_TEST_SPIRV})
+    target_include_directories(web_shader_convert_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tools/wgsl)
+    add_dependencies(web_shader_convert_test rt64)
+    target_link_options(web_shader_convert_test PRIVATE -sEXPORTED_FUNCTIONS=_main,_malloc,_free)
+    add_custom_command(TARGET web_shader_convert_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/tests/wasm/web_shader_convert_test.html ${CMAKE_SOURCE_DIR}/tools/web/play/rs64tint.js ${CMAKE_SOURCE_DIR}/tools/web/play/rs64tint.wasm $<TARGET_FILE_DIR:web_shader_convert_test>
+        VERBATIM)
+
+    # Browser test, run like web_shader_convert_test: plume's WebGPU backend with RT64 shaders.
+    set(RS64_PLUME_TEST_SPIRV ${CMAKE_BINARY_DIR}/src/shaders/IdleCS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/FullScreenVS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/ComposePS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/TextureCopyPS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/ReadSceneHeaderCS.hlsl.spirv.c ${CMAKE_BINARY_DIR}/src/shaders/RS64SoftRayQueryTestCS.hlsl.spirv.c)
+    set_source_files_properties(${RS64_PLUME_TEST_SPIRV} PROPERTIES GENERATED TRUE)
+    add_executable(plume_webgpu_test EXCLUDE_FROM_ALL ${CMAKE_SOURCE_DIR}/tests/wasm/plume_webgpu_test.cpp ${CMAKE_SOURCE_DIR}/src/video/web_shader_convert.cpp ${RS64_PLUME_TEST_SPIRV})
+    target_include_directories(plume_webgpu_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/tools/wgsl)
+    target_link_libraries(plume_webgpu_test PRIVATE plume)
+    add_dependencies(plume_webgpu_test rt64)
+    target_link_options(plume_webgpu_test PRIVATE -sPROXY_TO_PTHREAD -sINITIAL_MEMORY=256MB -sEXPORTED_FUNCTIONS=_main,_malloc,_free)
+    add_custom_command(TARGET plume_webgpu_test POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${CMAKE_SOURCE_DIR}/tests/wasm/plume_webgpu_test.html ${CMAKE_SOURCE_DIR}/tools/web/play/rs64tint.js ${CMAKE_SOURCE_DIR}/tools/web/play/rs64tint.wasm $<TARGET_FILE_DIR:plume_webgpu_test>
+        VERBATIM)
+endif()
 add_dependencies(RogueSquadron64Recomp gen_state_table)
-if (NOT ANDROID)
+if (TARGET ucode_fixup)
     add_dependencies(RogueSquadron64Recomp ucode_fixup)
 endif()
 if (MSVC)
     target_compile_definitions(RogueSquadron64Recomp PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
-target_compile_definitions(RogueSquadron64Recomp PRIVATE RS64_VERSION_STRING="${RS64_VERSION}")
+target_compile_definitions(RogueSquadron64Recomp PRIVATE RS64_VERSION_STRING="${RS64_VERSION}" RS64_VERSION_RC=${PROJECT_VERSION_MAJOR},${PROJECT_VERSION_MINOR},${PROJECT_VERSION_PATCH},0 $<${RS64_MCP_GENEX}:RS64_MCP>)
+
+# OpenXR VR (Vulkan only), from the Khronos OpenXR-SDK submodule at lib/OpenXR-SDK; the loader is linked statically.
+option(RS64_OPENXR "Build OpenXR VR support" OFF)
+if (RS64_OPENXR)
+    set(DYNAMIC_LOADER OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${CMAKE_SOURCE_DIR}/lib/OpenXR-SDK EXCLUDE_FROM_ALL)
+    target_sources(RogueSquadron64Recomp PRIVATE ${CMAKE_SOURCE_DIR}/src/video/vr_openxr.cpp)
+    target_include_directories(RogueSquadron64Recomp PRIVATE ${CMAKE_SOURCE_DIR}/lib/OpenXR-SDK/include)
+    target_link_libraries(RogueSquadron64Recomp PRIVATE openxr_loader)
+    target_compile_definitions(RogueSquadron64Recomp PRIVATE RS64_OPENXR=1)
+endif()
 # The shader combos warmed at startup without an ubershader are compiled into the exe.
 set(RS64_SHADER_COMBOS_FILE "${CMAKE_CURRENT_SOURCE_DIR}/tools/d3d11/shader_combos.txt")
 file(READ "${RS64_SHADER_COMBOS_FILE}" RS64_SHADER_COMBOS)
 file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/rs64_shader_combos.inl" CONTENT "R\"RS64(@RS64_SHADER_COMBOS@)RS64\"\n" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RS64_SHADER_COMBOS_FILE}")
 target_include_directories(RogueSquadron64Recomp PRIVATE "${CMAKE_BINARY_DIR}/generated")
+# The generated tables register_overlays.cpp (and the browser host's moved_ranges.inl) include by name, from the funcs folder this build compiles.
+target_include_directories(RogueSquadron64Recomp BEFORE PRIVATE "${RECOMP_FUNCS_DIR}")
+# The built-in RT light presets (engine exhausts, lasers, pickups, the briefing room) are compiled into the exe; mods and the exe-dir copy override them by name.
+add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/default_lights.c ${CMAKE_BINARY_DIR}/generated/default_lights.h
+    COMMAND file_to_c ${CMAKE_SOURCE_DIR}/src/video/default_lights.json rs64_default_lights ${CMAKE_BINARY_DIR}/generated/default_lights.c ${CMAKE_BINARY_DIR}/generated/default_lights.h
+    DEPENDS ${CMAKE_SOURCE_DIR}/src/video/default_lights.json file_to_c
+    VERBATIM)
+target_sources(RogueSquadron64Recomp PRIVATE ${CMAKE_BINARY_DIR}/generated/default_lights.c)
+# The MODS page's image model (src/game/menus/mod_image/build_model.mjs): a patch to the controller HOB and its own HMT, served as built-in assets.
+foreach(part mod_image_HOB.bps mod_image_HMT)
+    string(REPLACE "." "_" sym "rs64_${part}")
+    add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/generated/${sym}.c ${CMAKE_BINARY_DIR}/generated/${sym}.h
+        COMMAND file_to_c ${CMAKE_SOURCE_DIR}/src/game/menus/mod_image/${part} ${sym} ${CMAKE_BINARY_DIR}/generated/${sym}.c ${CMAKE_BINARY_DIR}/generated/${sym}.h
+        DEPENDS ${CMAKE_SOURCE_DIR}/src/game/menus/mod_image/${part} file_to_c
+        VERBATIM)
+    target_sources(RogueSquadron64Recomp PRIVATE ${CMAKE_BINARY_DIR}/generated/${sym}.c)
+endforeach()
 if (ANDROID)
     target_compile_definitions(RogueSquadron64Recomp PRIVATE SSE2NEON_SUPPRESS_WARNINGS)
     target_compile_options(RogueSquadron64Recomp PRIVATE -Wno-deprecated-literal-operator)
@@ -332,8 +516,8 @@ endif()
 # Linux executables carry no icon resource: favicon.ico is embedded and set as the window icon at startup.
 if (CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/favicon_ico.c ${CMAKE_BINARY_DIR}/favicon_ico.h
-        COMMAND file_to_c ${CMAKE_SOURCE_DIR}/favicon.ico rs64_favicon_ico ${CMAKE_BINARY_DIR}/favicon_ico.c ${CMAKE_BINARY_DIR}/favicon_ico.h
-        DEPENDS ${CMAKE_SOURCE_DIR}/favicon.ico file_to_c
+        COMMAND file_to_c ${CMAKE_SOURCE_DIR}/$<IF:$<CONFIG:Debug>,favicon_debug.ico,favicon.ico> rs64_favicon_ico ${CMAKE_BINARY_DIR}/favicon_ico.c ${CMAKE_BINARY_DIR}/favicon_ico.h
+        DEPENDS ${CMAKE_SOURCE_DIR}/favicon.ico ${CMAKE_SOURCE_DIR}/favicon_debug.ico file_to_c
         VERBATIM)
     target_sources(RogueSquadron64Recomp PRIVATE ${CMAKE_BINARY_DIR}/favicon_ico.c)
     target_include_directories(RogueSquadron64Recomp PRIVATE ${CMAKE_BINARY_DIR})
@@ -348,6 +532,7 @@ target_include_directories(RogueSquadron64Recomp PRIVATE
     ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/librecomp/include
     ${CMAKE_SOURCE_DIR}/lib/rt64/src
     ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib
+    ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib/imgui
     ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib/hlslpp/include
 )
 
@@ -363,6 +548,11 @@ if (MSVC)
     # The src/ overrides redefine RecompiledFuncs/runtime symbols; the first definition wins. Masks accidental duplicates too.
     target_link_options(RogueSquadron64Recomp PRIVATE /FORCE:MULTIPLE)
 elseif (APPLE)
+    # Code mods patch game functions in __TEXT: it must be writable and the signature must allow changed pages.
+    add_custom_command(TARGET RogueSquadron64Recomp POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -DEXE=$<TARGET_FILE:RogueSquadron64Recomp> -DENTITLEMENTS=${CMAKE_SOURCE_DIR}/tools/release/macos/entitlements.plist
+            -P ${CMAKE_SOURCE_DIR}/tools/release/macos/sign_exe.cmake
+        VERBATIM)
 else()
     # GNU ld equivalent of /FORCE:MULTIPLE.
     target_link_options(RogueSquadron64Recomp PRIVATE -Wl,--allow-multiple-definition)
@@ -383,7 +573,7 @@ add_executable(touch_input_test EXCLUDE_FROM_ALL
     ${CMAKE_SOURCE_DIR}/src/input/touch_config.cpp
 )
 set_target_properties(touch_input_test PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
-target_include_directories(touch_input_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib)
+target_include_directories(touch_input_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include ${CMAKE_SOURCE_DIR}/lib/N64ModernRuntime/N64Recomp/include ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib)
 
 # Not part of the default build: cmake --build build --config Debug --target video_config_test
 add_executable(video_config_test EXCLUDE_FROM_ALL
@@ -393,6 +583,7 @@ add_executable(video_config_test EXCLUDE_FROM_ALL
 )
 set_target_properties(video_config_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
 target_include_directories(video_config_test PRIVATE
+    ${CMAKE_SOURCE_DIR}/include
     ${CMAKE_SOURCE_DIR}/src
     ${CMAKE_SOURCE_DIR}/lib/rt64/src
     ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib
@@ -402,99 +593,8 @@ if(WIN32)
     target_compile_definitions(video_config_test PRIVATE PLUME_D3D11_ENABLED)
 endif()
 
-# Standalone unit test for the nav-sequencer target parser.
-add_executable(nav_target_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/nav_target_test.cpp
-    ${CMAKE_SOURCE_DIR}/src/game/nav_sequencer.cpp
-    ${CMAKE_SOURCE_DIR}/src/lockstep/lockstep_core.cpp
-    ${CMAKE_SOURCE_DIR}/src/game/game_state.cpp
-    ${CMAKE_SOURCE_DIR}/src/input/touch_menu.cpp
-    ${CMAKE_SOURCE_DIR}/src/host_api/host_api.cpp
-)
-set_target_properties(nav_target_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_include_directories(nav_target_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
-add_dependencies(nav_target_test gen_state_table)
-
-# Standalone unit test for the lockstep record/replay core.
-add_executable(lockstep_core_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/lockstep_core_test.cpp
-    ${CMAKE_SOURCE_DIR}/src/lockstep/lockstep_core.cpp
-)
-set_target_properties(lockstep_core_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_include_directories(lockstep_core_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-
-
-
-# Standalone unit test for the mod host API registry.
-add_executable(host_api_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/host_api_test.cpp
-    ${CMAKE_SOURCE_DIR}/src/host_api/host_api.cpp
-)
-set_target_properties(host_api_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_include_directories(host_api_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/include)
-target_compile_definitions(host_api_test PRIVATE RS64_TOML_PATH="${CMAKE_SOURCE_DIR}/rogue_squadron.toml" RS64_TOML_HOOKS_PATH="${CMAKE_SOURCE_DIR}/src/game/toml_hooks.c")
-
-# Standalone unit test for the tow cable head interpolation alias.
-add_executable(cable_alias_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/cable_alias_test.cpp
-)
-set_target_properties(cable_alias_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-
-# Standalone unit test for the mid-mission camera shot links.
-add_executable(camera_shots_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/camera_shots_test.cpp
-)
-set_target_properties(camera_shots_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_include_directories(camera_shots_test PRIVATE ${CMAKE_SOURCE_DIR}/src)
-add_executable(mod_levels_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/mod_levels_test.cpp
-)
-set_target_properties(mod_levels_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-target_include_directories(mod_levels_test PRIVATE ${CMAKE_SOURCE_DIR}/src ${CMAKE_SOURCE_DIR}/lib/rt64/src/contrib)
-
-# Standalone unit test for the crosshair texrect matcher.
-add_executable(crosshair_match_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/crosshair_match_test.cpp
-)
-set_target_properties(crosshair_match_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-
-# Standalone unit test for the dynamic point-light helpers.
-add_executable(rs64_lights_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/rs64_lights_test.cpp
-)
-set_target_properties(rs64_lights_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-
-# AGENTS.md style rules for src/, against tools/style/baseline.txt.
-add_executable(style_check EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/style_check.cpp
-)
-set_target_properties(style_check PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-
-# One command for the unit tests: cmake --build build --config Release --target rs64_unit_tests
-add_custom_target(rs64_unit_tests
-    COMMAND $<TARGET_FILE:lockstep_core_test>
-    COMMAND $<TARGET_FILE:mp_core_test>
-    COMMAND $<TARGET_FILE:net_core_test>
-    COMMAND $<TARGET_FILE:net_link_test>
-    COMMAND $<TARGET_FILE:nav_target_test>
-    COMMAND $<TARGET_FILE:host_api_test>
-    COMMAND $<TARGET_FILE:cable_alias_test>
-    COMMAND $<TARGET_FILE:camera_shots_test>
-    COMMAND $<TARGET_FILE:mod_levels_test>
-    COMMAND $<TARGET_FILE:crosshair_match_test>
-    COMMAND $<TARGET_FILE:rs64_lights_test>
-    COMMAND $<TARGET_FILE:style_check> ${CMAKE_SOURCE_DIR}
-    DEPENDS lockstep_core_test mp_core_test net_core_test net_link_test nav_target_test host_api_test cable_alias_test camera_shots_test mod_levels_test crosshair_match_test rs64_lights_test style_check
-    COMMENT "Running the unit tests")
-
-# Standalone unit test for the mode-change blanking gate.
-add_executable(transition_gate_test EXCLUDE_FROM_ALL
-    ${CMAKE_SOURCE_DIR}/tests/transition_gate_test.cpp
-)
-set_target_properties(transition_gate_test PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON)
-
 if (MSVC)
-    foreach(t touch_input_test video_config_test nav_target_test lockstep_core_test host_api_test transition_gate_test cable_alias_test camera_shots_test mod_levels_test crosshair_match_test rs64_lights_test style_check)
+    foreach(t touch_input_test video_config_test)
         target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
     endforeach()
 endif()
@@ -505,7 +605,7 @@ if (WIN32)
     if (DEFINED ENV{SDL2_VERSION})
         set(SDL2_VERSION $ENV{SDL2_VERSION})
     else()
-        set(SDL2_VERSION "2.30.3")
+        set(SDL2_VERSION "2.32.10")
     endif()
     FetchContent_Declare(sdl2
         URL https://github.com/libsdl-org/SDL/releases/download/release-${SDL2_VERSION}/SDL2-devel-${SDL2_VERSION}-VC.zip
@@ -531,7 +631,7 @@ if (WIN32)
         LINK_FLAGS_RELEASE        "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup"
         LINK_FLAGS_RELWITHDEBINFO "/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup"
     )
-    target_link_libraries(RogueSquadron64Recomp PRIVATE SDL2 Winmm.lib)
+    target_link_libraries(RogueSquadron64Recomp PRIVATE SDL2 Winmm.lib ws2_32)
     # SDL_MAIN_HANDLED with our own main(); SDL2main would demand an SDL_main we don't define.
     target_link_options(RogueSquadron64Recomp PRIVATE /NODEFAULTLIB:SDL2main.lib)
 elseif (ANDROID)
@@ -571,22 +671,32 @@ endif()
 if (WIN32)
     set(RS64_DIST_DIR "${CMAKE_BINARY_DIR}/dist")
 endif()
-# Native mods the game's CMake builds, one folder per config; stage_mods.cmake stages a listed mod from here before mods/.
-set(RS64_BUILT_MODS_DIR "${CMAKE_BINARY_DIR}/built_mods" CACHE PATH "Where native mods' finished folders go (Android's Gradle build points it at its own build dir to bundle them)")
 add_subdirectory(${CMAKE_SOURCE_DIR}/mods/multiplayer-native ${CMAKE_BINARY_DIR}/multiplayer-native EXCLUDE_FROM_ALL)
-add_dependencies(RogueSquadron64Recomp multiplayer_native)
+# The browser build links native mods statically instead (their CMake adds them to the game).
+if (NOT EMSCRIPTEN)
+    add_dependencies(RogueSquadron64Recomp multiplayer_native)
+endif()
+# The co-op relay server (rs64_relay, built on request); after multiplayer-native so it reuses ENet6.
+add_subdirectory(${CMAKE_SOURCE_DIR}/relay-server ${CMAKE_BINARY_DIR}/relay-server)
+# After multiplayer-native, so the tests reuse its ENet6 and miniupnpc targets.
+add_subdirectory(${CMAKE_SOURCE_DIR}/tests ${CMAKE_BINARY_DIR}/tests)
 # The steam-relay mod builds only against a local Steamworks SDK (headers only; never committed). Without one, mods/platforms.json's steam-relay entry is skipped with a warning.
 set(STEAMWORKS_SDK_DIR "${CMAKE_SOURCE_DIR}/lib/steamworks/sdk" CACHE PATH "Steamworks SDK folder (holds public/steam/steam_api_flat.h)")
-if (NOT ANDROID AND EXISTS "${STEAMWORKS_SDK_DIR}/public/steam/steam_api_flat.h")
+if (NOT ANDROID AND NOT EMSCRIPTEN AND EXISTS "${STEAMWORKS_SDK_DIR}/public/steam/steam_api_flat.h")
     add_subdirectory(${CMAKE_SOURCE_DIR}/mods/steam-relay ${CMAKE_BINARY_DIR}/steam-relay EXCLUDE_FROM_ALL)
     add_dependencies(RogueSquadron64Recomp steam_relay)
-elseif (NOT ANDROID)
+elseif (NOT ANDROID AND NOT EMSCRIPTEN)
     message(STATUS "steam-relay mod not built: no Steamworks SDK at ${STEAMWORKS_SDK_DIR}")
+endif()
+# The retroachievements mod (every platform but the browser, which can't load native mods).
+if (NOT EMSCRIPTEN)
+    add_subdirectory(${CMAKE_SOURCE_DIR}/mods/retroachievements ${CMAKE_BINARY_DIR}/retroachievements EXCLUDE_FROM_ALL)
+    add_dependencies(RogueSquadron64Recomp retroachievements)
 endif()
 
 # Stage the desktop mods listed in mods/platforms.json next to the exe. The user's own mod folders there are left alone.
 # Native mods built by this CMake (multiplayer-native) are staged from build/built_mods/<Config>; a relink restages here, a rebuild of the library alone restages from its own POST_BUILD.
-if (NOT ANDROID)
+if (NOT ANDROID AND NOT EMSCRIPTEN)
 add_custom_command(TARGET RogueSquadron64Recomp POST_BUILD
     COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/mods -DDST=$<TARGET_FILE_DIR:RogueSquadron64Recomp>/mods -DPLATFORM=desktop
         -DBUILT=${RS64_BUILT_MODS_DIR}/$<CONFIG>
@@ -615,7 +725,7 @@ if (WIN32)
             "$<TARGET_FILE_DIR:RogueSquadron64Recomp>/dxil.dll"
             "$<TARGET_FILE_DIR:RogueSquadron64Recomp>/dxcompiler.dll"
             "${RS64_DIST_DIR}"
-        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/mods -DDST=$<IF:$<CONFIG:Release>,${RS64_DIST_DIR}/mods,> -DPLATFORM=desktop
+        COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_SOURCE_DIR}/mods -DDST=$<IF:$<CONFIG:Release>,${RS64_DIST_DIR}/mods,> -DPLATFORM=desktop -DCLEAN=ON
             -DBUILT=${RS64_BUILT_MODS_DIR}/$<CONFIG>
             -P "${CMAKE_SOURCE_DIR}/tools/mods/stage_mods.cmake"
         COMMENT "Assembling clean Release folder in ${RS64_DIST_DIR} (Release only)"

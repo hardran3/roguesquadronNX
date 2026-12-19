@@ -2,6 +2,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
 #include <map>
 #include <string>
@@ -23,9 +24,29 @@ struct SessionHeader {
     uint32_t naboo = 0;
     uint32_t secondary = 0;
     uint32_t cruise_bits = 0;
+
+    // Widescreen and DRAW DISTANCE (percent) at record time: both change the object culls. draw_pct 0 = not recorded (older files).
+    uint32_t widescreen = 0;
+    uint32_t draw_pct = 0;
+
+    // Mission logic rate at record time (rs64_logic_hz). 0 = 30 (older files). Above 30 each frame line carries its real dt.
+    uint32_t hz = 0;
+
+    // 1: recorded with the gameplay widenings of normal play (unit active range, widescreen view tests); 0 = stock (older files).
+    uint32_t live = 0;
+
+    // 1: Skip Any Cutscene was on, so the recorded A, B and START presses skipped scenes; 0 = off (older files).
+    uint32_t skip_any = 0;
+
+    // The SELECT GAME pilot slot (0x80130B44), part of the settings hash; 0 in files that predate it, the slot replays use.
+    uint32_t slot = 0;
+
     // gMissionState 0x80130B10..0x80130B3F before initMission: rank and per-level progress carried from the pilot.
     std::array<uint8_t, 0x30> pilot = {};
     std::string build;
+
+    // The mod ship (ships.json id) flown as craft, empty for a stock craft: replays show its model.
+    std::string ship;
 };
 
 std::string format_header(const SessionHeader& h);
@@ -40,32 +61,29 @@ struct FrameInput {
     uint32_t frame = 0;
     uint8_t pad[6] = {};
     uint8_t throttle = 0xFF;
+
+    // The AT-ST head aim (CHICKEN) in 1/127 steps of the -1..1 range; written only while something aims the head.
+    bool head = false;
+    int8_t head_x = 0;
+    int8_t head_y = 0;
+
+    // The frame's game-time step in a high-rate recording (written as " t<float bits hex>"); 0 = the fixed 1/hz step.
+    float dt = 0.0f;
 };
 
 std::string format_frame(const FrameInput& f);
 bool parse_frame(const char* line, FrameInput* out);
 
 // "S <frame> <0|1>": the audio thread's answer to isSongHandleActive in tickSongFadeTimer on that frame (a sim input).
-std::string format_song_event(uint32_t frame, bool active);
-bool parse_song_event(const char* line, uint32_t* frame, bool* active);
+// "P <frame> <0|1>": the same for the speech-idle check that gates the mission-end responders (requestSpeechResponseMode1/2).
+std::string format_song_event(uint32_t frame, bool active, char kind = 'S');
+// Without kind, only "S" lines parse.
+bool parse_song_event(const char* line, uint32_t* frame, bool* active, char* kind = nullptr);
 
 // ROGUESQ_LS_SEED text (decimal or 0x hex) to a seed; 0 for null, junk or zero (the caller keeps its default).
 uint32_t parse_seed(const char* s);
-// ROGUESQ_LS_INPUT_DELAY clamped to 1..60 frames.
-int clamp_delay(long frames);
-
 uint8_t quantize_throttle(float p);
 float dequantize_throttle(uint8_t q);
-
-class DelayLine {
-public:
-    explicit DelayLine(int frames);
-    void push_pop(uint8_t pad[6]);
-private:
-    std::vector<uint8_t> ring_;
-    size_t idx_ = 0;
-    size_t frames_ = 0;
-};
 
 constexpr size_t kRdramSize = 0x800000;
 
@@ -108,9 +126,52 @@ std::string format_hash_line(uint32_t frame, const FrameHash& h);
 // One line per byte region ("<name> <hex>"), for diffing two runs at a divergent frame.
 std::string dump_regions(const uint8_t* rdram);
 
-// A recording: its header, frames and song events. False, with a log line, when the file can't be read or its header is bad.
-bool load_replay(const char* path, SessionHeader* h, std::vector<FrameInput>* frames, std::map<uint32_t, std::vector<uint8_t>>* song);
+// The file for mission attempt n of one recording session: the path itself for 1, else "<stem>_try<n>.rec".
+std::string attempt_path(const std::string& path, int n);
+
+// A recording: its header, frames, song events and (when speech is given) speech-idle events. False, with a log line, when the file can't be read or its header is bad.
+bool load_replay(const char* path, SessionHeader* h, std::vector<FrameInput>* frames, std::map<uint32_t, std::vector<uint8_t>>* song, std::map<uint32_t, std::vector<uint8_t>>* speech = nullptr);
 // An attract demo is playing (gGameSettings flags 0x80130B50 & 0x60).
 bool demo_active(const uint8_t* rdram);
+
+// A ROGUESQ_PAUSE_AT target: hold once `clock` reaches `frame`.
+struct PauseTarget { std::string clock; uint32_t frame = 0; bool done = false; };
+
+// "clock[:frame],..." (spaces around commas ignored, no frame = 0).
+inline std::vector<PauseTarget> parse_pause_targets(const std::string& spec)
+{
+
+    std::vector<PauseTarget> out;
+
+    for (size_t at = 0; at <= spec.size();)
+    {
+        size_t end = spec.find(',', at);
+
+        if (end == std::string::npos) end = spec.size();
+
+        std::string item = spec.substr(at, end - at);
+
+        item.erase(0, item.find_first_not_of(' '));
+        item.erase(item.find_last_not_of(' ') + 1);
+
+        const size_t colon = item.rfind(':');
+
+        if (!item.empty()) out.push_back({ item.substr(0, colon), colon == std::string::npos ? 0u : (uint32_t)std::strtoul(item.c_str() + colon + 1, nullptr, 10) });
+
+        at = end + 1;
+    }
+
+    return out;
+}
+
+// A target names its clock or, at a dot, any of its sub-states (menu covers menu.options).
+// "ls" is the in-game clock's old name.
+inline bool pause_clock_matches(const std::string& target, const std::string& clock)
+{
+
+    if (target == "ls") return clock == "ingame";
+
+    return clock == target || (clock.size() > target.size() && clock.compare(0, target.size(), target) == 0 && clock[target.size()] == '.');
+}
 
 }

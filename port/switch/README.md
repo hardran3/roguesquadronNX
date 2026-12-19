@@ -15,7 +15,7 @@ Trinalord777.
 
 ## Status
 
-Version 1.0.1. On a V1 Switch with Atmosphère the game boots and plays with music, sound effects and voices.
+Version 1.0.5. On a V1 Switch with Atmosphère the game boots and plays with music, sound effects and voices.
 The first mission holds the game's full 30 fps in handheld at the stock 1020 MHz CPU clock; later missions have been
 played with the CPU overclocked and not yet measured at stock.
 
@@ -50,7 +50,7 @@ Open an issue with the console model, Atmosphère version, where in the game it 
 Needs devkitA64 with `switch-sdl2` (deko3d comes from libnx), the Switch-patched `lib/rt64` (with the generated
 `src/shaders/deko3d/` shaders) and `lib/uam`, plus the inputs the PC build generates from your ROM:
 
-1. Decomp ELF: `python3 tools/make_elf_from_syms.py` (with `../rogue_squadron64` and its `rogue_squadron.z64`).
+1. Decomp ELF: `python3 tools/re/make_elf_from_syms.py` (with `../rogue_squadron64` and its `rogue_squadron.z64`).
 2. `N64Recomp rogue_squadron.toml`, then `RSPRecomp` on both `rsp/*.toml`.
 3. `python3 switch/tools/rs_ucode_fixup.py build/factor5_ucode/*.c` (same edits as `tools/fixup_factor5_ucode.cpp`).
 4. `python3 switch/tools/rs_gen_state_table.py tools/state/state_model.toml src/game/state_table.inl`.

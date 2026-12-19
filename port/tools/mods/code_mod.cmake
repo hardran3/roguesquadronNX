@@ -10,9 +10,19 @@ if (CMAKE_HOST_WIN32)
 else()
     set(RS64_MOD_TOOL_DEFAULT "${CMAKE_CURRENT_LIST_DIR}/../../build/RecompModTool")
 endif()
-set(MIPS_TOOLCHAIN_DIR "E:/mips-toolchain" CACHE PATH "MIPS GCC toolchain root")
-set(MIPS_GCC "${MIPS_TOOLCHAIN_DIR}/bin/mips64-elf-gcc${RS64_HOST_EXE_SUFFIX}" CACHE FILEPATH "MIPS C compiler")
-set(MIPS_LD  "${MIPS_TOOLCHAIN_DIR}/bin/mips64-elf-ld${RS64_HOST_EXE_SUFFIX}" CACHE FILEPATH "MIPS linker")
+set(MIPS_TOOLCHAIN_DIR "$ENV{MIPS_TOOLCHAIN_DIR}" CACHE PATH "MIPS GCC toolchain root (default: the MIPS_TOOLCHAIN_DIR environment variable)")
+if (NOT MIPS_TOOLCHAIN_DIR)
+    set(MIPS_TOOLCHAIN_DIR "$ENV{MIPS_TOOLCHAIN_DIR}")
+endif()
+
+# Without a toolchain folder, use whichever MIPS GCC is on PATH (Ubuntu: gcc-mips-linux-gnu binutils-mips-linux-gnu).
+if (NOT EXISTS "${MIPS_TOOLCHAIN_DIR}/bin/mips64-elf-gcc${RS64_HOST_EXE_SUFFIX}")
+    find_program(MIPS_GCC NAMES mips64-elf-gcc mips-linux-gnu-gcc DOC "MIPS C compiler")
+    find_program(MIPS_LD NAMES mips64-elf-ld mips-linux-gnu-ld DOC "MIPS linker")
+else()
+    set(MIPS_GCC "${MIPS_TOOLCHAIN_DIR}/bin/mips64-elf-gcc${RS64_HOST_EXE_SUFFIX}" CACHE FILEPATH "MIPS C compiler")
+    set(MIPS_LD  "${MIPS_TOOLCHAIN_DIR}/bin/mips64-elf-ld${RS64_HOST_EXE_SUFFIX}" CACHE FILEPATH "MIPS linker")
+endif()
 set(RECOMP_MOD_TOOL "${RS64_MOD_TOOL_DEFAULT}" CACHE FILEPATH "RecompModTool executable")
 set(RS64_MOD_SDK_DIR "${CMAKE_CURRENT_LIST_DIR}/../../syms/include")
 set(RS64_GAME_ROM "${CMAKE_CURRENT_LIST_DIR}/../../build/Debug/rogue_squadron.z64" CACHE FILEPATH "The game ROM (big-endian .z64), if present: instruction patches are checked against it at build time")
@@ -20,6 +30,10 @@ set(RS64_GAME_ROM "${CMAKE_CURRENT_LIST_DIR}/../../build/Debug/rogue_squadron.z6
 set(RS64_MIPS_CFLAGS
     -mips2 -mabi=32 -O2 -G0 -mno-abicalls -fomit-frame-pointer -fno-builtin -fno-optimize-sibling-calls -fno-stack-protector
     -nostdinc -I "${RS64_MOD_SDK_DIR}" -Wall -Wextra -Wno-unused-parameter)
+# Clang (named mips-linux-gnu-clang, used where no MIPS GCC is packaged such as arm64 Ubuntu) defaults to PIC and odd single-float registers.
+if (MIPS_GCC MATCHES "clang")
+    list(APPEND RS64_MIPS_CFLAGS -fno-pic -mno-odd-spreg)
+endif()
 
 function(add_code_mod NRM_NAME)
     set(MOD_DIR "${CMAKE_CURRENT_SOURCE_DIR}")

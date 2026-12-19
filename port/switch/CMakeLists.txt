@@ -87,16 +87,48 @@ file(CONFIGURE OUTPUT "${CMAKE_BINARY_DIR}/generated/rs64_shader_combos.inl"
     CONTENT "R\"RS64(@RS64_SHADER_COMBOS@)RS64\"\n" @ONLY)
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RS64_SHADER_COMBOS_FILE}")
 
-# The game's own host code from src/: hooks, overlays, patches, audio, mod host API and lockstep (the input replay
-# and hash checks the hooks consult). The PC frontend (src/main, src/input) is replaced by the Switch files below;
-# the RT64 renderer context is shared with the PC build.
-file(GLOB RS64_GAME_SOURCES ${ROOT}/src/game/*.cpp ${ROOT}/src/host_api/*.cpp ${ROOT}/src/lockstep/*.cpp)
+# Assets upstream embeds with file_to_c: generated here as C arrays (default light presets,
+# MODS page image model) into the build's generated include folder.
+file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/generated)
+function(rs64_embed_asset INPUT SYMBOL TYPE HEADER)
+    file(READ "${INPUT}" _hex HEX)
+    string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," _bytes "${_hex}")
+    string(REGEX REPLACE ",$" "" _bytes "${_bytes}")
+    set(_c "${CMAKE_BINARY_DIR}/generated/${HEADER}.c")
+    set(_h "${CMAKE_BINARY_DIR}/generated/${HEADER}.h")
+    file(WRITE "${_c}" "const ${TYPE} ${SYMBOL}[] = { ${_bytes} };\nconst unsigned long ${SYMBOL}_size = sizeof(${SYMBOL});\n")
+    file(WRITE "${_h}" "#pragma once\n#include <stddef.h>\n#ifdef __cplusplus\nextern \"C\" {\n#endif\nextern const ${TYPE} ${SYMBOL}[];\nextern const unsigned long ${SYMBOL}_size;\n#ifdef __cplusplus\n}\n#endif\n")
+    set(RS64_GENERATED_ASSETS ${RS64_GENERATED_ASSETS} ${_c} PARENT_SCOPE)
+endfunction()
+rs64_embed_asset(${ROOT}/src/video/default_lights.json rs64_default_lights char default_lights)
+rs64_embed_asset(${ROOT}/src/game/menus/mod_image/mod_image_HOB.bps rs64_mod_image_HOB_bps "unsigned char" rs64_mod_image_HOB_bps)
+rs64_embed_asset(${ROOT}/src/game/menus/mod_image/mod_image_HMT rs64_mod_image_HMT "unsigned char" rs64_mod_image_HMT)
+
+# The game's own host code from src/: hooks, overlays, patches, audio, mod host API, menus, language
+# and lockstep (the input replay and hash checks the hooks consult). The PC frontend (src/main) is
+# replaced by the Switch files below; the RT64 renderer context is shared with the PC build.
+file(GLOB RS64_GAME_SOURCES
+    ${ROOT}/src/game/*.cpp
+    ${ROOT}/src/game/menus/*.cpp
+    ${ROOT}/src/game/lang/*.cpp
+    ${ROOT}/src/game/mod_content/*.cpp
+    ${ROOT}/src/host_api/*.cpp
+    ${ROOT}/src/lockstep/*.cpp
+)
 add_executable(rs64recomp
     ${RS64_GAME_SOURCES}
+    ${RS64_GENERATED_ASSETS}
     ${ROOT}/src/audio/audio.cpp
     ${ROOT}/src/video/rt64_render_context.cpp
     ${ROOT}/src/video/video_config.cpp
+    ${ROOT}/src/video/render_diag.cpp
+    ${ROOT}/src/video/hdr_display.cpp
+    ${ROOT}/src/input/input_bindings.cpp
+    ${ROOT}/src/input/input_host.cpp
+    ${ROOT}/src/input/rumble.cpp
     ${ROOT}/src/input/touch_config.cpp
+    ${ROOT}/src/input/touch_input.cpp
+    ${ROOT}/src/input/touch_menu.cpp
     ${UCODE_SOURCES}
     rs64_stubs.cpp
     frontend_switch.cpp
@@ -131,7 +163,7 @@ target_include_directories(rs64recomp PRIVATE
     $ENV{DEVKITPRO}/portlibs/switch/include
     $ENV{DEVKITPRO}/portlibs/switch/include/SDL2
 )
-target_compile_definitions(rs64recomp PRIVATE RS64_VERSION_STRING="1.0.1-switch" HLSL_CPU FFX_GCC)
+target_compile_definitions(rs64recomp PRIVATE RS64_VERSION_STRING="1.0.5-switch" HLSL_CPU FFX_GCC)
 # OBJECT objects link like the game's own sources, so the func_map binds to the patch bodies (as on PC).
 target_sources(rs64recomp PRIVATE $<TARGET_OBJECTS:PatchesLib>)
 target_compile_options(rs64recomp PRIVATE -fno-strict-aliasing -fms-extensions)
@@ -155,7 +187,7 @@ nx_generate_nacp(
     OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/rs64recomp.nacp
     NAME "Rogue Squadron 64 Recompiled"
     AUTHOR "RS64Recomp team, Switch layer from DK64Recomp-NX"
-    VERSION "1.0.1"
+    VERSION "1.0.5"
 )
 nx_create_nro(rs64recomp_nro
     TARGET rs64recomp

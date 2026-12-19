@@ -2,6 +2,7 @@
 #pragma once
 #include "rs64/host_api.h"
 #include "recomp.h"
+#include <cstddef>
 #include <cstdint>
 #include <initializer_list>
 
@@ -31,7 +32,13 @@ inline void text_input(bool on) { api()->text_input(on ? 1 : 0); }
 inline int screen_keyboard_shown() { return api()->screen_keyboard_shown(); }
 inline bool any_key_held() { return api()->any_key_held() != 0; }
 inline const char* base_path() { return api()->base_path(); }
+// A v8 host's clipboard; an older host's table has no entry for it, so the copy does nothing there.
+inline void set_clipboard(const char* s) { if (api()->size > offsetof(rs64_host_api, set_clipboard)) api()->set_clipboard(s); }
+// Game time per mission frame; 1/30 on a host older than v8 (which only runs 30 logic frames a second).
+inline float frame_seconds() { return api()->size > offsetof(rs64_host_api, frame_seconds) ? api()->frame_seconds() : 1.0f / 30.0f; }
 inline void log(const char* line) { api()->log(line); }
+inline const char* gameplay_mods() { return api()->size > offsetof(rs64_host_api, gameplay_mods) ? api()->gameplay_mods() : ""; }
+inline void banner(const char* text, float seconds) { if (api()->size > offsetof(rs64_host_api, banner)) api()->banner(text, nullptr, seconds); }
 inline const void* service(const char* name) { return api()->get_service(name); }
 
 inline void set_flag(const char* name, int value) { api()->set_flag(name, value); }
@@ -43,5 +50,4 @@ inline int add_action(const char* name, rs64_action_fn fn, void* user = nullptr)
 inline int add_condition(const char* name, rs64_condition_fn fn, void* user = nullptr) { return api()->add_condition(name, fn, user); }
 inline int add_key_handler(rs64_key_fn fn, void* user = nullptr) { return api()->add_key_handler(fn, user); }
 inline int add_quit_handler(rs64_event_fn fn, void* user = nullptr) { return api()->add_quit_handler(fn, user); }
-
 }

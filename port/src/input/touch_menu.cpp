@@ -1,4 +1,7 @@
 #include "input/touch_menu.h"
+#include "rs64_toml_hooks.h"
+#include "game/menus/menu_config.h"
+#include "game/menus/menu_layout.h"
 
 #include <algorithm>
 #include <cmath>
@@ -12,9 +15,11 @@ namespace rs64::touch {
         constexpr uint32_t kPauseWord = 0x8010CA20u - 0x80000000u;
         constexpr uint32_t kSettingsFlags = 0x80130B50u - 0x80000000u;
         constexpr uint32_t kVolumes = 0x80130B60u - 0x80000000u;   // music, sfx, speech (u8, 0..128)
-        constexpr uint8_t kMenuSoundSettings = 6;
         constexpr uint8_t kMenuAccount = 1;
         constexpr uint8_t kMenuMediaHub = 10;
+        constexpr uint8_t kFirstModPage = 13;
+        constexpr uint32_t kFontTable = 0x8009FC10u - 0x80000000u;
+        constexpr uint32_t kMenuFont = 5;
 
         // Mod page text line (menu_config.cpp SUBTYPE_LABEL): drawn and marked active, but the cursor skips it.
         constexpr uint8_t kSubtypeLabel = 13;
@@ -25,6 +30,17 @@ namespace rs64::touch {
         // PauseMenuStuff arrays by current_menu: root, game settings, audio settings, abort confirm.
         constexpr uint32_t kPauseArrays[4] = { 0x80109DD4u, 0x80109E24u, 0x80109E68u, 0x80109EECu };
 
+        // The array the game reads for a pause page: the port's rebuilt one for the root, GAME SETTINGS and the pages mods add (4+, Display Settings among
+        // them; menu_config.cpp), else the game's own for pages 0-3; 0 when there is none.
+        uint32_t pause_records(const uint8_t* r, int menu)
+        {
+
+            const uint32_t native = (menu >= 0 && menu < 4) ? kPauseArrays[menu] : 0u;
+            const uint32_t a = (menu >= 0 && menu <= 0xFF) ? rs64_pause_array_for(const_cast<uint8_t*>(r), (unsigned)menu, native) : 0u;
+
+            return (a >= 0x80000000u) ? a - 0x80000000u : 0u;
+        }
+
         // The mission's presented image is narrower than the front end's (measured 1290x923 vs 1335x923 on the S24+).
         constexpr float kMissionBoxAspect = 1.3976f;
 
@@ -34,7 +50,14 @@ namespace rs64::touch {
         constexpr uint8_t kTypeSaveSlot = 3;
         constexpr uint32_t kRamSize = 0x800000u;
         constexpr uint32_t kModHeap = 0x81000000u;
+        // librecomp's mem_size (the RDRAM buffer): 64 MB in the browser build.
+
+#if defined(__EMSCRIPTEN__)
+        constexpr uint32_t kLabelMemSize = 0x04000000u;
+#else
         constexpr uint32_t kLabelMemSize = 0x20000000u;
+#endif
+
 
         uint8_t rb(const uint8_t* r, uint32_t off) {
             return r[off ^ 3];
@@ -64,6 +87,55 @@ namespace rs64::touch {
         bool in_label_mem(uint32_t p)
         {
             return in_ram(p) || (p >= kModHeap && p < 0x80000000u + kLabelMemSize);
+        }
+
+        // Any kseg0 address: RDRAM, the host RAM above it (the fonts move there with a language mod) and the mod heap.
+        bool in_kseg0(uint32_t p) {
+            return p >= 0x80000000u && p < 0x80000000u + kLabelMemSize;
+        }
+
+        // Menu entry i's drawn text in game x units: its text element (font group 5 slot i, from the table at 0x8009FC10) puts each glyph at
+        // element x + scale * glyph x, so it spans the first glyph to the last plus one advance. False when the element can't be read.
+        bool entry_extent(const uint8_t* r, int i, float* x0, float* x1)
+        {
+
+            const uint32_t rec = rw(r, kFontTable + kMenuFont * 4);
+
+            if (!in_kseg0(rec))
+            {
+                return false;
+            }
+
+            const uint32_t elem = rw(r, rec - 0x80000000u + 0x34 + 4 * i);
+
+            if (!in_kseg0(elem))
+            {
+                return false;
+            }
+
+            const uint32_t e = elem - 0x80000000u;
+            const int n = rh(r, e + 8);
+            const uint32_t xy = rw(r, e + 0x10);
+            float ex, scale;
+            uint32_t bits = rw(r, e + 0x18);
+
+            std::memcpy(&ex, &bits, 4);
+            bits = rw(r, e + 0x24);
+            std::memcpy(&scale, &bits, 4);
+
+            if (n < 1 || n > 255 || !in_kseg0(xy) || !(scale > 0.1f && scale < 4.0f) || !std::isfinite(ex))
+            {
+                return false;
+            }
+
+            const float first = (float)(int16_t)rh(r, xy - 0x80000000u);
+            const float last = (float)(int16_t)rh(r, xy - 0x80000000u + 4 * (n - 1));
+            const float advance = n > 1 ? (last - first) / (float)(n - 1) : g_menu_layout.glyph_w / g_menu_layout.x_scale;
+
+            *x0 = ex + first * scale;
+            *x1 = ex + (last + advance) * scale;
+
+            return *x1 > *x0;
         }
 
         bool str_len(const uint8_t* r, uint32_t p, int* len) {
@@ -102,9 +174,14 @@ namespace rs64::touch {
             *ny = ((h - box_h) / 2.0f + py / 240.0f * box_h) / h;
         }
 
-        // The media hub (menu id 10) and its pages show the image filled to the window width; the menu tree fits it.
-        bool fill_screen(const uint8_t* r) {
-            return rb(r, kGcmd + 0x04) >= kMenuMediaHub;
+        // The media hub (menu id 10) and its pages show the image filled to the window width; the menu tree fits it, and so do mod pages
+        // (ids from 13, FIRST_PAGE_ID in menu_config.cpp).
+        bool fill_screen(const uint8_t* r)
+        {
+
+            const uint8_t id = rb(r, kGcmd + 0x04);
+
+            return id >= kMenuMediaHub && id < kFirstModPage;
         }
 
         void to_window(float px, float py, float w, float h, float* nx, float* ny, bool fill = false)
@@ -128,20 +205,20 @@ namespace rs64::touch {
             return paused ? Context::PauseMenu : Context::Flight;
         }
 
-        if (overlay != 1)
+        const std::string s = id ? id : "";
+
+        if (overlay != 1 || s == "attribution")
         {
             return Context::Cutscene;
         }
-
-        const std::string s = id ? id : "";
 
         if (s == "menu.passcodes") {
             return Context::Wheel;
         }
 
-        if (s == "menu" || s == "menu.main" || s == "menu.account" || s == "menu.options" || s == "menu.game_settings" ||
+        if (s == "menu" || s == "menu.main" || s == "menu.options" || s == "menu.game_settings" ||
             s == "menu.sound_settings" || s == "menu.controller_settings" || s == "menu.biographies" || s == "menu.elite_rogues" ||
-            s == "menu.media")
+            s == "menu.showroom")
         {
             return Context::ListMenu;
         }
@@ -174,7 +251,7 @@ namespace rs64::touch {
         const uint32_t ptr = rw(r, kGcmd);
         const uint8_t count = rb(r, kGcmd + 0x95);
 
-        if (!in_label_mem(ptr) || count < 1 || count > 8 || w <= 0.0f || h <= 0.0f)
+        if (!in_label_mem(ptr) || count < 1 || count > rs64::menu::kMenuRows || w <= 0.0f || h <= 0.0f)
         {
             return false;
         }
@@ -192,35 +269,53 @@ namespace rs64::touch {
         {
             int len = 0;
 
-            if (!str_len(r, rw(r, kGcmd + 0x08 + 4 * i), &len))
+            if (!str_len(r, rw(r, kGcmd + rs64::menu::kRowLabel + 4 * i), &len))
             {
                 return false;
             }
 
-            if (len == 0 || !(snap->active & (1u << i)) || rb(r, kGcmd + 0x28 + i) == kSubtypeLabel)
+            if (len == 0 || !(snap->active & (1u << i)) || rb(r, kGcmd + rs64::menu::kRowType + i) == kSubtypeLabel)
             {
                 continue;
             }
 
             float scale;
-            const uint32_t bits = rw(r, kGcmd + 0x54 + 4 * i);
+            const uint32_t bits = rw(r, kGcmd + rs64::menu::kRowScale + 4 * i);
             std::memcpy(&scale, &bits, 4);
 
             if (!(scale > 0.1f && scale < 4.0f)) {
                 scale = 1.0f;
             }
 
-            const float xo = (int16_t)rh(r, kGcmd + 0x30 + 4 * i);
-            const float yo = (int16_t)rh(r, kGcmd + 0x32 + 4 * i);
+            const float xo = (int16_t)rh(r, kGcmd + rs64::menu::kRowPos + 4 * i);
+            const float yo = (int16_t)rh(r, kGcmd + rs64::menu::kRowPos + 2 + 4 * i);
             const float half_w = len * L.glyph_w * scale / 2.0f;
             const float th = L.line_h * scale;
             const float pad = th * 0.2f;
             const float game_y = (float)(int16_t)(list_base + 36 * i - 18 * count) + yo;
             const float cx = L.center_x + xo * L.x_scale;
             const float ty = L.y_origin + game_y * L.y_scale;
+            float left = cx - half_w, right = cx + half_w, ex0, ex1;
+
+            // The text as drawn when its element is readable (tab stops, scale, slide-in); the label's length otherwise.
+            if (entry_extent(r, i, &ex0, &ex1))
+            {
+                left = L.center_x + ex0 * L.x_scale;
+                right = L.center_x + ex1 * L.x_scale;
+            }
+
+            int field_x = 0;
+
+            // A text field is its whole box, typed in or empty.
+            if (const int field_w = rs64_menu_input_box(i, &field_x); field_w > 0)
+            {
+                left = L.center_x + (field_x - field_w / 2.0f) * L.x_scale;
+                right = L.center_x + (field_x + field_w / 2.0f) * L.x_scale;
+            }
+
             Box b{ i, 0, 0, 0, 0 };
-            to_window(cx - half_w, ty - pad, w, h, &b.x0, &b.y0, fill);
-            to_window(cx + half_w, ty + th + pad, w, h, &b.x1, &b.y1, fill);
+            to_window(left, ty - pad, w, h, &b.x0, &b.y0, fill);
+            to_window(right, ty + th + pad, w, h, &b.x1, &b.y1, fill);
             boxes->push_back(b);
         }
 
@@ -366,7 +461,7 @@ namespace rs64::touch {
             return AccountScreen::Craft;
         }
 
-        if (screen == 2 && rb(r, kGcmd + 0x04) == kMenuAccount && rb(r, kGcmd + 0x28) == kTypeSaveSlot)
+        if (screen == 2 && rb(r, kGcmd + 0x04) == kMenuAccount && rb(r, kGcmd + rs64::menu::kRowType) == kTypeSaveSlot)
         {
             return AccountScreen::SelectGame;
         }
@@ -380,12 +475,13 @@ namespace rs64::touch {
         const uint32_t ptr = rw(r, kGcmd);
         const uint8_t count = rb(r, kGcmd + 0x95);
 
-        if (!in_ram(ptr) || rb(r, kGcmd + 0x04) != kMenuSoundSettings || entry < 0 || entry >= count || count > 8)
+        // Mod pages (DRAW DISTANCE) reuse the volume bar entry type, so any menu can hold one.
+        if (!in_label_mem(ptr) || entry < 0 || entry >= count || count > rs64::menu::kMenuRows)
         {
             return false;
         }
 
-        const uint8_t sub = rb(r, kGcmd + 0x28 + entry);
+        const uint8_t sub = rb(r, kGcmd + rs64::menu::kRowType + entry);
 
         if (sub < 21 || sub > 23)
         {
@@ -394,7 +490,7 @@ namespace rs64::touch {
 
         // Bar sprite: 128 game units wide centered on x 0 (320x240: 120..200), y = entry_y + 7, about 9 units tall.
         const int list_base = (int16_t)rh(r, kGcmd + 0x96);
-        const float entry_y = (float)(int16_t)(list_base + 36 * entry - 18 * count) + (int16_t)rh(r, kGcmd + 0x32 + 4 * entry);
+        const float entry_y = (float)(int16_t)(list_base + 36 * entry - 18 * count) + (int16_t)rh(r, kGcmd + rs64::menu::kRowPos + 2 + 4 * entry);
         const float top = g_menu_layout.y_origin + (entry_y + 7.0f) * g_menu_layout.y_scale;
         bar->channel = sub - 21;
         to_window(120.0f, top - 12.0f, w, h, &bar->x0, &bar->y0);
@@ -454,25 +550,25 @@ namespace rs64::touch {
 
         const uint32_t hh = hud - 0x80000000u;
         const uint8_t menu = rb(r, hh + 0xD6A);
+        const uint32_t recs = pause_records(r, menu);
 
-        if (rb(r, hh + 0x258) != 3 || menu > 3)
+        if (rb(r, hh + 0x258) != 3 || recs == 0)
         {
             return false;
         }
 
         // Drawn elements are chained from element 0; the last links outside the array.
         const uint32_t first = hud + 0x264;
-        const uint32_t end = first + 16u * 0x30u;
+        const uint32_t end = first + (uint32_t)rs64::menu::kPauseMaxLines * 0x30u;
         int drawn = 0;
 
-        for (uint32_t e = first; drawn < 16 && e >= first && e < end; e = rw(r, e - 0x80000000u))
+        for (uint32_t e = first; drawn < rs64::menu::kPauseMaxLines && e >= first && e < end; e = rw(r, e - 0x80000000u))
         {
             ++drawn;
         }
 
         // Records: every non-terminator record takes the next element except spacers (0x1000). The root menu can hide
         // objective lines (0x0010) without taking an element, so skip that many objective records first.
-        const uint32_t recs = kPauseArrays[menu] - 0x80000000u;
         int non_spacer = 0;
 
         for (int i = 0; i < 64; ++i) {
@@ -687,7 +783,7 @@ namespace rs64::touch {
         const uint32_t hh = hud - 0x80000000u;
         const uint8_t menu = rb(r, hh + 0xD6A);
 
-        return (rb(r, hh + 0x258) == 3 && menu <= 3) ? menu : -1;
+        return (rb(r, hh + 0x258) == 3 && pause_records(r, menu) != 0) ? menu : -1;
     }
 
     int pause_entry(const uint8_t* r) {
@@ -699,12 +795,12 @@ namespace rs64::touch {
 
     int pause_find_entry(const uint8_t* r, int menu, uint16_t next) {
 
-        if (menu < 0 || menu > 3)
+        if (pause_records(r, menu) == 0)
         {
             return -1;
         }
 
-        const uint32_t recs = kPauseArrays[menu] - 0x80000000u;
+        const uint32_t recs = pause_records(r, menu);
         int k = 0;
 
         for (int i = 0; i < 64; ++i) {
@@ -715,7 +811,8 @@ namespace rs64::touch {
             }
 
             if (f & 0x0001) {
-                if (rh(r, recs + 6u * i + 4) == next)
+                // Below the root only links (0x20) open a page; the game's own settings entries keep a value in that field.
+                if (rh(r, recs + 6u * i + 4) == next && (menu == 0 || (f & 0x0020)))
                 {
                     return k;
                 }
@@ -729,12 +826,12 @@ namespace rs64::touch {
 
     int pause_entry_next(const uint8_t* r, int menu, int k) {
 
-        if (menu < 0 || menu > 3)
+        if (pause_records(r, menu) == 0)
         {
             return -1;
         }
 
-        const uint32_t recs = kPauseArrays[menu] - 0x80000000u;
+        const uint32_t recs = pause_records(r, menu);
 
         for (int i = 0; i < 64; ++i) {
             const uint16_t f = rh(r, recs + 6u * i);
@@ -756,12 +853,12 @@ namespace rs64::touch {
 
         std::string s;
 
-        if (menu < 0 || menu > 3)
+        if (pause_records(r, menu) == 0)
         {
             return s;
         }
 
-        const uint32_t recs = kPauseArrays[menu] - 0x80000000u;
+        const uint32_t recs = pause_records(r, menu);
         char buf[48];
 
         for (int i = 0; i < 64; ++i)
@@ -819,7 +916,7 @@ namespace rs64::touch {
         std::snprintf(buf, sizeof(buf), " phase=0x%08X menu=%u entry=%u", rw(r, h + 0x258), rb(r, h + 0xD6A), rh(r, h + 0xD68));
         s += buf;
 
-        for (int i = 0; i < 16; ++i)
+        for (int i = 0; i < rs64::menu::kPauseMaxLines; ++i)
         {
             const uint32_t e = h + 0x264 + (uint32_t)i * 0x30u;
             const uint16_t n = rh(r, e + 0x08);
@@ -868,11 +965,11 @@ namespace rs64::touch {
         for (int i = 0; i < count; ++i)
         {
             int len = 0;
-            str_len(r, rw(r, kGcmd + 0x08 + 4 * i), &len);
+            str_len(r, rw(r, kGcmd + rs64::menu::kRowLabel + 4 * i), &len);
             float scale;
-            const uint32_t bits = rw(r, kGcmd + 0x54 + 4 * i);
+            const uint32_t bits = rw(r, kGcmd + rs64::menu::kRowScale + 4 * i);
             std::memcpy(&scale, &bits, 4);
-            std::snprintf(buf, sizeof(buf), " [%d len=%d x=%d y=%d s=%.3f]", i, len, (int16_t)rh(r, kGcmd + 0x30 + 4 * i), (int16_t)rh(r, kGcmd + 0x32 + 4 * i), scale);
+            std::snprintf(buf, sizeof(buf), " [%d len=%d x=%d y=%d s=%.3f]", i, len, (int16_t)rh(r, kGcmd + rs64::menu::kRowPos + 4 * i), (int16_t)rh(r, kGcmd + rs64::menu::kRowPos + 2 + 4 * i), scale);
             s += buf;
         }
 

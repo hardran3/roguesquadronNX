@@ -1,5 +1,13 @@
 # Same edits as RogueSquadron64Recomp tools/fixup_factor5_ucode.cpp, reimplemented.
 import re, sys
+
+def insert_after(lines, anchor, add):
+    for i, l in enumerate(lines):
+        if l == anchor:
+            lines[i + 1:i + 1] = add
+            return True
+    return False
+
 def fix(text):
     lines = text.split("\n")
     labels = {m.group(1) for l in lines for m in [re.match(r'^([A-Za-z_]\w*):\s*$', l)] if m}
@@ -33,6 +41,33 @@ def fix(text):
             if l.strip() == "goto L_13EC;":
                 ind = l[:len(l) - len(l.lstrip(" \t"))]
                 lines[i] = ind + "if (r29 != 0) goto L_13EC;  " + unblock + ": r29==0 (null voice) exits instead of spinning */"; break
+    surround = "/* fixup: surround fold hook */"
+    if musyx and surround not in text:
+        ok = insert_after(lines, '#include "librecomp/rsp_vu_impl.hpp"', [
+            "void rs64_musyx_surround_fold();  " + surround,
+            "void rs64_musyx_surround_write(uint32_t dram, uint32_t len);  " + surround,
+        ])
+        ok = insert_after(lines, "L_19A4:", ["    rs64_musyx_surround_fold();  " + surround]) and ok
+        for i, l in enumerate(lines):
+            if l == "    DO_DMA_WRITE(r7);":
+                lines.insert(i, "    rs64_musyx_surround_write(r6, r7);  " + surround)
+                break
+        else:
+            ok = False
+        if not ok:
+            raise SystemExit("rs_ucode_fixup: surround anchors not found")
+    rear = "/* fixup: rear split hook */"
+    rear_decl = "void rs64_musyx_rear_mix(const int16_t* rear, const int16_t* gain_l, const int16_t* gain_r, uint32_t left_end);  " + rear
+    rear_call = "    rs64_musyx_rear_mix((const int16_t*)&rsp.vpu.r[5], (const int16_t*)&rsp.vpu.r[12], (const int16_t*)&rsp.vpu.r[13], r26);  " + rear
+    if musyx and rear in text:
+        for i, l in enumerate(lines):
+            if rear in l:
+                lines[i] = rear_decl if l.startswith("void rs64_musyx_rear_mix(") else rear_call
+    elif musyx:
+        ok = insert_after(lines, '#include "librecomp/rsp_vu_impl.hpp"', [rear_decl])
+        ok = insert_after(lines, "    rsp.VMULF<0>(rsp.vpu.r[3], rsp.vpu.r[3], rsp.vpu.r[12]);", [rear_call]) and ok
+        if not ok:
+            raise SystemExit("rs_ucode_fixup: rear split anchors not found")
     out = "\n".join(lines)
     if "#include <cstdio>" not in out: out = "#include <cstdio>\n" + out
     return out

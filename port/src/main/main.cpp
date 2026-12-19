@@ -10,6 +10,11 @@
 #include <thread>
 #include <chrono>
 #include <atomic>
+
+#if defined(__EMSCRIPTEN__)
+#include <emscripten.h>
+#endif
+
 #include <exception>
 #include <typeinfo>
 
@@ -26,7 +31,7 @@
 #include "audio/audio.h"
 #include "main/cli.h"
 #include "main/crash.h"
-#include "main/debug_pollers.h"
+#include "main/discord_presence.h"
 #include "input/input_host.h"
 #include "main/ui_panels.h"
 #include "input/input_bindings.h"
@@ -35,10 +40,11 @@
 #include "input/touch_menu.h"
 #include "input/touch_config.h"
 #include "game/game_state.h"           // rs64_state_current_id
+#include "game/menus/menu_config.h"
 #include "util/debug_logs.h"
+#include "util/settings_file.h"
 #include "host_api/host_api.h"
 #include "main/main.h"                 // this file's own exports (fullscreen/quit hooks)
-#include "game/upstream_compat.h"      // rs64_vi_driven
 #include "game/hook_helpers.h"         // g_vi_tick, g_boot_pulse_start
 #include "game/nav_sequencer.h"        // rs64_nav_consume, rs64_nav_tick
 
@@ -46,6 +52,16 @@
 #include "video/video_config.h"
 #include "main/renderdoc_capture.h"
 #include <mutex>
+
+#if defined(RS64_OPENXR)
+#include "video/vr_openxr.h"
+#endif
+
+#ifdef RS64_MCP
+#include "main/mcp_bridge.h"
+
+extern "C" void rs64_mcp_register_pause_methods();
+#endif
 
 using recomp::dbg::env_on;
 using recomp::dbg::env_int;
@@ -75,8 +91,15 @@ using namespace rs64::app;
 #include <crtdbg.h>
 #include "SDL.h"
 #include "SDL_syswm.h"
+#include <intrin.h>
 #else
 #include "SDL2/SDL.h"
+#include <sys/utsname.h>
+
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
+
 // SDL_syswm.h is only needed for the Win32 HWND path in create_window(); on
 // Linux it pulls X11 <Xlib.h>, whose None/Bool/Status macros collide with C++
 // enum members (e.g. ultramodern::input::Pak::None), so it is not included here.
@@ -100,6 +123,7 @@ extern "C" volatile uint8_t* volatile g_recomp_rdram_for_wp_raw;
 extern "C" void rs64_asset_overrides_init();
 extern "C" void rs64_camera_shots_init();
 extern "C" void rs64_mod_levels_init();
+extern "C" void rs64_ships_init();
 extern "C" void rs64_menu_config_init(void);   // menu_config.cpp
 extern "C" void rs64_entrypoint_with_rdram_capture(uint8_t* rdram, recomp_context* ctx) {
 
@@ -107,6 +131,7 @@ extern "C" void rs64_entrypoint_with_rdram_capture(uint8_t* rdram, recomp_contex
     rs64_asset_overrides_init();
     rs64_camera_shots_init();
     rs64_mod_levels_init();
+    rs64_ships_init();
     recomp_entrypoint(rdram, ctx);
 }
 
@@ -130,6 +155,14 @@ ultramodern::gfx_callbacks_t::gfx_data_t create_gfx()
 
     SDL_SetHint(SDL_HINT_WINDOWS_DPI_AWARENESS, "permonitorv2");
     SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
+
+#if defined(_WIN32)
+
+    // A plug or unplug makes SDL scan for controllers for up to a third of a second, so the scan runs on the joystick thread (start_joystick_thread), not in an event pump.
+    // SDL's RawInput backend still does its share in the window thread's message handling: SDL_HINT_JOYSTICK_RAWINPUT=0 removes that stall too.
+    SDL_SetHint(SDL_HINT_AUTO_UPDATE_JOYSTICKS, "0");
+
+#endif
 
 #ifdef __ANDROID__
 
@@ -167,11 +200,22 @@ ultramodern::gfx_callbacks_t::gfx_data_t create_gfx()
 
 #endif
 
+    // Muted (--mute, every test launch): SDL's dummy output plays the queue back in real time without the sound card, whose opening and closing clicks other programs' audio.
+    const char* gain = recomp::dbg::env_str("ROGUESQ_AUDIO_GAIN");
+
+    if (gain && atof(gain) == 0.0) {
+        SDL_SetHint(SDL_HINT_AUDIODRIVER, "dummy");
+    }
+
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO | SDL_INIT_SENSOR) != 0)
     {
         fprintf(stderr, "SDL_Init failed: %s\n", SDL_GetError());
         exit(EXIT_FAILURE);
     }
+
+#if defined(_WIN32)
+    start_joystick_thread();
+#endif
 
     // Force-feedback sticks only; missing haptic support just means no rumble on them.
     if (SDL_InitSubSystem(SDL_INIT_HAPTIC) != 0)
@@ -186,9 +230,11 @@ ultramodern::gfx_callbacks_t::gfx_data_t create_gfx()
 
         if (ev->type == SDL_APP_WILLENTERBACKGROUND) {
             rs64::audio::set_foreground(false);
+            rs64::discord::set_foreground(false);
             rs64_render_suspend_surface();
         } else if (ev->type == SDL_APP_DIDENTERFOREGROUND) {
             rs64::audio::set_foreground(true);
+            rs64::discord::set_foreground(true);
         }
 
         return 0;
@@ -255,7 +301,7 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
 
 #if defined(__APPLE__)
     window_flags |= SDL_WINDOW_METAL;
-#elif !defined(_WIN32)
+#elif !defined(_WIN32) && !defined(__EMSCRIPTEN__)
     window_flags |= SDL_WINDOW_VULKAN;
 #endif
 
@@ -265,9 +311,14 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
 #else
 
     if (!hide_window) {
+        const char* launcher_mode = recomp::dbg::env_str("RECOMPLAUNCHER_MODE");
+
+        // RecompLauncher's Big Picture mode starts full screen for this run only, keeping the saved window mode.
         if (recomp::dbg::env_str("ROGUESQ_FULLSCREEN")) {
             rs64::video::pin_fullscreen(env_on("ROGUESQ_FULLSCREEN"));
-        } else if (rs64::video::peek_fullscreen("roguesq_video.json")) {
+        } else if (launcher_mode && (strcmp(launcher_mode, "bigpicture") == 0)) {
+            rs64::video::pin_fullscreen(true);
+        } else if (rs64::video::peek_fullscreen(rs64::video::config_path())) {
             rs64::video::set_fullscreen(true);
         }
 
@@ -278,6 +329,10 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
     }
 
 #endif
+
+    if (const char* lang = recomp::dbg::env_str("ROGUESQ_LANGUAGE")) {
+        rs64::video::pin_language(lang);
+    }
 
     int window_w = 640, window_h = 480;
 
@@ -291,6 +346,7 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
     }
 
     // ROGUESQ_WINDOW_POS=x,y, "left" or "right" (just left or right of the primary display's centre, 8 px apart), e.g. for a co-op pair.
+    // "top" / "bottom" make a borderless half of the primary display's usable area (a split-screen test pair).
     int window_x = SDL_WINDOWPOS_CENTERED, window_y = SDL_WINDOWPOS_CENTERED;
 
     if (const char* wp = recomp::dbg::env_str("ROGUESQ_WINDOW_POS"))
@@ -298,9 +354,16 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
         SDL_Rect usable{};
         int x = 0, y = 0;
         const bool left = strcmp(wp, "left") == 0;
+        const bool top = strcmp(wp, "top") == 0;
 
-        if ((left || strcmp(wp, "right") == 0) && SDL_GetDisplayUsableBounds(0, &usable) == 0)
+        if ((top || strcmp(wp, "bottom") == 0) && SDL_GetDisplayUsableBounds(0, &usable) == 0)
         {
+            window_w = usable.w;
+            window_h = usable.h / 2;
+            window_x = usable.x;
+            window_y = top ? usable.y : usable.y + usable.h - window_h;
+            window_flags |= SDL_WINDOW_BORDERLESS;
+        } else if ((left || strcmp(wp, "right") == 0) && SDL_GetDisplayUsableBounds(0, &usable) == 0) {
             window_x = left ? usable.x + usable.w / 2 - window_w - 4 : usable.x + usable.w / 2 + 4;
             window_y = usable.y + (usable.h - window_h) / 2;
         } else if (sscanf(wp, "%d,%d", &x, &y) == 2) {
@@ -313,7 +376,13 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
         SDL_SetHint(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1");
     }
 
-    auto create = [&] { return SDL_CreateWindow("Star Wars: Rogue Squadron 64 Recompiled", window_x, window_y, window_w, window_h, window_flags); };
+#ifdef NDEBUG
+    static constexpr const char* kWindowTitle = "Rogue Squadron 64 Recompiled";
+#else
+    static constexpr const char* kWindowTitle = "Rogue Squadron 64 Recompiled (Debug)";
+#endif
+
+    auto create = [&] { return SDL_CreateWindow(kWindowTitle, window_x, window_y, window_w, window_h, window_flags); };
 
     SDL_Window* sdl_window = create();
 
@@ -353,6 +422,11 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
     SDL_VERSION(&wm.version);
     SDL_GetWindowWMInfo(sdl_window, &wm);
 
+    // A window shown without activation still lands on top of the z-order.
+    if (env_on("ROGUESQ_UNFOCUSED")) {
+        SetWindowPos(wm.info.win.window, HWND_BOTTOM, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+
     return { wm.info.win.window };
 
 #elif defined(__APPLE__)
@@ -369,10 +443,70 @@ ultramodern::renderer::WindowHandle create_window(ultramodern::gfx_callbacks_t::
 #endif
 }
 
+#if defined(__EMSCRIPTEN__)
+
+// Browsers lock the pointer only for a click, so the page asks for it and reports changes here.
+static std::atomic<bool> g_web_pointer_locked{false};
+
+extern "C" EMSCRIPTEN_KEEPALIVE void rs64_web_pointer_lock_changed(int locked)
+{
+    g_web_pointer_locked.store(locked != 0);
+}
+
+// Tells the page whether a click should lock the mouse, and steers only while it's locked.
+static bool web_pointer_lock_follow(bool want)
+{
+
+    static int s_wanted = -1;
+
+    if (int(want) != s_wanted) {
+        s_wanted = int(want);
+        MAIN_THREAD_ASYNC_EM_ASM({
+            Module.rs64WantsMouse = !!$0;
+
+            if (!$0 && document.pointerLockElement)
+              document.exitPointerLock();
+        }, want);
+    }
+
+    return want && g_web_pointer_locked.load();
+}
+
+#endif
+
 void update_gfx(ultramodern::gfx_callbacks_t::gfx_data_t)
 {
     // Window messages only dispatch on the thread that owns the window, so events (and RT64's F1-F4 filter) must be pumped here.
     SDL_PumpEvents();
+
+#if defined(__APPLE__)
+    apply_fullscreen_if_requested();
+#endif
+
+    apply_text_input_if_requested();
+
+    // The game thread reads the close request in poll_input; while it is held (an MCP or capture pause) or hung, a close left unread for 1 s exits here.
+    static Uint32 s_quit_since = 0;
+
+    if (SDL_PeepEvents(nullptr, 0, SDL_PEEKEVENT, SDL_QUIT, SDL_QUIT) <= 0) {
+        s_quit_since = 0;
+    }
+    else if (s_quit_since == 0) {
+        s_quit_since = SDL_GetTicks();
+    }
+    else if (SDL_GetTicks() - s_quit_since > 1000)
+    {
+        fprintf(stderr, "[main] close requested while the game thread is held: exiting\n");
+        rs64_log_run_summary();
+        release_pad_effects();
+        rs64::host::run_quit_handlers();
+
+#if defined(RS64_OPENXR)
+        rs64::vr::quit();
+#endif
+
+        _Exit(EXIT_SUCCESS);
+    }
 
 #ifdef __ANDROID__
 
@@ -400,108 +534,67 @@ void update_gfx(ultramodern::gfx_callbacks_t::gfx_data_t)
 
     // Capture the mouse for steering while focused, unless the F6 controls window, the F1 inspector or a clickable menu is up.
     // Drain the relative-motion accumulator on each transition so enabling doesn't jump.
-    bool want = (SDL_GetKeyboardFocus() != nullptr)
+#if defined(__EMSCRIPTEN__)
+    // SDL's Emscripten port learns of focus only from a focus change, so a page focused at load reads as unfocused; the pointer lock stands in.
+    const bool focused = true;
+#else
+    const bool focused = SDL_GetKeyboardFocus() != nullptr;
+#endif
+
+    bool want = focused && g_vr_mouse_look.load();
+
+    want = want || (focused
              && !rs64::touch::shared_config().enabled
              && !g_show_controls.load()
              && !rs64_rt64_inspector_open()
-             && !mouse_menu_context(touch_context());
+             && !mouse_menu_context(touch_context()));
+
+#if defined(__EMSCRIPTEN__)
+    want = web_pointer_lock_follow(want);
+#endif
+
     g_mouse_capture.store(want);
+    g_window_focused.store(focused);
     static bool s_rel = false;
 
-    if (want != s_rel) {
+    // SDL puts the cursor back at its last tracked spot in the window when capture ends (the top-left corner if it never saw one), so restore it to where it was when capture began.
+    static int s_cursor_x = 0;
+    static int s_cursor_y = 0;
+
+    if (want != s_rel)
+    {
+        if (want) SDL_GetGlobalMouseState(&s_cursor_x, &s_cursor_y);
+
         SDL_SetRelativeMouseMode(want ? SDL_TRUE : SDL_FALSE);
         SDL_GetRelativeMouseState(nullptr, nullptr);
+
+        if (!want) g_capture_end_ms.store(SDL_GetTicks());
+
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
+        if (!want) SDL_WarpMouseGlobal(s_cursor_x, s_cursor_y);
+#endif
+
         s_rel = want;
+    }
+
+    // A gamepad, stick or VR press hides the cursor over the focused window until the mouse moves.
+    const bool show = !(focused && g_cursor_hidden.load());
+    static bool s_cursor_shown = true;
+
+    if (show != s_cursor_shown)
+    {
+        SDL_ShowCursor(show ? SDL_ENABLE : SDL_DISABLE);
+        s_cursor_shown = show;
     }
 }
 
 // ---------------------------------------------------------------------------
 // Per-VI frame-barrier signal (step 1 of the frame-pacing root fix)
 // ---------------------------------------------------------------------------
-// The game's per-frame gfx barrier — submitGfxFrame's osRecvMesg on
-// D_8011A7E8 (0x8011A7E8) and D_8011A818 (0x8011A818) — was BLOCK→NOBLOCK
-// patched to dodge a boot deadlock, which removed the loop's 60Hz pacing (see
-// memory: frame-pacing root cause). This callback fires once per HOST VI
-// retrace (60Hz, from the VI thread) and posts a token to those queues, so the
-// barrier always has a frame token available at the true display cadence.
-//
-// While the recvs are still NOBLOCK this is purely additive and observable only
-// as "no regression": extra tokens fill the size-1 queues then drop
-// (requeue_if_blocked=false), and do_send treats an uninitialized queue as full
-// and no-ops — so it's safe even before the game creates these queues. It
-// primes the barriers so the NOBLOCK instruction patches can later be reverted
-// (step 2) and the game loop will pace to the real VI instead of running free.
-// Disable with ROGUESQ_VI_BARRIER_SIGNAL=0.
+// Once per host VI retrace: the tick rs64_attrib_wait_vi_yield paces the attribution and credits loops to.
 static void rs64_vi_callback()
 {
-
     g_vi_tick = g_vi_tick + 1;
-
-    if (rs64_vi_driven()) return;   // hardware protocol: no host-injected tokens (they double-signal size-1 queues)
-
-    g_vi_tick = g_vi_tick - 1;
-    static int s_on = -1;
-
-    if (s_on < 0) s_on = env_on("ROGUESQ_VI_BARRIER_SIGNAL", true);
-
-    // Tick for rs64_attrib_wait_vi (attribution loop paces to the real VI).
-    g_vi_tick = g_vi_tick + 1;
-
-    if (!s_on)
-    {
-        return;
-    }
-
-    ultramodern::enqueue_external_message((PTR(OSMesgQueue))0x8011A7E8u, (OSMesg)0, false, false);
-    ultramodern::enqueue_external_message((PTR(OSMesgQueue))0x8011A818u, (OSMesg)0, false, false);
-
-    // [FRAME-PACING] Host-signal viRetraceHandlerThread's VI queue (0x80114388) per VI. Its osViSetEvent
-    // registration isn't delivering retrace messages during the cinematic (is_game_started gate / latch),
-    // so the buffer-drain consumer sleeps -> cinematic video buffers never return to free -> the
-    // bufferArbiterProducerScanWait drain-barrier hangs (boot "freeze" at iter ~903). Posting the
-    // registered message (0x8011A4CC) every VI wakes it to drain buffers. ROGUESQ_VI_RETRACE_SIGNAL=0 to disable.
-    static int s_vr = -1;
-
-    if (s_vr < 0) s_vr = env_on("ROGUESQ_VI_RETRACE_SIGNAL", true);
-
-    if (s_vr)
-    {
-        ultramodern::enqueue_external_message((PTR(OSMesgQueue))0x80114388u, (OSMesg)0x8011A4CCu, false, false);
-    }
-
-    // [FRAME-PACING] Host-signal the frame-sync barrier queue (0x80128D10) per VI. The cinematic
-    // producer (bufferArbiterProducerScanWait → awaitFrameSyncMesgBlock) BLOCKs here waiting for a
-    // frame-sync token that signalFrameSyncMesgNonblock would post — but that signaller isn't
-    // firing during the cinematic, so the producer hangs (watchdog: cinematicLoopBody freeze at
-    // iter ~891). Posting a token each VI gives it a 60Hz frame-sync pulse so it proceeds (the
-    // recv discards the message value). ROGUESQ_VI_FRAMESYNC_SIGNAL=0 to disable.
-    static int s_fs = -1;
-
-    if (s_fs < 0) s_fs = env_on("ROGUESQ_VI_FRAMESYNC_SIGNAL", true);
-
-    if (s_fs)
-    {
-        ultramodern::enqueue_external_message((PTR(OSMesgQueue))0x80128D10u, (OSMesg)0, false, false);
-    }
-
-    // [FRAME-PACING] Host-signal the video-buffer drain queue (0x80128CF0) per VI. Near the END of
-    // the cinematic the producer blocks in waitOnVideoQueue (funcs_5.c:5421, osRecvMesg BLOCK on
-    // 0x80128CF0) waiting for a video buffer to return to free; bufferArbiterProducerScanWait
-    // loops there forever (watchdog: cinematicLoopBody freeze at iter ~1118). The retrace consumer
-    // isn't posting the free-token during the cinematic, so pulse it each VI like the sibling
-    // barriers above. ROGUESQ_VI_VIDEOQ_SIGNAL=0 to disable.
-    // Default OFF: unproven and correlated with the mode-2 framebuffer-flood crash in testing
-    // (poking the producer to not wait for buffers seems to let it submit garbage-CIMG DLs).
-    // The op_b5 DL-walk bound (rt64_gbi_f3dfactor5.cpp) is what stabilized the cinematic; this
-    // signal is opt-in for further frame-pacing experiments. ROGUESQ_VI_VIDEOQ_SIGNAL=1 to enable.
-    static int s_vq = -1;
-
-    if (s_vq < 0) s_vq = env_on("ROGUESQ_VI_VIDEOQ_SIGNAL");
-
-    if (s_vq)
-    {
-        ultramodern::enqueue_external_message((PTR(OSMesgQueue))0x80128CF0u, (OSMesg)0, false, false);
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -579,6 +672,178 @@ static int rom_dialog(Uint32 flags, const char* title, const std::string& text, 
     return choice;
 }
 
+// Imports the first valid ROM under a common name from the working directory, the game's folder, the folder above it (a package unpacked into its own subfolder) or the AppImage's folder.
+static bool import_rom_from_folders(std::u8string& game_id)
+{
+
+    static const char* rom_names[] = {
+     "rogue_squadron", "rogue squadron",
+     "rogue_squadron_64", "rogue squadron 64",
+     "RogueSquadron", "roguesquadron",
+     "RogueSquadron 64", "roguesquadron 64",
+     "rs", "rs64"
+    };
+
+    static const char* rom_exts[] = { ".z64", ".v64", ".n64" };
+
+    std::vector<std::filesystem::path> rom_dirs{ std::filesystem::current_path() };
+
+    if (char* base = SDL_GetBasePath())
+    {
+        const std::filesystem::path game_dir = std::filesystem::path(base).parent_path();
+
+        SDL_free(base);
+        rom_dirs.push_back(game_dir);
+        rom_dirs.push_back(game_dir.parent_path());
+    }
+
+    if (const char* appimage = recomp::dbg::env_str("APPIMAGE")) {
+        rom_dirs.push_back(std::filesystem::path(appimage).parent_path());
+    }
+
+    std::error_code ec;
+
+    for (const std::filesystem::path& dir : rom_dirs) {
+        for (const char* name : rom_names) {
+            for (const char* ext : rom_exts)
+            {
+                const std::filesystem::path rom = dir / (std::string(name) + ext);
+
+                if (std::filesystem::is_regular_file(rom, ec) && (recomp::select_rom(rom, game_id) == recomp::RomValidationError::Good))
+                {
+                    fprintf(stderr, "[ROM] Imported %s\n", rom.string().c_str());
+
+                    return true;
+                }
+            }
+        }
+    }
+
+    return false;
+}
+
+// Runs the file picker and imports the chosen file. Returns what was wrong with it, or "" if it was fine or the picker was cancelled.
+static std::string choose_rom_file(std::u8string& game_id)
+{
+
+    RT64::FileDialog::initialize();
+    const std::filesystem::path picked = RT64::FileDialog::getOpenFilename({ RT64::FileFilter("N64 ROM", "z64,n64,v64") });
+    RT64::FileDialog::finish();
+
+    if (picked.empty())
+    {
+        return "";
+    }
+
+    const recomp::RomValidationError r = recomp::select_rom(picked, game_id);
+
+    fprintf(stderr, "[ROM] picked %s: validation %d\n", picked.string().c_str(), (int)r);
+
+    if (r == recomp::RomValidationError::Good)
+    {
+        recomp::check_all_stored_roms();
+
+        return "";
+    }
+
+    return rom_problem_text(r);
+}
+
+#ifdef __APPLE__
+
+// A .app starts with / as its working directory, so it runs from Application Support and refreshes its bundled mods there.
+static void enter_app_bundle_data_dir()
+{
+
+    char* base = SDL_GetBasePath();
+
+    if (!base)
+    {
+        return;
+    }
+
+    const std::string resources = base;
+    SDL_free(base);
+
+    if (resources.find(".app/Contents/Resources/") == std::string::npos)
+    {
+        return;
+    }
+
+    char* pref = SDL_GetPrefPath("", "RogueSquadron64Recomp");
+
+    if (!pref)
+    {
+        return;
+    }
+
+    const std::filesystem::path data = pref;
+    SDL_free(pref);
+    std::filesystem::current_path(data);
+
+    // shortcut: a mod a newer bundle drops stays in Application Support; port Android's mods/.bundled record if that bites.
+    std::error_code ec;
+    const auto options = std::filesystem::copy_options::recursive | std::filesystem::copy_options::overwrite_existing;
+    std::filesystem::copy(std::filesystem::path(resources) / "mods", data / "mods", options, ec);
+
+    fprintf(stderr, "[main] app bundle: data in Application Support%s\n", ec ? " (bundled mods not copied)" : "");
+}
+
+#endif
+
+// OS build, CPU and RAM for bug reports, with nothing that names the user or their folders.
+static void log_system_info()
+{
+
+    std::string os = SDL_GetPlatform();
+
+#if defined(_WIN32)
+
+    using RtlGetVersionFn = LONG(WINAPI*)(OSVERSIONINFOW*);
+    const auto rtl_get_version = reinterpret_cast<RtlGetVersionFn>(GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "RtlGetVersion"));
+    OSVERSIONINFOW v{ sizeof(v) };
+
+    if (rtl_get_version && rtl_get_version(&v) == 0) {
+        os += " " + std::to_string(v.dwMajorVersion) + "." + std::to_string(v.dwMinorVersion) + "." + std::to_string(v.dwBuildNumber);
+    }
+
+#elif !defined(__EMSCRIPTEN__)
+
+    utsname u{};
+
+    if (uname(&u) == 0) {
+        os += std::string(" ") + u.release + " " + u.machine;
+    }
+
+#endif
+
+    std::string cpu = "unknown CPU";
+
+#if defined(__x86_64__) || defined(_M_X64)
+
+    unsigned regs[12]{};
+
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        int r[4]{};
+
+#if defined(_MSC_VER)
+        __cpuid(r, static_cast<int>(0x80000002u + i));
+#else
+        __cpuid(0x80000002u + i, r[0], r[1], r[2], r[3]);
+#endif
+
+        memcpy(&regs[i * 4], r, sizeof(r));
+    }
+
+    cpu.assign(reinterpret_cast<const char*>(regs), strnlen(reinterpret_cast<const char*>(regs), sizeof(regs)));
+    cpu.erase(0, cpu.find_first_not_of(' '));
+
+#endif
+
+    fprintf(stderr, "[main] system: %s, %s (%d threads), %d MB RAM\n", os.c_str(), cpu.c_str(), SDL_GetCPUCount(), SDL_GetSystemRAM());
+}
+
 int main(int argc, char* argv[])
 {
 
@@ -589,7 +854,25 @@ int main(int argc, char* argv[])
     rs64::android::load_env_file();
     std::filesystem::current_path(rs64::android::data_dir());
     rs64::android::install_bundled_mods();
+    rs64::android::start_vsync_source();
 
+#endif
+
+#ifdef __EMSCRIPTEN__
+    // The play page mounts the browser's storage at /persist and puts the ROM there before calling main.
+    std::filesystem::current_path("/persist");
+
+    // The build's mods replace /persist/mods each start (a page can't add its own), so a dropped mod doesn't linger.
+    std::error_code mods_ec;
+
+    std::filesystem::remove_all("/persist/mods", mods_ec);
+    std::filesystem::copy("/bundle/mods", "/persist/mods", std::filesystem::copy_options::recursive, mods_ec);
+
+    fprintf(stderr, "[mods] bundled mods%s\n", mods_ec ? " not copied" : " copied");
+#endif
+
+#ifdef __APPLE__
+    enter_app_bundle_data_dir();
 #endif
 
     if (int rc = rs64::cli::apply_args(argc, argv); rc >= 0)
@@ -597,7 +880,17 @@ int main(int argc, char* argv[])
         return rc;
     }
 
+    rs64::cli::open_log_file();
+    rs64::cli::register_play_link();
+
+    // Without the ubershader RT64 queues every shipped shader combination at startup; the render context quits once they are compiled and saved.
+    if (recomp::dbg::env_on("ROGUESQ_PRECOMPILE_SHADERS"))
+    {
+        rs64::cli::set_env("ROGUESQ_UBERSHADER", "0");
+    }
+
     fprintf(stderr, "[main] Rogue Squadron 64 Recompiled %s\n", RS64_VERSION_STRING);
+    log_system_info();
 
     if (const char* comboList = recomp::dbg::env_str("ROGUESQ_PRECOMPILE_D3D11"))
     {
@@ -622,15 +915,37 @@ int main(int argc, char* argv[])
 
     rs64_renderdoc_init();
 
+#ifdef RS64_MCP
+
+#ifdef NDEBUG
+    constexpr int kDefaultMcpPort = 0;
+#else
+    // Debug builds serve the bridge by default so the MCP server can attach to a game the user started; ROGUESQ_MCP_PORT=0 turns it off.
+    constexpr int kDefaultMcpPort = 47064;
+#endif
+
+    const int mcp_port = recomp::dbg::env_int("ROGUESQ_MCP_PORT", kDefaultMcpPort);
+
+    if (mcp_port > 0 && mcp_port < 65536) {
+        rs64_mcp_bridge_start((uint16_t)mcp_port);
+        rs64_mcp_register_pause_methods();
+    }
+
+#endif
+
     // Input bindings: load roguesq_input.json next to the exe, or write the
     // defaults as an editable template if it's absent. ROGUESQ_INPUT_RESET=1
     // overwrites it with defaults.
     std::string cfg = rs64::input::default_config_path();
-    const char* reset = recomp::os::getenv("ROGUESQ_INPUT_RESET");
-    bool force = reset && reset[0] && reset[0] != '0';
+    const bool force = recomp::dbg::env_on("ROGUESQ_INPUT_RESET");
 
     if (force || !rs64::input::load_bindings(g_bindings, cfg))
     {
+        if (!force)
+        {
+            rs64::settings::keep_bad_file(cfg);
+        }
+
         g_bindings = rs64::input::default_bindings();
         rs64::input::save_bindings(g_bindings, cfg);
 
@@ -639,7 +954,10 @@ int main(int argc, char* argv[])
         fprintf(stderr, "[input] loaded bindings from %s\n", cfg.c_str());
     }
 
-    g_report_rumble_pak.store(g_bindings.rumble.enabled);
+    rs64::app::set_hotkeys(g_bindings.hotkeys);
+
+    // Headless test runs (fake controller) must not drive the motors of a real pad that happens to be connected.
+    g_report_rumble_pak.store(g_bindings.rumble.enabled && !recomp::dbg::env_on("ROGUESQ_FAKE_CONTROLLER"));
     fflush(stderr);
 
     // Touch controls: roguesq_touch.json (on by default on Android); ROGUESQ_TOUCH_DEBUG draws the menu tap boxes.
@@ -678,6 +996,8 @@ int main(int argc, char* argv[])
         return a;
     });
 
+    g_touch.set_menu_page(&touch_menu_page);
+
     RT64::SetRenderHookImgui(&draw_dev_ui);
 
 #ifdef _WIN32
@@ -713,9 +1033,6 @@ int main(int argc, char* argv[])
 
 #endif
 
-    rs64::diag::start_state_poller();
-    rs64::diag::start_phase_poller();
-
     rs64::crash::install_handlers();
 
     rs64_register_overlays();
@@ -735,42 +1052,17 @@ int main(int argc, char* argv[])
     if (!recomp::is_rom_valid(rs_game_id))
     {
 
-        static const char* rom_names[] = {
-         "rogue_squadron", "rogue squadron",
-         "rogue_squadron_64", "rogue squadron 64",
-         "RogueSquadron", "roguesquadron",
-         "RogueSquadron 64", "roguesquadron 64",
-         "rs", "rs64"
-        };
-
-        static const char* rom_exts[] = { ".z64", ".v64", ".n64" };
-
-        // The working directory, the game's own folder, and the folder above it (where a ROM ends up when the package unpacks into its own subfolder).
-        std::vector<std::filesystem::path> rom_dirs{ std::filesystem::current_path() };
-
-        if (char* base = SDL_GetBasePath())
-        {
-            const std::filesystem::path game_dir = std::filesystem::path(base).parent_path();
-            SDL_free(base);
-            rom_dirs.push_back(game_dir);
-            rom_dirs.push_back(game_dir.parent_path());
-        }
-
         bool imported = false;
 
-        for (const std::filesystem::path& dir : rom_dirs) {
-            for (const char* name : rom_names) {
-                for (const char* ext : rom_exts)
-                {
-                    const std::filesystem::path rom = dir / (std::string(name) + ext);
+        if (const char* rom_arg = recomp::dbg::env_str("ROGUESQ_ROM"))
+        {
+            imported = recomp::select_rom(std::filesystem::path(reinterpret_cast<const char8_t*>(rom_arg)), rs_game_id) == recomp::RomValidationError::Good;
 
-                    if (!imported && (recomp::select_rom(rom, rs_game_id) == recomp::RomValidationError::Good))
-                    {
-                        fprintf(stderr, "[ROM] Imported %s\n", rom.string().c_str());
-                        imported = true;
-                    }
-                }
-            }
+            fprintf(stderr, "[ROM] %s %s\n", imported ? "Imported" : "Rejected", rom_arg);
+        }
+
+        if (!imported) {
+            import_rom_from_folders(rs_game_id);
         }
     }
 
@@ -820,15 +1112,57 @@ int main(int argc, char* argv[])
         rom_problem.clear();
     }
 
+#elif defined(__EMSCRIPTEN__)
+
+    // The play page put the player's file at /persist; if it isn't the ROM, the page shows why and its picker again.
+    if (!recomp::is_rom_valid(rs_game_id))
+    {
+        const std::filesystem::path placed = "/persist/rogue_squadron.z64";
+        const std::string problem = rom_problem_text(recomp::select_rom(placed, rs_game_id));
+        std::error_code ec;
+
+        std::filesystem::remove(placed, ec);
+        MAIN_THREAD_EM_ASM({ Module.romRejected(UTF8ToString($0)); }, problem.c_str());
+        return 0;
+    }
+
 #else
 
     // No ROM found: say where it goes and offer a file picker, instead of starting to a silent black window.
     std::string rom_problem;
+    const std::string rom_needed = std::string(kAppName) + " needs your " + kRomName + " N64 ROM.";
+
+#if !defined(__APPLE__)
+
+    // A window of its own, not a desktop dialog: Steam Deck Game Mode can hide those and leave a black screen. Its file picker may hide too, so Game Mode gets none. macOS keeps the Finder dialogs.
+    if (!recomp::is_rom_valid(rs_game_id))
+    {
+        const char* appimage = recomp::dbg::env_str("APPIMAGE");
+
+        const int prompt = rs64::app::rom_prompt({
+            .title = kAppName,
+            .text = rom_needed,
+            .folder = (appimage ? std::filesystem::path(appimage).parent_path() : std::filesystem::current_path()).string(),
+            .can_choose = !recomp::dbg::env_str("GAMESCOPE_WAYLAND_DISPLAY"),
+            .rescan = [&] {
+                import_rom_from_folders(rs_game_id);
+                recomp::check_all_stored_roms();
+                return recomp::is_rom_valid(rs_game_id);
+            },
+            .choose = [&] { return choose_rom_file(rs_game_id); },
+        });
+
+        if (prompt == 0)
+        {
+            return 0;
+        }
+    }
+
+#endif
 
     while (!recomp::is_rom_valid(rs_game_id))
     {
-        const std::string text = rom_problem + kAppName + " needs your " + kRomName + " N64 ROM.\n\n"
-            "Place it next to the game as rogue_squadron.z64, or choose the file now.";
+        const std::string text = rom_problem + rom_needed + "\n\nPlace it next to the game as rogue_squadron.z64, or choose the file now.";
         const Uint32 flags = rom_problem.empty() ? SDL_MESSAGEBOX_INFORMATION : SDL_MESSAGEBOX_WARNING;
         const int choice = rom_dialog(flags, "ROM needed", text, "Choose ROM...");
 
@@ -844,28 +1178,19 @@ int main(int argc, char* argv[])
             return 0;
         }
 
-        RT64::FileDialog::initialize();
-        const std::filesystem::path picked = RT64::FileDialog::getOpenFilename({ RT64::FileFilter("N64 ROM", "z64,n64,v64") });
-        RT64::FileDialog::finish();
-        rom_problem.clear();
-
-        if (picked.empty()) {
-            continue;
-        }
-
-        const recomp::RomValidationError r = recomp::select_rom(picked, rs_game_id);
-
-        fprintf(stderr, "[ROM] picked %s: validation %d\n", picked.string().c_str(), (int)r);
-
-        if (r == recomp::RomValidationError::Good) {
-            recomp::check_all_stored_roms();
-            continue;
-        }
-
-        rom_problem = rom_problem_text(r);
+        rom_problem = choose_rom_file(rs_game_id);
     }
 
 #endif
+
+    rs64::menucfg::apply_pending_mods();
+
+    // --no-mods: every mod off for this run, the saved mod list untouched.
+    if (env_on("ROGUESQ_NO_MODS"))
+    {
+        recomp::mods::set_mods_off_for_run(true);
+        fprintf(stderr, "[mods] --no-mods: every mod is off for this run\n");
+    }
 
     recomp::start(recomp::Configuration{
         .project_version = { 0, 1, 0 },
@@ -899,6 +1224,7 @@ int main(int argc, char* argv[])
 
                 if (recomp::is_rom_valid(game_id)) {
                     recomp::start_game(game_id);
+                    rs64_queue_light_presets();
                 }
             },
         },
@@ -915,6 +1241,8 @@ int main(int argc, char* argv[])
         },
         .message_queue_control = {},
     });
+
+    rs64_log_run_summary();
 
     return EXIT_SUCCESS;
 }

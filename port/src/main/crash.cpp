@@ -1,5 +1,6 @@
 #include "main/crash.h"
 
+#include <atomic>
 #include <cstdio>
 #include <csignal>
 #include <cstdlib>
@@ -16,6 +17,8 @@
 #include "util/debug_logs.h"
 
 using recomp::dbg::env_on;
+
+namespace rs64::app { void release_pad_effects(); }
 
 #ifdef _WIN32
 
@@ -73,12 +76,25 @@ void print_stack_with_symbols(void** frames, USHORT count) {
 
 #endif
 
+// librecomp's counts of the calls and faults it stubbed or caught.
+extern "C" unsigned recomp_null_call_count(void);
+extern "C" unsigned recomp_fault_caught_count(void);
+
 namespace rs64::crash {
+
+static std::atomic<unsigned> s_crt_reports{0};
+
 #ifdef _WIN32
+
+static char s_last_dump[MAX_PATH] = {};
+
+const char* last_minidump_path() {
+    return s_last_dump;
+}
 
 // Full-memory minidump so we can inspect rdram contents post-mortem.
 // ep may be null (SIGABRT path) — we still capture process+thread state.
-void write_minidump_safe(EXCEPTION_POINTERS* ep)
+bool write_minidump_safe(EXCEPTION_POINTERS* ep)
 {
 
     char path[MAX_PATH];
@@ -96,7 +112,7 @@ void write_minidump_safe(EXCEPTION_POINTERS* ep)
         fprintf(stderr, "[CRASH] CreateFile(%s) failed err=%lu\n",
             path, GetLastError());
 
-        return;
+        return false;
     }
 
     MINIDUMP_EXCEPTION_INFORMATION mei{};
@@ -129,6 +145,7 @@ void write_minidump_safe(EXCEPTION_POINTERS* ep)
 
     if (ok)
     {
+        snprintf(s_last_dump, sizeof(s_last_dump), "%s", path);
         fprintf(stderr, "[CRASH] Minidump written: %s%s\n",
             path, s_full_dump ? " (full memory)" : " (lite)");
     } else {
@@ -136,6 +153,16 @@ void write_minidump_safe(EXCEPTION_POINTERS* ep)
     }
 
     fflush(stderr);
+
+    return ok != FALSE;
+}
+
+// After a crash, DLL detach (which _Exit still runs) can block for good, e.g. Windows.Devices.WiFiDirect with a group up; TerminateProcess skips it.
+[[noreturn]] static void die(UINT code)
+{
+
+    TerminateProcess(GetCurrentProcess(), code);
+    _Exit((int)code);
 }
 
 static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep)
@@ -161,11 +188,81 @@ static LONG WINAPI crash_handler(EXCEPTION_POINTERS* ep)
     fprintf(stderr, "[CRASH] Stack trace (%u frames):\n", (unsigned)count);
     print_stack_with_symbols(frames, count);
     fflush(stderr);
+    rs64::app::release_pad_effects();
     write_minidump_safe(ep);
     fflush(stderr);
 
     return EXCEPTION_CONTINUE_SEARCH;
 }
+
+#if defined(_M_X64)
+
+// Functions LiveRecomp regenerates for mod hooks register no unwind info, so Windows cannot dispatch a fault there to any SEH
+// handler or to crash_handler and the process ends without a report. A vectored handler runs before that dispatch.
+static LONG WINAPI unwindless_fault_handler(EXCEPTION_POINTERS* ep)
+{
+
+    const DWORD code = ep->ExceptionRecord->ExceptionCode;
+
+    if (code < 0xC0000000u || code == 0xE06D7363u)
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    const DWORD64 pc = ep->ContextRecord->Rip;
+    DWORD64 image = 0;
+    HMODULE mod = nullptr;
+    const DWORD flags = GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT;
+
+    if (RtlLookupFunctionEntry(pc, &image, nullptr) || GetModuleHandleExW(flags, (LPCWSTR)pc, &mod))
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    static std::atomic<bool> s_reported{false};
+
+    if (s_reported.exchange(true))
+    {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+
+    fprintf(stderr, "[CRASH] Exception 0x%08lX at 0x%llX in runtime-recompiled code (no unwind info)\n", code, (unsigned long long)pc);
+
+    if (code == EXCEPTION_ACCESS_VIOLATION && ep->ExceptionRecord->NumberParameters >= 2)
+    {
+        fprintf(stderr, "[CRASH] Access violation %s address 0x%llX\n", ep->ExceptionRecord->ExceptionInformation[0] ? "writing" : "reading", (unsigned long long)ep->ExceptionRecord->ExceptionInformation[1]);
+    }
+
+    // The stack cannot be walked from here, so list return addresses into the exe found on it: the likely callers, nearest first.
+    const HMODULE exe = GetModuleHandleW(nullptr);
+    const auto* nt = (const IMAGE_NT_HEADERS*)((const uint8_t*)exe + ((const IMAGE_DOS_HEADER*)exe)->e_lfanew);
+    const uintptr_t lo = (uintptr_t)exe;
+    const uintptr_t hi = lo + nt->OptionalHeader.SizeOfImage;
+    ULONG_PTR stack_lo = 0;
+    ULONG_PTR stack_hi = 0;
+
+    GetCurrentThreadStackLimits(&stack_lo, &stack_hi);
+
+    const uintptr_t* sp = (const uintptr_t*)ep->ContextRecord->Rsp;
+    void* frames[24];
+    USHORT count = 0;
+
+    for (int i = 0; i < 512 && count < 24 && (uintptr_t)(sp + i + 1) <= stack_hi; ++i)
+    {
+        if (sp[i] > lo && sp[i] < hi) frames[count++] = (void*)sp[i];
+    }
+
+    fprintf(stderr, "[CRASH] Likely callers (%u return addresses on the stack):\n", (unsigned)count);
+    print_stack_with_symbols(frames, count);
+    fflush(stderr);
+    rs64::app::release_pad_effects();
+    write_minidump_safe(ep);
+    fflush(stderr);
+
+    return EXCEPTION_CONTINUE_SEARCH;
+}
+
+#endif
 
 void install_exception_filter() {
     SetUnhandledExceptionFilter(crash_handler);
@@ -175,6 +272,11 @@ void install_handlers()
 {
 
     SetUnhandledExceptionFilter(crash_handler);
+
+    // x86 SEH is frame-based, so faults in code without unwind info still reach crash_handler.
+#if defined(_M_X64)
+    AddVectoredExceptionHandler(0, unwindless_fault_handler);
+#endif
 
     // Pinpoints uncaught C++ throws (notably ultramodern::thread_terminated, which
     // must be caught in _thread_func/entrypoint but escapes on any thread lacking
@@ -239,8 +341,9 @@ void install_handlers()
         if (tf) { fputs("\n", tf); fflush(tf); fclose(tf); }
 
         print_stack_with_symbols(frames, count);  // symbolized to stderr when a PDB exists
+        rs64::app::release_pad_effects();
         write_minidump_safe(nullptr);
-        _Exit(3);
+        die(3);
     });
 
     signal(SIGABRT, [](int){
@@ -252,8 +355,9 @@ void install_handlers()
 
         // No EXCEPTION_POINTERS on the abort path — passing nullptr makes
         // VS open the dump without the "unhandled exception" dialog.
+        rs64::app::release_pad_effects();
         write_minidump_safe(nullptr);
-        _Exit(3);
+        die(3);
     });
 
     // Route CRT debug asserts to stderr instead of the blocking dialog.
@@ -267,6 +371,7 @@ void install_handlers()
     _CrtSetReportHook([](int reportType, char* message, int*) -> int
     {
 
+        s_crt_reports.fetch_add(1, std::memory_order_relaxed);
         fprintf(stderr, "[CRT_REPORT type=%d] %s\n", reportType,
             message ? message : "(null)");
         void* frames[48];
@@ -315,17 +420,26 @@ void install_handlers()
                 (unsigned long long)rva);
         }
 
+        rs64::app::release_pad_effects();
         fflush(stderr);
-        _Exit(4);
+        die(4);
     });
 }
 
 #else
 
 // No DbgHelp/minidump support off-Windows; the F12 hotkey path is a no-op.
-void write_minidump_safe(void*) {}
+bool write_minidump_safe(void*) { return false; }
+const char* last_minidump_path() { return ""; }
 void install_exception_filter() {}
 void install_handlers() {}
 
 #endif
+
+void log_suppressed()
+{
+
+    fprintf(stderr, "[suppressed] bounds_reports=%u null_calls=%u faults=%u\n", s_crt_reports.load(), recomp_null_call_count(), recomp_fault_caught_count());
+    fflush(stderr);
+}
 }

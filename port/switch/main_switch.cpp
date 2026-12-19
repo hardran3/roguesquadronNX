@@ -24,6 +24,7 @@
 #include "audio/audio.h"
 #include "game/hook_helpers.h"
 #include "game/upstream_compat.h"
+#include "game/menus/menu_config.h"
 #include "util/debug_logs.h"
 #include "nx_cheats.h"
 #include "nx_settings.h"
@@ -78,7 +79,9 @@ extern "C" volatile uint8_t* volatile g_recomp_rdram_for_wp_raw;
 extern "C" void rs64_asset_overrides_init();
 extern "C" void rs64_camera_shots_init();
 extern "C" void rs64_mod_levels_init();
+extern "C" void rs64_ships_init();
 extern "C" void rs64_menu_config_init(void);
+void rs64_queue_light_presets();
 
 // As src/main/main.cpp: the game's hooks find RDRAM through this global, and the asset tables load first.
 extern "C" void rs64_entrypoint_with_rdram_capture(uint8_t* rdram, recomp_context* ctx) {
@@ -86,6 +89,7 @@ extern "C" void rs64_entrypoint_with_rdram_capture(uint8_t* rdram, recomp_contex
     rs64_asset_overrides_init();
     rs64_camera_shots_init();
     rs64_mod_levels_init();
+    rs64_ships_init();
     recomp_entrypoint(rdram, ctx);
 }
 
@@ -95,7 +99,7 @@ extern "C" unsigned long long cvnx_ms_since_boot() { return armTicksToNs(armGetS
 namespace {
     const std::filesystem::path DATA_DIR = "sdmc:/switch/rs64recomp";
     std::u8string GAME_ID = u8"rs64.n64.us.1.0";
-    const std::string VERSION_STRING = "1.0.1";
+    const std::string VERSION_STRING = "1.0.5";
 
     // With the time since the console booted, to see where the start of the game goes.
     void step(const char* what) {
@@ -328,6 +332,7 @@ int main(int argc, char** argv) {
     if (!ensure_rom()) {
         return EXIT_FAILURE;
     }
+    rs64::menucfg::apply_pending_mods();
 
     // The game starts once the renderer is up (gfx_init_callback), as on PC.
     (void)argc;
@@ -366,6 +371,7 @@ int main(int argc, char** argv) {
             .gfx_init_callback = [] {
                 if (recomp::is_rom_valid(GAME_ID)) {
                     recomp::start_game(GAME_ID);
+                    rs64_queue_light_presets();
                 }
             },
         },

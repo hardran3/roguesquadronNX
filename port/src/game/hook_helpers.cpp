@@ -1,22 +1,16 @@
 // Host entry points for the [[patches.hook]] entries in rogue_squadron.toml. Hook code is
 // generated MIPS C with no host headers, so anything it needs from the host is extern "C" here.
 
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <unordered_map>
 #include <cstring>
 #include <algorithm>
 #include <atomic>
-#include <thread>
 #include <chrono>
-#include <filesystem>
-#include <fstream>
-#include <functional>
+#include <thread>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
-#include <array>
-#include <span>
-#include <variant>
 #include <vector>
 
 #ifdef _WIN32
@@ -27,26 +21,33 @@
 #endif
 
 #include "librecomp/game.hpp"
-#include "librecomp/mods.hpp"
-#include "librecomp/patcher.hpp"
+#include "ultramodern/ultramodern.hpp"
 #include "recomp.h"
+#include "rs64_toml_hooks.h"
 #include "video/video_config.h"
 #include "util/debug_logs.h"
 #include "game/hook_helpers.h"      // declares the exports defined below (g_vi_tick, rs64_cine_iter_get, …)
-#include "game/upstream_compat.h"   // rs64_vi_driven, rs64_fb_guards_mask
+#include "main/renderdoc_capture.h"
+#include "game/upstream_compat.h"   // rs64_fb_guards_mask
 #include "game/game_state.h"
-#include "game/camera_shots.h"
-#include "game/mod_levels.h"
-#include "lockstep/lockstep_core.h"
-#include "rs64/camera_shots.h"
+#include "game/game_rate.h"
+#include "game/nav_sequencer.h"
 #include "host_api/host_api.h"
-#include <deque>
+#include "lockstep/lockstep_core.h"
+#include "game/mod_content/asset_overrides.h"
+#include "game/mod_content/level_environment.h"
+#include "game/lang/lang.h"
 #include "util/mips_call.h"
+#include "util/rdram_words.h"
+#include "util/host_ram_map.h"
+#include "hle/rt64_rs64_host.h"
+#include "hle/rt64_rs64_hud.h"
 #include "hle/rt64_rs64_transition.h"
 
 using recomp::dbg::env_str;
 using recomp::dbg::env_on;
 using recomp::dbg::env_int;
+using namespace rs64::mips;
 
 // Diagnostic-only helper bodies (DL dumps, medal-probe, hook log sink) compile
 // to no-op stubs in Release so the symbols still link for the recomp's calls.
@@ -67,11 +68,17 @@ static float env_mult(const char* name, float def) {
 }
 
 // Draw distance multiplier for the camera far plane and object culls: the in-game DRAW DISTANCE setting (roguesq_video.json), live; ROGUESQ_DRAW_DIST overrides.
+// Capped while the game draws its own terrain, whose grid breaks up further out.
 static float draw_dist_setting() {
 
     static const float s_env = env_mult("ROGUESQ_DRAW_DIST", 0.0f);
+    const float d = (s_env > 0.0f) ? s_env : rs64::video::draw_distance();
 
-    return (s_env > 0.0f) ? s_env : rs64::video::draw_distance();
+    return (rs64_static_terrain_mode() == 1) ? d : std::min(d, rs64::video::kLegacyTerrainDrawDistanceMax);
+}
+
+extern "C" float rs64_draw_dist_setting(void) {
+    return draw_dist_setting();
 }
 
 static float terrain_dist_setting() {
@@ -81,7 +88,10 @@ static float terrain_dist_setting() {
     return std::min((s_env > 0.0f) ? s_env : draw_dist_setting(), 2.5f);
 }
 
-// Cutscenes keep the game's own view distance and fog per shot unless the player opts out (keepCutsceneDrawDistance; ROGUESQ_CINE_DRAW_DIST=0/1 overrides).
+extern "C" int rs64_crawl_playing(void);
+
+// Cutscenes, mission camera sequences and the opening crawl keep the game's own view distance and fog per shot unless the player opts out (keepCutsceneDrawDistance;
+// ROGUESQ_CINE_DRAW_DIST=0/1 overrides).
 static bool game_owns_view_setting()
 {
 
@@ -90,22 +100,232 @@ static bool game_owns_view_setting()
     return (s_env >= 0) ? (s_env != 0) : rs64::video::keep_cutscene_draw_distance();
 }
 
+// Skip Intro: on for a boot target past the intro, or with the player's setting; ROGUESQ_SKIP_INTRO=0/1 overrides. Never under a cutscene: target, which plays through the boot intro call.
+extern "C" int rs64_skip_intro(void)
+{
+
+    static const std::string s_target = [] {
+
+        const char* target = env_str("ROGUESQ_BOOT_TARGET");
+
+        return std::string(target ? target : "");
+    }();
+
+    static const int s_env = env_int("ROGUESQ_SKIP_INTRO", -1);
+
+    if (s_target.rfind("cutscene:", 0) == 0) return 0;
+    if (s_env >= 0) return s_env != 0;
+
+    return (!s_target.empty() && s_target.rfind("demo:", 0) != 0) || rs64::video::skip_intro();
+}
+
+// The co-op client sets the flag "skip_any_cutscene" so it can follow the host's skip of a scene it has not seen.
+extern "C" int rs64_skip_any_cutscene(void) {
+    return rs64::video::skip_any_cutscene() || rs64::host::flag("skip_any_cutscene") != 0;
+}
+
+// Skip Any Cutscene in a mission camera sequence: an A, B or START press ends the sequence. Flag "mission_camera" is set while one runs and its skip is counted with the cutscene skips, so the co-op host's skip reaches the client as the cutscene ones do.
+static bool s_mission_camera_skipping = false;
+static bool s_mission_camera_ticked = false;
+static bool s_mission_camera_skip_held = true;
+static bool s_mission_camera_running = false;
+static float s_mission_camera_seconds = 0.0f;
+
+// Once a mission frame, where the pads are read: a frame with no camera tick since the last ends the sequence.
+extern "C" void rs64_mission_camera_skip_frame(uint16_t held_buttons)
+{
+
+    // A, B (fire) or START, as the cutscene skip takes.
+    const bool held = (held_buttons & 0xD000) != 0;
+    const bool pressed = held && !s_mission_camera_skip_held;
+
+    s_mission_camera_skip_held = held;
+
+    if (!s_mission_camera_ticked)
+    {
+        if (s_mission_camera_running)
+        {
+            rs64::host::set_flag("mission_camera", 0);
+        }
+
+        s_mission_camera_skipping = false;
+        s_mission_camera_running = false;
+        return;
+    }
+
+    s_mission_camera_ticked = false;
+
+    if (!s_mission_camera_running)
+    {
+        s_mission_camera_running = true;
+        s_mission_camera_seconds = 0.0f;
+        rs64::host::set_flag("mission_camera", 1);
+
+        fprintf(stderr, "[cutscene] mission camera sequence started (recording frame %u)\n", rs64_ls_mission_frame());
+    }
+
+    s_mission_camera_seconds += rs64_rate_scale() / 30.0f;
+
+    // Presses in the first second are a player still flying (A boosts) as the sequence cut in, not a skip.
+    constexpr float kSkipDelaySeconds = 1.0f;
+
+    if (pressed && s_mission_camera_seconds >= kSkipDelaySeconds && !s_mission_camera_skipping && rs64_skip_any_cutscene())
+    {
+        s_mission_camera_skipping = true;
+        rs64_state_count_cutscene_skip();
+
+        fprintf(stderr, "[cutscene] mission camera sequence skipped (recording frame %u)\n", rs64_ls_mission_frame());
+    }
+}
+
+// A camera item counts its hold down only while it drives the view, so a tick marks a running sequence.
+extern "C" int rs64_mission_camera_tick(void)
+{
+
+    s_mission_camera_ticked = true;
+
+    return s_mission_camera_skipping ? 1 : 0;
+}
+
+static float s_level_fog_frac = 0.9f;
+
+extern "C" void rs64_level_fog_frac(float frac) {
+    s_level_fog_frac = frac;
+}
+
+static std::atomic<int> s_level_fog_reach{(int)rs64env::FogReach::Auto};
+
+extern "C" void rs64_level_fog_reach(int reach) {
+    s_level_fog_reach = reach;
+}
+
 static bool game_owns_view() {
-    return game_owns_view_setting() && rs64_state_in_cinematic();
+    return game_owns_view_setting() && (rs64_state_in_cinematic() || rs64_crawl_playing() || s_mission_camera_running);
 }
 
 extern "C" float rs64_draw_dist(void)
 {
-    return rs64::video::effective_draw_distance(draw_dist_setting(), game_owns_view(), rs64_state_level());
+    return rs64::video::effective_draw_distance(draw_dist_setting(), game_owns_view());
 }
 
-// Terrain reach and fog multiplier, following the draw distance unless ROGUESQ_TERRAIN_DIST overrides. Capped at 2.5 (128-cell grid).
+// Terrain renderer for RT64: 1 = the whole-map pass draws the HMP map and drops the game's terrain records (default), 0 = the game's own terrain ("legacyTerrain"),
+// 2 = each record draws its cell from the map (validation). ROGUESQ_F5_STATIC_TERRAIN overrides.
+extern "C" int rs64_static_terrain_mode(void)
+{
+
+    static const int s_env = env_int("ROGUESQ_F5_STATIC_TERRAIN", -1);
+
+    if (s_env >= 0) return s_env;
+
+    return rs64::video::legacy_terrain() ? 0 : 1;
+}
+
+extern "C" int rs64_terrain_tessellation(void)
+{
+
+    static const int s_env = env_int("ROGUESQ_F5_STATIC_TERRAIN_SUB", 0);
+
+    if (s_env > 0) return std::min(s_env, rs64::video::kTerrainTessellationMax);
+
+    return rs64::video::terrain_tessellation();
+}
+
+extern "C" int rs64_demo_interpolating(void)
+{
+    return rs64::video::demo_interpolating() ? 1 : 0;
+}
+
+// The map pass drops land past the fog end, where the game draws no terrain and its sky sits below the map's horizon.
+extern "C" int rs64_terrain_fog_clip(void) {
+    return 1;
+}
+
+static bool terrain_pass_on() {
+    return rs64_static_terrain_mode() == 1;
+}
+
+// Terrain grid reach, following the draw distance unless ROGUESQ_TERRAIN_DIST overrides. Capped at 2.5 (128-cell grid); stock reach while the
+// terrain pass draws the map, since the grid's records are dropped.
 extern "C" float rs64_terrain_dist(void)
 {
-    return rs64::video::effective_draw_distance(terrain_dist_setting(), game_owns_view(), rs64_state_level());
+
+    if (terrain_pass_on()) return 1.0f;
+
+    return rs64::video::effective_draw_distance(terrain_dist_setting(), game_owns_view());
 }
 
-// ROGUESQ_LOG_FOG=1: level, far-range base D and its bounds, fog start/end/color the game set, cutscene flag and our multipliers, on change.
+static std::atomic<uint32_t> s_level_fog_rgb{0};
+
+// The fog colour the game set this frame (setFog bytes 0x8011A873..75), for the draws RT64 fogs itself.
+extern "C" void rs64_fog_color_note(uint8_t* rdram) {
+    s_level_fog_rgb = (rb(rdram, 0x8011A873u) << 16) | (rb(rdram, 0x8011A874u) << 8) | rb(rdram, 0x8011A875u);
+}
+
+extern "C" uint32_t rs64_level_fog_rgb(void) {
+    return s_level_fog_rgb;
+}
+
+static float fog_reach() {
+    return terrain_pass_on() ? rs64_draw_dist() : rs64_terrain_dist();
+}
+
+// A level whose fog starts early (Nonnah, 0.3 of the far plane), or one set to it, keeps its stock fog past the stock view and thins it out to the draw distance instead.
+static bool fog_tail_on()
+{
+
+    const auto reach = (rs64env::FogReach)s_level_fog_reach.load();
+    const bool thin = (reach == rs64env::FogReach::Thin) || ((reach == rs64env::FogReach::Auto) && (s_level_fog_frac < 0.85f));
+
+    return thin && (fog_reach() > 1.0f);
+}
+
+// Fog start/end multiplier: the terrain reach, or the whole draw distance while the terrain pass draws the map. A level set to Stock holds its fog wall.
+extern "C" float rs64_fog_dist(void)
+{
+
+    if (((rs64env::FogReach)s_level_fog_reach.load() == rs64env::FogReach::Stock) || fog_tail_on())
+    {
+        return 1.0f;
+    }
+
+    return fog_reach();
+}
+
+// The linear fog value at the scaled far plane, where the fog tail reaches full (0 = stock fog). Fog is linear in 1/depth from start f*e to end e.
+extern "C" float rs64_fog_tail_end(void)
+{
+
+    if (!fog_tail_on()) return 0.0f;
+
+    const float f = s_level_fog_frac;
+
+    return (1.0f / f - 1.0f / fog_reach()) / (1.0f / f - 1.0f);
+}
+
+// The game's text slot for the language setting: a built-in's own slot, 0 (English fallback) for a mod language, -1 when unset.
+extern "C" int rs64_language(void)
+{
+
+    const std::string code = rs64::video::language();
+
+    if (code.empty()) return -1;
+
+    return rs64::lang::active() ? 0 : rs64::lang::builtin_slot(code);
+}
+
+extern "C" void rs64_set_language(int lang)
+{
+
+    const std::vector<std::string> codes = rs64::lang::codes();
+
+    if (lang < 0 || lang >= (int)codes.size()) return;
+
+    rs64::video::set_language(codes[lang]);
+
+    fprintf(stderr, "[lang] language %d chosen in the menu\n", lang);
+}
+
+// ROGUESQ_LOG_FOG=1: recording frame, level, far-range base D and its bounds, fog start/end/color the game set, cutscene flag and our multipliers, on change.
 extern "C" void rs64_fog_probe(uint8_t* rdram)
 {
 
@@ -113,13 +333,10 @@ extern "C" void rs64_fog_probe(uint8_t* rdram)
 
     if (!s_on) return;
 
-    auto rw = [&](uint32_t a) { return *reinterpret_cast<uint32_t*>(rdram + (a - 0x80000000u)); };
-    auto rf = [&](uint32_t a) { uint32_t u = rw(a); float f; std::memcpy(&f, &u, 4); return f; };
-    auto rb = [&](uint32_t a) { return (uint32_t)rdram[(a - 0x80000000u) ^ 3u]; };
-    const uint32_t level = rw(0x80130B70u);
-    const uint32_t rgb = (rb(0x8011A873u) << 16) | (rb(0x8011A874u) << 8) | rb(0x8011A875u);
-    const int cine = rs64_state_in_cinematic();
-    const float cur[6] = { rf(0x8009DEACu), rf(0x80130C54u), rf(0x80130C58u), rf(0x8011A878u), rf(0x8011A87Cu), rs64_draw_dist() * 1000.0f + rs64_terrain_dist() };
+    const uint32_t level = rw(rdram, 0x80130B70u);
+    const uint32_t rgb = (rb(rdram, 0x8011A873u) << 16) | (rb(rdram, 0x8011A874u) << 8) | rb(rdram, 0x8011A875u);
+    const int cine = rs64_state_in_cinematic() || s_mission_camera_running;
+    const float cur[6] = { rf(rdram, 0x8009DEACu), rf(rdram, 0x80130C54u), rf(rdram, 0x80130C58u), rf(rdram, 0x8011A878u), rf(rdram, 0x8011A87Cu), rs64_draw_dist() * 1000.0f + rs64_terrain_dist() };
     static float s_last[6] = {};
     static uint32_t s_level = ~0u, s_rgb = ~0u;
     static int s_cine = -1;
@@ -131,14 +348,15 @@ extern "C" void rs64_fog_probe(uint8_t* rdram)
     s_rgb = rgb;
     s_cine = cine;
 
-    fprintf(stderr, "[fog] level=%u D=%.3f range=%.2f..%.2f fog=%.1f..%.1f rgb=%06X cine=%d dd=%.2f td=%.2f\n",
-            level, cur[0], cur[1], cur[2], cur[3], cur[4], rgb, cine, rs64_draw_dist(), rs64_terrain_dist());
+    fprintf(stderr, "[fog] frame=%u level=%u D=%.3f range=%.2f..%.2f fog=%.1f..%.1f rgb=%06X cine=%d dd=%.2f td=%.2f\n",
+            rs64_ls_mission_frame(), level, cur[0], cur[1], cur[2], cur[3], cur[4], rgb, cine, rs64_draw_dist(), rs64_terrain_dist());
     fflush(stderr);
 }
 
 // Level terrain cell budget scale, evaluated at each level load: ROGUESQ_TGRID_BUDGET_MULT (1-2), default 2 when terrain distance is 2x or more.
+// Stock under the terrain pass, whose grid keeps the stock reach: a bigger budget moves the game's heap allocations and so the game state.
 // 3x exhausts the game heap and the level load stalls; N is also capped at 6553 (u16 vertex-block indices up to 10N-4).
-// Set around setupCutsceneLevel's loadLevelAssets call (the classifier may not report "cinematic" yet at load); cutscene levels keep the stock budget while cutscenes keep their own view.
+// Set around setupCutsceneLevel's loadLevelAssets call (the classifier may not report "cinematic" yet at load); cutscene levels keep the stock budget while cutscenes keep their own view, doubled on legacy terrain, whose full frame (no TV overscan, wider in widescreen) runs the stock mesh pool dry.
 static bool s_cutscene_level_load = false;
 extern "C" void rs64_cutscene_level_load(int on) {
     s_cutscene_level_load = on != 0;
@@ -149,7 +367,7 @@ extern "C" uint32_t rs64_tgrid_budget(uint32_t original)
 
     static const int s_env = env_int("ROGUESQ_TGRID_BUDGET_MULT", 0);
     const bool cutscene_level = s_cutscene_level_load && game_owns_view_setting();
-    const uint32_t s_mult = cutscene_level ? 1u : (uint32_t)std::clamp(s_env > 0 ? s_env : (terrain_dist_setting() >= 2.0f ? 2 : 1), 1, 2);
+    const uint32_t s_mult = cutscene_level ? (terrain_pass_on() ? 1u : 2u) : (uint32_t)std::clamp(s_env > 0 ? s_env : ((!terrain_pass_on() && terrain_dist_setting() >= 2.0f) ? 2 : 1), 1, 2);
     const uint32_t n = original * s_mult;
     static const bool s_log = env_on("ROGUESQ_LOG_TERRAIN_GRID");
 
@@ -186,8 +404,7 @@ extern "C" void rs64_terrain_grid_log(int32_t minX, int32_t width, int32_t minZ,
 }
 
 // Terrain grid tables relocated into host-only RDRAM above the game's 8 MB, sized for the 128-stride patches (not optional).
-// 0x80A00000-0x80A01FFF is the F5 renderer's vertex/viewport scratch, so the tables start at 0x80B00000.
-static constexpr uint32_t RS64_TGRID_BASE = 0x80B00000u;
+static constexpr uint32_t RS64_TGRID_BASE = RS64_HR_TGRID;
 extern "C" uint32_t rs64_tgrid_base(uint32_t original) {
 
     switch (original) {
@@ -202,7 +419,111 @@ extern "C" uint32_t rs64_tgrid_base(uint32_t original) {
 
 // Zeroes the relocated terrain grid tables at level load, as a fresh level would find the originals.
 extern "C" void rs64_tgrid_clear(uint8_t* rdram) {
-    std::memset(rdram + (RS64_TGRID_BASE - 0x80000000u), 0, 0x20000);
+    std::memset(rdram + (RS64_TGRID_BASE - 0x80000000u), 0, RS64_HR_TGRID_END - RS64_HR_TGRID);
+}
+
+// VR: a spin-out sets up the crash camera (spawnRandomizedEffectBurst: holds the current camera pose, looks at the craft) instead of a random orbit
+// or the cockpit spinning with the craft. a0 of the hooked function ($s4) is the player.
+extern "C" void rs64_vr_death_camera(uint8_t* rdram, recomp_context* ctx)
+{
+
+    constexpr uint32_t kCrashCamera = 0x800514A0u;
+
+    if (!rs64_vr_active())
+    {
+        return;
+    }
+
+    mips_call(rdram, ctx, kCrashCamera, { (uint32_t)ctx->r20 });
+}
+
+// STARTING VIEW: $s0 is the player + 4, its view index at +0x1C8. Demos, recordings and replays keep the game's view, VR its own cockpit handling,
+// and the AT-ST level (0x14) has its own view set.
+extern "C" void rs64_start_view(uint8_t* rdram, recomp_context* ctx)
+{
+
+    constexpr uint32_t kCurrentLevel = 0x80130B70u;
+    constexpr uint32_t kAtStLevel = 0x14u;
+
+    const int view = rs64::video::start_view();
+
+    if (view == rs64::video::kStandardView || rs64_vr_active() || rs64_ls_any_session() || rs64::ls::demo_active(rdram) || rw(rdram, kCurrentLevel) == kAtStLevel)
+    {
+        return;
+    }
+
+    ww(rdram, (uint32_t)ctx->r16 + 0x1C8u, (uint32_t)view);
+}
+
+// AUTO BANK off: the stick turn adds no roll. Demos, recordings and replays keep the game's turn so their input plays back the same.
+extern "C" int rs64_auto_bank_off(uint8_t* rdram)
+{
+
+    return !rs64::video::auto_bank() && !rs64_ls_any_session() && !rs64::ls::demo_active(rdram);
+}
+
+// VR: the head can look anywhere, so the forward view trapezoid becomes a square around the camera cell (cx, cz) reaching as far as the trapezoid did.
+// One corner order always: a thin trapezoid's winding flips (Mos Eisley's intro), and a square copying it reversed binned no cells, so no terrain.
+static void vr_terrain_square(uint8_t* rdram, float cx, float cz)
+{
+
+    float reach = 0.0f;
+
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t p = 0x80130C10u + (i + 1) * 0xCu;
+
+        reach = std::max(reach, std::max(std::fabs(rf(rdram, p) - cx), std::fabs(rf(rdram, p + 8) - cz)));
+    }
+
+    const float sx[4] = { -1.0f, 1.0f, 1.0f, -1.0f };
+    const float sz[4] = { -1.0f, -1.0f, 1.0f, 1.0f };
+
+    for (uint32_t i = 0; i < 4; i++) {
+        const uint32_t p = 0x80130C10u + (i + 1) * 0xCu;
+
+        wf(rdram, p, cx + sx[i] * reach);
+        wf(rdram, p + 8, cz + sz[i] * reach);
+    }
+}
+
+static std::atomic<int64_t> s_cockpit_ms{ -1000 };
+
+static int64_t steady_ms()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// VR: the cockpit view drew this frame (refreshEffectObjectCamerasAndState hook).
+extern "C" void rs64_cockpit_mark(void)
+{
+    s_cockpit_ms.store(steady_ms(), std::memory_order_relaxed);
+}
+
+// 1 while the cockpit view is drawing: marked within the last quarter second, so RT64 reading a frame later still sees it.
+extern "C" int rs64_vr_cockpit_view(void)
+{
+    return (steady_ms() - s_cockpit_ms.load(std::memory_order_relaxed)) < 250 ? 1 : 0;
+}
+
+// Between binPolygonIntoTerrainGrid and streamTerrainGridCellsByDistance: every binned cell gets the full altitude band (highest 127, lowest -128).
+// The bin writes the band the game camera can see; looking up (VR head down, or a climb past the Sullust capacitor), it sits above the ground and streaming dropped the ground below.
+extern "C" void rs64_terrain_full_band(uint8_t* rdram)
+{
+
+    constexpr uint32_t kCells = 128u * 128u;
+    constexpr int8_t kUncovered = -128;
+
+    int8_t* top =reinterpret_cast<int8_t*>(rdram + (rs64_tgrid_base(0x80130DB0u) - 0x80000000u));
+    int8_t* bottom = reinterpret_cast<int8_t*>(rdram + (rs64_tgrid_base(0x80131DB0u) - 0x80000000u));
+
+    for (uint32_t i = 0; i < kCells; i++) {
+        if ((top[i] == kUncovered) && (bottom[i] == kUncovered)) {
+            continue;
+        }
+
+        top[i] = 127;
+        bottom[i] = kUncovered;
+    }
 }
 
 // Keeps the terrain view box inside the 128-cell grid (far corners within 62 cells of the camera). ROGUESQ_TGRID_MAP_CLAMP=1 also clamps to the map bounds; off by default, since vanilla draws past the map edge by repeating edge tiles.
@@ -210,26 +531,125 @@ extern "C" void rs64_tgrid_clamp_polygon(uint8_t* rdram)
 {
 
     constexpr float R = 62.0f;
-    auto rf = [&](uint32_t a) { uint32_t u = *reinterpret_cast<uint32_t*>(rdram + (a - 0x80000000u)); float f; std::memcpy(&f, &u, 4); return f; };
-    auto wf = [&](uint32_t a, float f) { uint32_t u; std::memcpy(&u, &f, 4); *reinterpret_cast<uint32_t*>(rdram + (a - 0x80000000u)) = u; };
-    auto rh = [&](uint32_t a) { return *reinterpret_cast<uint16_t*>(rdram + ((a ^ 2u) - 0x80000000u)); };
     static const bool s_map_clamp = env_on("ROGUESQ_TGRID_MAP_CLAMP", false);
-    const float mapW = s_map_clamp ? (float)rh(0x80136DF8u) : 0.0f, mapH = s_map_clamp ? (float)rh(0x80136DFAu) : 0.0f;
-    const float cx = rf(0x80130C10u), cz = rf(0x80130C18u);
+    const float mapW = s_map_clamp ? (float)rh(rdram, 0x80136DF8u) : 0.0f, mapH = s_map_clamp ? (float)rh(rdram, 0x80136DFAu) : 0.0f;
+    const float cx = rf(rdram, 0x80130C10u), cz = rf(rdram, 0x80130C18u);
+
+    if (rs64_vr_active())
+    {
+        vr_terrain_square(rdram, cx, cz);
+    }
 
     for (uint32_t i = 1; i <= 4; i++) {
         const uint32_t p = 0x80130C10u + i * 0xCu;
-        float x = std::clamp(rf(p), cx - R, cx + R);
-        float z = std::clamp(rf(p + 8), cz - R, cz + R);
+        float x = std::clamp(rf(rdram, p), cx - R, cx + R);
+        float z = std::clamp(rf(rdram, p + 8), cz - R, cz + R);
 
         if (mapW > 1.0f && mapH > 1.0f) {
             x = std::clamp(x, 0.0f, mapW - 1.0f);
             z = std::clamp(z, 0.0f, mapH - 1.0f);
         }
 
-        wf(p, x);
-        wf(p + 8, z);
+        wf(rdram, p, x);
+        wf(rdram, p + 8, z);
     }
+}
+
+// ---- Widescreen HUD placement ----
+
+extern "C" float rs64_aspect_scale(void);
+
+// Native pixels the edge HUD moves outward this frame in a view `width` wide: 0 outside missions, in 4:3 or at placement 0.
+// The results screen and menus (menu overlay) keep numMissionObjectives 0x80130B17 set after the last mission, so the overlay decides too.
+static float hud_shift(const uint8_t* rdram, float width)
+{
+
+    // VR places the HUD itself; a shift moves the radar disc by a different amount than its ring there.
+    if (g_active_overlay != 0 || rb(rdram, 0x80130B17u) == 0 || rs64_vr_active()) return 0.0f;
+
+    return rs64hud::shiftNative(width, rs64::video::hud_placement(), rs64_aspect_scale());
+}
+
+// drawSubtitleText 0x80015EF8, before the element's first command goes to the display-list pointer it is already called at (0x8011DC58; s3 = element, s1 = view):
+// the RT64 HUD marker naming its side goes first. Every element gets one, so a centred element clears the last side.
+extern "C" void rs64_hud_mark_element(uint8_t* rdram, recomp_context* ctx)
+{
+
+
+    const float width = (float)(int32_t)rw(rdram, (uint32_t)ctx->r17 + 0x10u);
+    const bool shifted = hud_shift(rdram, width) > 0.0f;
+
+    // VR needs the marker in every display mode: it is how RT64 knows a texrect is HUD.
+    if (!shifted && !rs64_vr_active()) return;
+
+    const uint32_t item = (uint32_t)ctx->r19;
+    const rs64hud::Side side = shifted ? rs64hud::classify(item, rf(rdram, item + 0x18u), rw(rdram, item + 0x14u), width) : rs64hud::None;
+    const uint32_t p = rw(rdram, 0x8011DC58u);
+
+    ww(rdram, p, rs64hud::markerW0(side));
+    ww(rdram, p + 4u, 0);
+    ww(rdram, 0x8011DC58u, p + 8u);
+}
+
+// refreshEffectObjectCamerasAndState 0x80053148: the HUD pass (s1 + 8 = its view, scene root = the radar node) with its camera just reset to identity.
+// Moving the radar node by the distance RT64 gives the 2D pieces keeps the disc inside its ring.
+static uint32_t s_radar_node = 0;
+static uint32_t s_radar_restore = 0;
+static uint32_t s_radar_restore_bits = 0;
+
+extern "C" void rs64_hud_shift_radar(uint8_t* rdram, recomp_context* ctx)
+{
+
+
+    const uint32_t view = (uint32_t)ctx->r17 + 8u;
+    const float width = (float)(int32_t)rw(rdram, view + 0x10u);
+    const float height = (float)(int32_t)rw(rdram, view + 0x14u);
+    const float shift = hud_shift(rdram, width);
+    const uint32_t root = rw(rdram, view);
+    const uint32_t div = rw(rdram, 0x8011A838u);
+
+    if (shift <= 0.0f || height <= 0.0f || div == 0 || root < 0x80000000u || root >= 0x80800000u) return;
+
+    // setupCameraMatrices' perspective: fovy at view + 0x20, aspect = W/H * [0x8011A844] / [0x8011A838] * [0x8011A840].
+    const float aspect = width / height * (float)rw(rdram, 0x8011A844u) / (float)div * rf(rdram, 0x8011A840u);
+    const float p00 = 1.0f / (std::tan(rf(rdram, view + 0x20u) * 3.14159265f / 360.0f) * aspect);
+
+    if (!(p00 > 0.0f)) return;
+
+    // The radar node is the pass's root, except while the pause emblem comes in or goes out: the root is then the emblem's scene, which still
+    // draws the radar, so the last radar node is moved instead. The node, not the camera, moves, so the emblem stays centred.
+    const float halfWidth = width * 0.5f;
+    auto side_of = [&](uint32_t node) {
+
+        const float z = rf(rdram, node + 0x48u);
+
+        return z > 0.0f ? rs64hud::classify(node, p00 * rf(rdram, node + 0x40u) / z * halfWidth, 0, width) : rs64hud::None;
+    };
+
+    if (side_of(root) != rs64hud::None) s_radar_node = root;
+
+    const rs64hud::Side side = s_radar_node != 0 ? side_of(s_radar_node) : rs64hud::None;
+
+    if (side == rs64hud::None) return;
+
+    // The node's translation in its 3x4 transform at +0x1C; put back by rs64_hud_radar_restore once the pass is drawn.
+    const uint32_t tx = s_radar_node + 0x40u;
+    const float dx = shift * rf(rdram, tx + 8u) / (p00 * halfWidth);
+    const float moved = rf(rdram, tx) + ((side == rs64hud::Right) ? dx : -dx);
+
+    s_radar_restore = tx;
+    s_radar_restore_bits = rw(rdram, tx);
+    wf(rdram, tx, moved);
+}
+
+// setupCameraMatrices after the scene traversal: the radar node's own translation back.
+extern "C" void rs64_hud_radar_restore(uint8_t* rdram)
+{
+
+    if (s_radar_restore == 0) return;
+
+    rs64::mips::ww(rdram, s_radar_restore, s_radar_restore_bits);
+    s_radar_restore = 0;
 }
 
 // ---- Boot target ----
@@ -271,6 +691,14 @@ extern "C" int rs64_boot_target_level(int* craft_out) {
 extern "C" { volatile int g_current_scene = -1; }
 extern "C" { volatile unsigned g_op_bf_count = 0; }
 
+// ROGUESQ_LOG_HOOKS=1 in a Debug build: hook code that gathers extra state for rs64_dbg_log4 checks this first.
+extern "C" int rs64_dbg_hooks_on(void)
+{
+
+    static const bool on = RS64_DIAG && env_on("ROGUESQ_LOG_HOOKS");
+    return on ? 1 : 0;
+}
+
 // ROGUESQ_LOG_HOOKS=1: stderr for hook code.
 extern "C" void rs64_dbg_log4(const char* tag, unsigned a, unsigned b, unsigned c, unsigned d)
 {
@@ -307,11 +735,60 @@ extern "C" void rs64_dbg_log4(const char* tag, unsigned a, unsigned b, unsigned 
 // ---- Cinematic loop landmark counter ----
 
 // Ticked by the cinematicLoopBody hook; read by the f5-dl-validate landmark, the
-// render-context RDRAM-on-iter snapshot, and the ROGUESQ_CINE_HOLD_ITER pacer.
+// render-context RDRAM-on-iter snapshot.
 static std::atomic<uint64_t> g_cine_iter{0};
 
 extern "C" unsigned long long rs64_cine_iter_get(void) { return g_cine_iter.load(std::memory_order_relaxed); }
 extern "C" void rs64_cine_iter_tick(unsigned iter) { g_cine_iter.store(iter, std::memory_order_relaxed); }
+
+// A mod cutscene's fade in borrows the ending's full-screen overlay. It starts at zero speed so the game's own ramp, which would end the cutscene, leaves it alone.
+static constexpr int kCutFadeFrames = 30;
+static bool s_cut_fade_wanted = false;
+static int s_cut_fade_left = 0;
+
+extern "C" void rs64_cut_fade_request(void) { s_cut_fade_wanted = true; }
+extern "C" int rs64_cut_fade_active(void) { return s_cut_fade_left > 0; }
+
+extern "C" void rs64_cut_fade_tick(uint8_t* rdram, recomp_context* ctx)
+{
+
+    using namespace rs64::mips;
+
+    static constexpr uint32_t kOverlay = 0x800B0934u;
+    static constexpr uint32_t kOverlayTable = 0x800B0AFCu;
+
+    if (s_cut_fade_wanted)
+    {
+        s_cut_fade_wanted = false;
+
+        // Only the loop's frame holds the screen size at sp+0x18 that cinematicInitializer reads.
+        if (!rw(rdram, kOverlay))
+        {
+            mips_call(rdram, ctx, 0x800AF408u, { rw(rdram, kOverlayTable), (uint32_t)ctx->r29 + 0x18u, 0u });
+            s_cut_fade_left = kCutFadeFrames;
+        }
+    }
+
+    const uint32_t overlay = rw(rdram, kOverlay);
+
+    if (!s_cut_fade_left || !overlay)
+    {
+        s_cut_fade_left = 0;
+
+        return;
+    }
+
+    --s_cut_fade_left;
+
+    if (s_cut_fade_left)
+    {
+        wb(rdram, rw(rdram, overlay + 0xCu) + 0x2Fu, (uint8_t)(255 * s_cut_fade_left / kCutFadeFrames));
+
+        return;
+    }
+
+    mips_call(rdram, ctx, 0x800AF60Cu, { rw(rdram, kOverlayTable), (uint32_t)ctx->r29 + 0x18u });
+}
 
 // ---- Pacing ----
 
@@ -331,94 +808,8 @@ extern "C" void rs64_cine_yield(void) {
     }
 }
 
-// ROGUESQ_ATTRIBUTION_SLEEP_MS=N per attribution iteration (default 0: VI-paced).
-extern "C" void rs64_idle_pace(void)
-{
-
-#ifdef _WIN32
-
-    static const int s_ms = [](){ int v = env_int("ROGUESQ_ATTRIBUTION_SLEEP_MS"); return v < 0 ? 0 : v > 5000 ? 5000 : v; }();
-
-    if (s_ms) ::Sleep((DWORD)s_ms);
-
-#endif
-}
-
-// ROGUESQ_CINE_TARGET_FPS=N paces cinematicLoopBody (default 0 when VI-driven, else 30).
-// ROGUESQ_CINE_HOLD_ITER=N [+ ROGUESQ_CINE_HOLD_MS, default 15000]: park once at iteration N.
-extern "C" void rs64_cine_pace(void)
-{
-
-#ifdef _WIN32
-
-    static const long long s_hold_iter = env_str("ROGUESQ_CINE_HOLD_ITER") ? std::atoll(env_str("ROGUESQ_CINE_HOLD_ITER")) : -1;
-    static const uint32_t s_hold_ms = (uint32_t)env_int("ROGUESQ_CINE_HOLD_MS", 15000);
-    static bool s_held = false;
-
-    if (s_hold_iter >= 0 && !s_held && (long long)rs64_cine_iter_get() >= s_hold_iter)
-    {
-        s_held = true;
-
-        fprintf(stderr, "[cine-hold] freezing at iter %llu for %u ms\n", rs64_cine_iter_get(), s_hold_ms);
-        fflush(stderr);
-        uint64_t end = GetTickCount64() + s_hold_ms;
-
-        while (GetTickCount64() < end) ::Sleep(100);
-
-        fprintf(stderr, "[cine-hold] released\n");
-        fflush(stderr);
-    }
-
-    static const int s_target_fps = [](){
-
-        int v = env_int("ROGUESQ_CINE_TARGET_FPS", rs64_vi_driven() ? 0 : 30);
-        v = v < 0 ? 0 : v > 240 ? 240 : v;
-
-        if (v) timeBeginPeriod(1);   // so Sleep(33) is not quantized to 15.6 ms
-
-        return v;
-    }();
-
-    if (s_target_fps == 0) return;
-
-    const uint32_t interval_ms = 1000u / (uint32_t)s_target_fps;
-    static uint64_t s_last_ms = 0;
-    uint64_t now = GetTickCount64();
-
-    if (s_last_ms == 0) { s_last_ms = now; return; }
-
-    uint64_t elapsed = now - s_last_ms;
-
-    if (elapsed < interval_ms) ::Sleep((DWORD)(interval_ms - elapsed));
-
-    s_last_ms = GetTickCount64();
-
-#endif
-}
-
-extern "C" void rs64_sleep_ms(unsigned ms) {
-
-#ifdef _WIN32
-    ::Sleep((DWORD)ms);
-#endif
-}
-
 // Bumped once per host VI retrace (main.cpp).
 extern "C" { volatile unsigned g_vi_tick = 0; }
-
-// Block until the next VI tick (cap ~40 ms). Paces a menu fade loop (attribution screen,
-// credits sequence) to real time so the VI-driven glyph-layout producer thread gets to run.
-extern "C" void rs64_attrib_wait_vi(void)
-{
-
-    unsigned start = g_vi_tick;
-
-#ifdef _WIN32
-    for (int i = 0; i < 40 && g_vi_tick == start; ++i) ::Sleep(1);
-#else
-    for (int i = 0; i < 40 && g_vi_tick == start; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-#endif
-}
 
 // ---- Service replies ----
 
@@ -430,7 +821,8 @@ extern "C" uint32_t rs64_format_reply_slot(uint8_t* rdram, recomp_context* ctx, 
 {
 
     (void)ctx;
-    constexpr uint32_t kSlots = 32, kSlotSize = 0x30, kRing = 0x80B20000u;
+    constexpr uint32_t kSlots = 32, kSlotSize = 0x30, kRing = RS64_HR_REPLY_RING;
+    static_assert(kRing + kSlots * kSlotSize <= RS64_HR_REPLY_RING_END, "reply ring outgrew its host RAM range");
     static uint32_t s_next = 0;
 
     if ((src & 3u) != 0 || (src & 0xFF800000u) != 0x80000000u) return src;
@@ -479,78 +871,6 @@ extern "C" void rs64_dump_frame_dl(uint8_t* rdram, uint32_t dl_phys)
     static const bool s_dump_tex = env_on("ROGUESQ_DUMP_TEXTURES");
     static int s_call = 0;
     const int call = ++s_call;
-
-    // ROGUESQ_MEDAL_PROBE=1: on EVERY gfx task, scan the DL for the menu medal/insignia
-    // layer (fmt4 textures 0x62xxxx) and log the color image active at that draw. Catches
-    // the intermittent overlay-refresh pass a fixed dump window misses, and resolves whether
-    // the medal draws are emitted-to-a-bad-target vs never emitted (walk desync).
-    static const int s_medal = env_on("ROGUESQ_MEDAL_PROBE") ? 1 : 0;
-
-    if (s_medal && dl_phys != 0) {
-        static uint8_t s_pv[0x800000 >> 3];
-        memset(s_pv, 0, sizeof(s_pv));
-        uint32_t pa = (dl_phys & 0x3FFFFFFu) | 0x80000000u;
-        uint32_t p_cimg = 0, p_cimg_w0 = 0, p_cimg_at = 0;
-        uint32_t pstack[16];
-        int psp = 0;
-        int pjmp = 256;
-
-        for (int i = 0; i < 16384; ++i)
-        {
-            if ((pa & 0x3FFFFFFu) + 8u > 0x800000u) break;
-
-            uint32_t vi = (pa & 0x3FFFFFFu) >> 3;
-
-            if (s_pv[vi]) break;
-
-            s_pv[vi] = 1;
-            uint32_t w0 = (uint32_t)MEM_W(0, (gpr)(int32_t)pa);
-            uint32_t w1 = (uint32_t)MEM_W(4, (gpr)(int32_t)pa);
-            uint8_t op = (uint8_t)(w0 >> 24);
-
-            if (op == 0xB4 || op == 0xBE) { pa += 16u; continue; }
-            if (op == 0xB5 && (w1 & 0x00FFFFFFu) != 0u) { pa = (w1 & 0x00FFFFF8u) | 0x80000000u; continue; }
-            if (op == 0xFF) { p_cimg = w1; p_cimg_w0 = w0; p_cimg_at = pa; }
-
-            if (op == 0xFD) {
-                uint32_t timg = w1 & 0x00FFFFFFu;
-
-                if (timg >= 0x620000u && timg < 0x628000u) {
-                    static int s_n = 0;
-
-                    if (++s_n <= 60)
-                    {
-                        uint32_t ca = p_cimg & 0x00FFFFFFu;
-                        bool bad = (p_cimg == 0) || ca < 0x100000u || ca >= 0x800000u;
-
-                        fprintf(stderr, "[medal-probe] task=%d tex=0x%06X activeCIMG=0x%08X (w0=0x%08X @0x%08X) %s texcmd@0x%08X\n",
-                                call, timg, p_cimg, p_cimg_w0, p_cimg_at, bad ? "GARBAGE" : "ok", pa);
-                        fflush(stderr);
-                    }
-                    break;
-                }
-            }
-
-            if (op == 0xE4 || op == 0xE5) { pa += 24u; continue; }
-            if (op == 0x03) { pa += 24u; continue; }
-            if (op == 0xB8u || op == 0xDFu) { if (psp > 0) { pa = pstack[--psp]; continue; } break; }
-
-            bool is_dl = ((op == 0x06u) && ((w0 & 0x00FEFFFFu) == 0u)) || (op == 0xDEu);
-
-            if (is_dl && pjmp > 0) {
-                uint8_t br = (uint8_t)(w0 >> 16);
-                uint32_t tgt = (w1 & 0x00FFFFF8u) | 0x80000000u;
-
-                if (br == 0 && psp < 16) pstack[psp++] = pa + 8u;
-
-                pa = tgt;
-                pjmp--;
-                continue;
-            }
-
-            pa += 8u;
-        }
-    }
 
     if (s_target < 0 || call < s_target || call >= s_target + 16 || dl_phys == 0) return;
 
@@ -759,1286 +1079,707 @@ extern "C" void rs64_neutralize_matpool_cimg(uint8_t* rdram, uint32_t dl_phys) {
     }
 }
 
-// ---- Asset overrides ----
+// The mission frame each unit last failed isNpcWithinActiveReferenceRange, keyed by the unit pointer it was tested with.
+static std::unordered_map<uint32_t, uint32_t> s_unit_out_of_range;
 
-// Files under <mod>/assets/<manifest path> (e.g. assets/pl_crafts/xwing_HOB) are appended past the ROM end; the game's RAM manifest points at them as raw entries.
-// shortcut: folder mods only (not zipped), later mods win on the same path; read zips through the mod file handle if packaged asset mods appear.
+extern "C" void rs64_unit_range_note(uint8_t* rdram, uint32_t unit, int in_range)
+{
+
+    if (in_range) {
+        s_unit_out_of_range.erase(unit);
+    } else {
+        s_unit_out_of_range[unit] = rw(rdram, 0x8013889Cu);
+    }
+}
+
+// The mission frame each unit was last drawn, keyed by the unit pointer isNpcWithinActiveReferenceRange tests.
+static std::unordered_map<uint32_t, uint32_t> s_unit_drawn;
+
+extern "C" void rs64_unit_drawn_note(uint8_t* rdram, uint32_t unit)
+{
+
+    s_unit_drawn[unit] = rw(rdram, 0x8013889Cu);
+}
+
+// The draw distance keeps a unit active past the stock range only while it was drawn lately and the object pool (free count 0x80130BC8) has room.
+// Without both, the trench walls left behind on The Death Star Trench Run filled the pool and new laser bolts were evicted as they spawned.
+extern "C" int rs64_unit_keeps_far_range(uint8_t* rdram, uint32_t unit)
+{
+
+    constexpr int32_t kPoolMargin = 24;
+    constexpr uint32_t kDrawnWindow = 30u;
+    const auto it = s_unit_drawn.find(unit);
+
+    if ((int32_t)rw(rdram, 0x80130BC8u) <= kPoolMargin || it == s_unit_drawn.end())
+    {
+        return 0;
+    }
+
+    return (rw(rdram, 0x8013889Cu) - it->second) <= kDrawnWindow;
+}
+
+// Runs addNpcToVisibilityBucket again with the display widening on, for an object the stock test rejected: it joins the draw list and its LOD updates, but the fields game logic reads go back to their stock values.
+static int npc_draw_only_call(uint8_t* rdram, recomp_context* ctx, const uint32_t* args)
+{
+
+    // In a recording or replay the active range stays stock, so a unit out of it is destroyed and respawned at its start every 21 frames: draw it as the stock far plane did, not at all.
+    const auto out = s_unit_out_of_range.find(args[2]);
+
+    if (rs64_ls_session() && out != s_unit_out_of_range.end() && rw(rdram, 0x8013889Cu) - out->second <= 2u)
+    {
+        return 0;
+    }
+
+    const uint32_t obj = args[1];
+    const uint32_t model = rw(rdram, obj);
+    const uint16_t flags = rh(rdram, obj + 8u);
+    const uint16_t even = rh(rdram, 0x801394E2u);
+    const uint16_t odd = rh(rdram, 0x801394E4u);
+    const uint16_t modelFlags = rh(rdram, model + 0x38u);
+    const uint32_t modelFrame = rw(rdram, model + 0x3Cu);
+
+    // Without the every-other-frame bits the object is tested this frame instead of reusing its last answer.
+    wh(rdram, obj + 8u, flags & 0xFE7Fu);
+    rs64_npc_draw_only_mark(1);
+    const uint32_t drawn = rs64::mips::mips_call(rdram, ctx, 0x80057C8Cu, { args[0], args[1], args[2], args[3] }).v0;
+    rs64_npc_draw_only_mark(0);
+
+    wh(rdram, obj + 8u, flags);
+    wh(rdram, 0x801394E2u, even);
+    wh(rdram, 0x801394E4u, odd);
+    wh(rdram, model + 0x38u, modelFlags);
+    ww(rdram, model + 0x3Cu, modelFrame);
+
+    return drawn != 0;
+}
+
+extern "C" int rs64_npc_draw_only_pass(uint8_t* rdram, recomp_context* ctx, const uint32_t* args)
+{
+
+    if (!(rs64_cull_widen() > 1.0f) && !(rs64_draw_dist() > 1.0f) && !(rs64_shadow_cull_margin() > 1.0f) && !(rs64_shadow_keep_dist() > 0.0f))
+    {
+        return 0;
+    }
+
+    return npc_draw_only_call(rdram, ctx, args);
+}
+
+// Whether the model's box (min corner at +0x5C, max at +0x68) reaches the view, by the game's own box test with the object's pose made into a matrix the way the draw path does.
+// args are addNpcToVisibilityBucket's: view, object, pose (position, forward, up) and scale.
+static bool npc_box_visible(uint8_t* rdram, recomp_context* ctx, const uint32_t* args)
+{
+
+    constexpr uint32_t kMat34FromPose = 0x80059B50u;
+    constexpr uint32_t kProjectBoxToView = 0x80065E98u;
+    const uint32_t model = rw(rdram, args[1]);
+
+    for (uint32_t i = 0; i < 3; ++i)
+    {
+        if (!(rf(rdram, model + 0x68u + 4u * i) > rf(rdram, model + 0x5Cu + 4u * i)))
+        {
+            return false;
+        }
+    }
+
+    const uint32_t matrix = RS64_HR_BOX_MATRIX;
+
+    rs64::mips::mips_call(rdram, ctx, kMat34FromPose, { matrix, args[2], args[3] });
+
+    return rs64::mips::mips_call(rdram, ctx, kProjectBoxToView, { args[0], matrix, model + 0x5Cu, model + 0x68u }, { 0u, 0u }).v0 != 0;
+}
+
+// An object the sphere test rejected while part of its model box is on screen (a walker's head, a wingtip) still draws. ROGUESQ_NPC_BOX_CULL=0 disables.
+extern "C" int rs64_npc_box_pass(uint8_t* rdram, recomp_context* ctx, const uint32_t* args)
+{
+
+    static const bool s_on = env_on("ROGUESQ_NPC_BOX_CULL", true);
+
+    if (!s_on || !npc_box_visible(rdram, ctx, args))
+    {
+        return 0;
+    }
+
+    rs64_npc_box_visible_mark(1);
+    const int drawn = npc_draw_only_call(rdram, ctx, args);
+    rs64_npc_box_visible_mark(0);
+
+    return drawn;
+}
+
+// Whether a hill stands between the camera and the world position at pos: the game's terrain height at points along the line. Debug only (ROGUESQ_LOG_POP).
+static bool terrain_hides(uint8_t* rdram, recomp_context* ctx, uint32_t pos)
+{
+
+    const uint32_t cam = rw(rdram, 0x80138D1Cu);
+    const float cx = rf(rdram, cam + 0x10u), cy = rf(rdram, cam + 0x14u), cz = rf(rdram, cam + 0x18u);
+    const float ox = rf(rdram, pos), oy = rf(rdram, pos + 4u), oz = rf(rdram, pos + 8u);
+    const uint32_t scratch = (uint32_t)ctx->r29 - 0x200u;
+
+    const auto height = [&](float x, float z) {
+        return rs64::mips::mips_call(rdram, ctx, 0x80068180u, { 0u, 0u, scratch, scratch + 0x40u }, {}, x, z).f0;
+    };
+
+    const float side = (cy >= height(cx, cz)) ? 1.0f : -1.0f;
+
+    for (int i = 1; i < 15; ++i) {
+        const float t = (float)i / 16.0f;
+
+        if (side * ((cy + (oy - cy) * t) - height(cx + (ox - cx) * t, cz + (oz - cz) * t)) < 0.0f) return true;
+    }
+
+    return false;
+}
+
 namespace {
-struct AssetOverride { uint32_t rom_off, size; };
-std::unordered_map<std::string, AssetOverride> s_asset_overrides;
-
-// Craft HOBs with recoloured exhaust, one per exhaust-color option (index 0 = default, unused).
-std::unordered_map<std::string, std::vector<AssetOverride>> s_exhaust_variants;
-constexpr const char* kExhaustMod = "exhaust-color";
-constexpr uint32_t kExhaustTints[] = { 0, 0xFF2000, 0xFF8000, 0xFFE000, 0x20FF20, 0x20FFFF, 0x2060FF, 0xA040FF, 0xFF40C0, 0xFFFFFF };
-
-uint32_t be32(const uint8_t* p) { return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3]; }
-
-// Data-blob manifest walk, as tools/rs64-explorer openRom: path (without the segment name) -> decompressed bytes.
-std::unordered_map<std::string, std::vector<uint8_t>> rom_assets(std::span<const uint8_t> rom, const std::function<bool(const std::string&)>& want)
-{
-
-    std::unordered_map<std::string, std::vector<uint8_t>> out;
-    constexpr uint32_t kBlobStart = 0x144340, kBlobData = kBlobStart + 0x40;
-
-    if (rom.size() < kBlobData) return out;
-
-    const uint32_t base = kBlobData + be32(&rom[kBlobStart + 0x1C]);
-    const uint32_t manifest = base + be32(&rom[base]);
-    const uint32_t count = (((uint32_t)rom[base + 6] << 8) | rom[base + 7]) / 0x20;
-    std::vector<std::pair<std::string, uint32_t>> dirs;
-
-    for (uint32_t i = 0; i < count && manifest + (i + 1) * 0x20 <= rom.size(); i++)
-    {
-        while (!dirs.empty() && i >= dirs.back().second) dirs.pop_back();
-
-        const uint8_t* e = &rom[manifest + i * 0x20];
-        const std::string name(reinterpret_cast<const char*>(e + 0x10), strnlen(reinterpret_cast<const char*>(e + 0x10), 16));
-        std::string path;
-
-        for (const auto& d : dirs) path += d.first + "/";
-
-        path += name;
-
-        if (e[0x0C] & 0x80)
-        {
-            dirs.emplace_back(name, i + ((((uint32_t)e[0x0E] << 8) | e[0x0F]) >> 5));
-            continue;
-        }
-
-        if (!want(path)) continue;
-
-        const uint32_t off = base + be32(e), size = be32(e + 4), csize = be32(e + 8);
-        const uint32_t stored = csize == 0xFFFFFFFFu ? size : csize;
-
-        if (off + stored > rom.size()) continue;
-
-        std::vector<uint8_t> data(size);
-
-        if (csize == 0xFFFFFFFFu)
-        {
-            std::memcpy(data.data(), &rom[off], size);
-        } else if (tinfl_decompress_mem_to_mem(data.data(), size, &rom[off], stored, TINFL_FLAG_PARSE_ZLIB_HEADER) != size)
-        {
-            continue;
-        }
-
-        out.emplace(path, std::move(data));
-    }
-
-    return out;
-}
-
-// Tint the vertex colours of a HOB's eng_* parts (layout as tools/rs64-explorer parseHOB/parseFaces). The white core stays white: only the coloured part (max - min) takes the tint.
-bool tint_exhaust(std::vector<uint8_t>& hob, uint32_t tint) {
-
-    const size_t n = hob.size();
-    auto ok = [&](size_t o, size_t len) { return o + len <= n; };
-
-    if (!ok(0, 2)) return false;
-
-    bool changed = false;
-    const uint32_t objs = ((uint32_t)hob[0] << 8) | hob[1];
-
-    for (uint32_t oi = 0; oi < objs && ok(8 + oi * 0x74, 0x74); oi++)
-    {
-        for (uint32_t p = be32(&hob[8 + oi * 0x74 + 0x2C]); p && ok(p, 12) && be32(&hob[p]); p += 12)
-        {
-            if (std::memcmp(&hob[p + 4], "eng_", 4) != 0) continue;
-
-            const uint32_t part = be32(&hob[p]);
-
-            if (!ok(part, 0x24)) continue;
-
-            const uint32_t fg = be32(&hob[part + 0x20]);
-
-            if (!ok(fg, 16)) continue;
-
-            uint32_t o = be32(&hob[fg + 8]);
-
-            for (uint32_t f = 0, nf = be32(&hob[fg + 12]); f < nf && ok(o, 20); f++)
-            {
-                const uint32_t flags = be32(&hob[o]), size = (hob[o + 4] & 0x3Fu) * 4u;
-                const uint32_t nv = (flags & 8) ? 4 : 3;
-                uint32_t c = o + 20 + ((be32(&hob[o + 4]) & 0x2000) ? 8 : 0);
-                const uint32_t nc = (flags & 0x20) ? ((flags & 0x10) ? nv : 1) : 0;
-
-                for (uint32_t k = 0; k < nc && ok(c, 4); k++, c += 4)
-                {
-                    uint8_t* rgb = &hob[c];
-                    const int lo = std::min({ rgb[0], rgb[1], rgb[2] }), hi = std::max({ rgb[0], rgb[1], rgb[2] });
-
-                    for (int ch = 0; ch < 3; ch++) rgb[ch] = (uint8_t)(lo + (hi - lo) * ((tint >> (16 - ch * 8)) & 0xFF) / 255);
-
-                    changed = true;
-                }
-
-                if (!size) break;
-
-                o += size;
-            }
-        }
-    }
-
-    return changed;
-}
-
-uint32_t exhaust_choice()
-{
-
-    if (s_exhaust_variants.empty() || !recomp::mods::is_mod_enabled(kExhaustMod)) return 0;
-
-    const recomp::mods::ConfigValueVariant v = recomp::mods::get_mod_config_value(kExhaustMod, "color");
-    const uint32_t* idx = std::get_if<uint32_t>(&v);
-
-    return idx ? *idx : 0;
-}
-
-uint32_t rd_w(const uint8_t* rdram, uint32_t a)
-{
-
-    const uint32_t o = a - 0x80000000u;
-
-    return ((uint32_t)rdram[(o + 0) ^ 3] << 24) | ((uint32_t)rdram[(o + 1) ^ 3] << 16) | ((uint32_t)rdram[(o + 2) ^ 3] << 8) | rdram[(o + 3) ^ 3];
-}
-void wr_w(uint8_t* rdram, uint32_t a, uint32_t v) {
-
-    const uint32_t o = a - 0x80000000u;
-    rdram[(o + 0) ^ 3] = (uint8_t)(v >> 24);
-    rdram[(o + 1) ^ 3] = (uint8_t)(v >> 16);
-    rdram[(o + 2) ^ 3] = (uint8_t)(v >> 8);
-    rdram[(o + 3) ^ 3] = (uint8_t)v;
-}
-
-// Manifests grown with mod-added files live in host RAM above the game's 8 MB, one 64 KB block per gManifestTable slot: {copy, game's buffer}.
-constexpr uint32_t kManifestCopies = 0x80C00000u, kManifestCopySize = 0x10000u;
-std::pair<uint32_t, uint32_t> s_manifest_copies[4];
-
-// A manifest entry (0x20 bytes, 8 words): +0 offset in block, +4 size, +8 stored size (-1 raw), +0xC flags (0x80 directory) and, for a
-// directory, its own entry plus everything inside in bytes at +0xE; +0x10 name[16].
-struct ManifestNode {
-    uint32_t w[8] = {};
-    std::string name;
-    std::vector<ManifestNode> kids;
-    bool dir() const { return (w[3] & 0x80000000u) != 0; }
+struct PopTrack {
+    uint32_t lastDrawn = 0;
+    uint32_t goneAt = 0;
+    float nx = 0.0f;
+    float ny = 0.0f;
 };
+}
 
-// Rewrites slot idx's manifest as a copy with the mod-added files inside their directories (missing directories created, every enclosing
-// directory's size grown), then points the slot at the copy.
-void add_manifest_files(uint8_t* rdram, uint32_t idx, uint32_t block_rom, const std::vector<std::pair<std::string, AssetOverride>>& files)
+// ROGUESQ_LOG_POP=1: an object still being processed that stops drawing away from the screen edges. Keyed by object, so naturally small.
+extern "C" void rs64_pop_note(uint8_t* rdram, recomp_context* ctx, uint32_t obj, uint32_t pos, int drawn, int seen, float nx, float ny)
 {
 
-    const uint32_t slot = 0x80110A80u + idx * 0x50u, manifest = rd_w(rdram, slot + 0x40), count = rd_w(rdram, slot + 0x48);
-    std::vector<ManifestNode> top;
-    std::function<ManifestNode(uint32_t&)> read = [&](uint32_t& i)
+    static const bool s_on = env_on("ROGUESQ_LOG_POP");
+
+    if (!s_on)
     {
-
-        ManifestNode n;
-
-        for (int k = 0; k < 8; k++) n.w[k] = rd_w(rdram, manifest + i * 0x20u + k * 4u);
-
-        for (int c = 0; c < 16; c++)
-        {
-            const char ch = (char)rdram[(manifest + i * 0x20u + 0x10 + c - 0x80000000u) ^ 3];
-
-            if (!ch) break;
-
-            n.name += ch;
-        }
-
-        const uint32_t end = i + ((n.w[3] & 0xFFFFu) >> 5);
-        i++;
-
-        if (n.dir()) {
-            while (i < end && i < count) n.kids.push_back(read(i));
-        }
-
-        return n;
-    };
-
-    for (uint32_t i = 0; i < count;) top.push_back(read(i));
-
-    auto set_name = [](ManifestNode& n) {
-
-        char buf[16] = {};
-        std::memcpy(buf, n.name.data(), std::min<size_t>(n.name.size(), 15));
-
-        for (int k = 0; k < 4; k++) n.w[4 + k] = be32(reinterpret_cast<const uint8_t*>(buf) + k * 4);
-    };
-
-    for (const auto& [path, ov] : files)
-    {
-        std::vector<ManifestNode>* level = &top;
-        size_t start = 0;
-
-        for (size_t slash; (slash = path.find('/', start)) != std::string::npos; start = slash + 1)
-        {
-            const std::string part = path.substr(start, slash - start);
-            auto it = std::find_if(level->begin(), level->end(), [&](const ManifestNode& n) { return n.dir() && n.name == part; });
-
-            if (it == level->end()) {
-                ManifestNode d;
-                d.name = part;
-                d.w[3] = 0x80000000u;
-                set_name(d);
-                level->push_back(std::move(d));
-                it = level->end() - 1;
-            }
-
-            level = &it->kids;
-        }
-
-        ManifestNode f;
-        f.name = path.substr(start);
-        f.w[0] = ov.rom_off - block_rom;
-        f.w[1] = ov.size;
-        f.w[2] = 0xFFFFFFFFu;
-        set_name(f);
-        level->push_back(std::move(f));
-
-        fprintf(stderr, "[assets] slot %u: adds %s -> rom 0x%X\n", idx, path.c_str(), ov.rom_off);
+        return;
     }
 
-    std::vector<std::array<uint32_t, 8>> out;
-    size_t largest_dir = 0;
+    static std::unordered_map<uint32_t, PopTrack> s_objects;
 
-    std::function<void(ManifestNode&)> emit = [&](ManifestNode& n) {
+    constexpr float kInsideScreen = 0.85f;
+    constexpr uint32_t kBackWindow = 900u;
+    const uint32_t frame = rw(rdram, 0x8013889Cu);
+    const uint32_t model = rw(rdram, obj);
+    PopTrack& t = s_objects[obj];
+    char name[17] = {};
 
-        const size_t at = out.size();
-        out.emplace_back();
+    for (int i = 0; i < 16; ++i) name[i] = (char)rb(rdram, model + (uint32_t)i);
 
-        for (auto& k : n.kids) emit(k);
-
-        if (n.dir())
-        {
-            largest_dir = std::max(largest_dir, (out.size() - at) * 0x20u);
-            n.w[3] = (n.w[3] & 0xFFFF0000u) | (uint32_t)((out.size() - at) * 0x20u);
+    if (drawn) {
+        if (t.goneAt && ((frame - t.goneAt) <= kBackWindow)) {
+            fprintf(stderr, "[pop] back %s obj=%08X frame=%u after %u\n", name, obj, frame, frame - t.goneAt);
         }
 
-        std::copy(std::begin(n.w), std::end(n.w), out[at].begin());
-    };
+        t.goneAt = 0;
+        t.lastDrawn = frame;
 
-    for (auto& n : top) emit(n);
-
-    // A directory's byte size is 16 bits.
-    if (out.size() * 0x20u > kManifestCopySize || largest_dir > 0xFFFFu)
-    {
-        fprintf(stderr, "[assets] slot %u: %zu manifest entries do not fit the 64 KB copy; mod-added files skipped\n", idx, out.size());
+        if (seen) {
+            t.nx = nx;
+            t.ny = ny;
+        }
 
         return;
     }
 
-    const uint32_t copy = kManifestCopies + idx * kManifestCopySize;
+    const float edge = std::max(std::fabs(t.nx) / std::max(rs64_cull_widen(), 1.0f), std::fabs(t.ny));
 
-    for (size_t i = 0; i < out.size(); i++)
-    {
-        for (int k = 0; k < 8; k++) wr_w(rdram, copy + (uint32_t)i * 0x20u + k * 4u, out[i][k]);
+    if (t.lastDrawn && !t.goneAt && ((frame - t.lastDrawn) <= 2u) && (edge < kInsideScreen) && !terrain_hides(rdram, ctx, pos)) {
+        t.goneAt = frame;
+        fprintf(stderr, "[pop] gone %s obj=%08X frame=%u at %.2f,%.2f by %s\n", name, obj, frame, t.nx, t.ny, seen ? "frustum" : "box/far/behind");
     }
-
-    if (manifest != copy) s_manifest_copies[idx] = { copy, manifest };
-
-    wr_w(rdram, slot + 0x40, copy);
-    wr_w(rdram, slot + 0x48, (uint32_t)out.size());
-}
 }
 
-// A file named <path>.bps is a BPS patch applied to the player's own copy of <path>, so mods built from game assets ship no game data.
-extern "C" void rs64_asset_overrides_init()
+// Adds display list chunks in free host RAM to the game's free list when a mod replaces a player craft or adds hangar ships, whose models can
+// outgrow the game's pool. Never for stock craft: effects spawn only while enough chunks are free, so more of them would change stock replays.
+extern "C" void rs64_grow_dl_pool(uint8_t* rdram)
 {
 
-    std::vector<uint8_t> rom;
+    static const bool s_on = [] {
 
-    auto append = [&rom](const std::vector<uint8_t>& data) {
-
-        if (rom.empty()) rom.assign(recomp::get_rom().begin(), recomp::get_rom().end());
-
-        rom.resize((rom.size() + 15) & ~size_t(15));
-        const AssetOverride ov{ (uint32_t)rom.size(), (uint32_t)data.size() };
-        rom.insert(rom.end(), data.begin(), data.end());
-
-        return ov;
-    };
-
-    std::unordered_map<std::string, std::pair<std::string, std::vector<uint8_t>>> patches;
-    std::unordered_map<std::string, std::pair<std::string, std::string>> derived;
-
-    for (const auto& d : recomp::mods::get_all_mod_details("rs64"))
-    {
-        if (!recomp::mods::is_mod_enabled(d.mod_id)) continue;
-
-        const std::filesystem::path dir = recomp::mods::get_mod_filename(d.mod_id) / "assets";
-        std::error_code ec;
-
-        if (!std::filesystem::is_directory(dir, ec)) continue;
-
-        for (const auto& f : std::filesystem::recursive_directory_iterator(dir, ec))
+        if (rs64_ships_count() > 0)
         {
-            if (!f.is_regular_file()) continue;
-
-            std::ifstream in(f.path(), std::ios::binary);
-            std::vector<uint8_t> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-
-            if (data.empty()) continue;
-
-            std::string key = std::filesystem::relative(f.path(), dir).generic_string();
-
-            // <path>.from names an existing asset that <path> is a copy of (patched by <path>.bps when present): a new asset made from game data without shipping it.
-            if (f.path().extension() == ".from")
-            {
-                key.resize(key.size() - 5);
-                std::string src(data.begin(), data.end());
-                src.erase(std::remove_if(src.begin(), src.end(), [](char c) { return c == '\r' || c == '\n' || c == ' ' || c == '\t'; }), src.end());
-                s_asset_overrides.erase(key);
-                derived[key] = { d.mod_id, src };
-                continue;
-            }
-
-            if (f.path().extension() == ".bps") {
-                key.resize(key.size() - 4);
-                s_asset_overrides.erase(key);
-                patches[key] = { d.mod_id, std::move(data) };
-                continue;
-            }
-
-            patches.erase(key);
-            s_asset_overrides[key] = append(data);
-
-            fprintf(stderr, "[assets] %s overrides %s (%zu bytes)\n", d.mod_id.c_str(), key.c_str(), data.size());
+            return true;
         }
+
+        static constexpr const char* kCrafts[] = {
+            "pl_crafts/xwing_HOB", "pl_crafts/ywing_HOB", "pl_crafts/awing_HOB", "pl_crafts/vwing_HOB", "pl_crafts/rmobil_HOB",
+            "pl_crafts/snowspeeder_HOB", "pl_crafts/falcon_HOB", "imp_stuff/tieinter_HOB", "pl_crafts/t16_HOB", "pl_crafts/koelsch_HOB"
+        };
+
+        return std::any_of(std::begin(kCrafts), std::end(kCrafts), [](const char* path) { return rs64::assets::find(path) != nullptr; });
+    }();
+
+    if (!s_on)
+    {
+        return;
     }
 
-    if (!derived.empty())
+    constexpr uint32_t kFreeHead = 0x801163B0u;
+    constexpr uint32_t kStart = RS64_HR_DL_CHUNKS;
+    constexpr uint32_t kChunk = 0x108u;
+    constexpr uint32_t kCount = (RS64_HR_DL_CHUNKS_END - kStart) / kChunk;
+
+    const auto rd = [&](uint32_t a) { return (uint32_t)MEM_W(0, (gpr)(int32_t)a); };
+    const auto wr = [&](uint32_t a, uint32_t v) { MEM_W(0, (gpr)(int32_t)a) = (int32_t)v; };
+
+    uint32_t head = rd(kFreeHead);
+
+    // The hook runs twice per pool build; linking the chunks again would close the list into a loop.
+    if (head >= kStart && head < RS64_HR_DL_CHUNKS_END)
     {
-        const auto sources = rom_assets(recomp::get_rom(), [&](const std::string& p)
+        return;
+    }
+
+    for (uint32_t i = 0; i < kCount; ++i)
+    {
+        const uint32_t c = kStart + i * kChunk;
+
+        wr(c, head);
+        wr(c + 4, 0);
+
+        if (head)
         {
-            return std::any_of(derived.begin(), derived.end(), [&](const auto& kv) { return kv.second.second == p; });
-        });
+            wr(head + 4, c);
+        }
 
-        for (const auto& [path, from] : derived)
+        head = c;
+    }
+
+    wr(kFreeHead, head);
+    rs64_snapshot_add_range(kStart - 0x80000000u, RS64_HR_DL_CHUNKS_END - 0x80000000u);
+
+    fprintf(stderr, "[dl-pool] added %u chunks at %08X\n", kCount, kStart);
+}
+
+// ---- Mission frame rate ----
+
+namespace {
+rs64::rate::State g_rate;
+}
+
+extern "C" int rs64_ls_session(void);
+
+extern "C" float rs64_rate_scale(void) {
+    return g_rate.scale;
+}
+
+// How far the worker's stack sits from its place in a HIGH RESOLUTION boot (entry sp 0x80166018), where RetroAchievements sets read it.
+extern "C" void rs64_worker_stack_entry(uint32_t sp)
+{
+
+    constexpr uint32_t kHiresEntrySp = 0x80166018u;
+
+    rs64::host::set_flag("worker_stack_delta", (int)(sp - kHiresEntrySp));
+}
+
+extern "C" int rs64_rate_tick(void) {
+    return g_rate.tick ? 1 : 0;
+}
+
+extern "C" float rs64_rate_drag(float k) {
+    return rs64::rate::drag(k, g_rate.scale);
+}
+
+// An overlay load starts or ends a mission: back to the game's own 2 VIs per frame.
+extern "C" void rs64_rate_reset(uint8_t* rdram) {
+
+    g_rate = rs64::rate::State{};
+    rs64::mips::wb(rdram, 0x80128EAFu, 2);
+    ultramodern::set_vi_rate(60);
+}
+
+extern "C" uint32_t rs64_vi_rate(void) {
+    return ultramodern::get_vi_rate();
+}
+
+static bool g_rate_frame_seen = false;
+static std::atomic<uint32_t> g_submitted_frames{ 0 };
+
+// Game frames submitted since boot, read by input polling on the SI thread.
+extern "C" uint32_t rs64_game_frames(void) {
+    return g_submitted_frames.load(std::memory_order_relaxed);
+}
+
+// Each submitted frame: a screen whose loop doesn't run the rate (menus, the pause menu) gets the game's own 30 fps back.
+extern "C" void rs64_rate_submit(uint8_t* rdram) {
+
+    g_submitted_frames.fetch_add(1, std::memory_order_relaxed);
+
+    if (!g_rate_frame_seen && (rs64::mips::rb(rdram, 0x80128EAFu) != 2 || ultramodern::get_vi_rate() != 60))
+    {
+        rs64_rate_reset(rdram);
+    }
+
+    g_rate_frame_seen = false;
+}
+
+// ROGUESQ_LOG_RATE: one line per game second with the mission frames in it and the wall time it took.
+static void rate_log(float dt)
+{
+
+    static float s_total = 0.0f;
+    static float s_sec = 0.0f;
+    static int s_frames = 0;
+    static int s_one_vi = 0;
+    static auto s_wall = std::chrono::steady_clock::now();
+
+    s_sec += dt;
+    s_frames++;
+    s_one_vi += dt < 0.02f ? 1 : 0;
+
+    if (s_sec < 1.0f)
+    {
+        return;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    const int ms = (int)std::chrono::duration_cast<std::chrono::milliseconds>(now - s_wall).count();
+
+    s_total += s_sec;
+
+    fprintf(stderr, "[rate] t=%.1f frames=%d one_vi=%d wall_ms=%d scale=%.2f\n", s_total, s_frames, s_one_vi, ms, g_rate.scale);
+
+    s_sec = 0.0f;
+    s_frames = 0;
+    s_one_vi = 0;
+    s_wall = now;
+}
+
+// ROGUESQ_FIXED_STEP=1: game time advances one paced frame per frame instead of following real time (timeSnapshotFiller hook), so frame numbers repeat run to run.
+// Also on at any speed but 1: the scaled VI jitter measures most frames just under one tick, which the menus and cutscenes count as no time passing.
+extern "C" int rs64_fixed_step(void)
+{
+
+    static const bool s_on = env_on("ROGUESQ_FIXED_STEP");
+
+    if (ultramodern::get_speed() != 1.0)
+    {
+        return 1;
+    }
+
+    // Menus a boot target is only passing through follow real time, or they crawl whenever they draw slower than the paced rate.
+    const bool passing_menus = s_on && rs64_nav_active() && std::strncmp(rs64_state_current_id(), "menu.", 5) == 0;
+
+    return (s_on && !passing_menus) ? 1 : 0;
+}
+
+// Mission logic rate from ROGUESQ_GAME_HZ, VR or the TARGET FPS setting.
+extern "C" int rs64_logic_hz(void)
+{
+
+    static const int s_env = env_int("ROGUESQ_GAME_HZ", 0);
+
+    const int display_hz = (int)ultramodern::get_display_refresh_rate();
+    const int vr_hz = rs64_vr_game_hz();
+
+    return s_env > 0 ? std::clamp(s_env, 30, 240) : (vr_hz > 0 ? std::clamp(vr_hz, 30, 240) : rs64::rate::logic_hz(rs64::video::frame_interpolation_on(), rs64::video::target_fps(display_hz)));
+}
+
+// Each mission frame, once its dt is final; returns the dt the frame uses. 0x80128EAF is the game's minimum VIs per frame: 2 = 30 fps.
+// Above 30 the video clock ticks several times per frame, so a late frame waits a fraction of a frame for its swap instead of a whole one.
+extern "C" float rs64_rate_frame(uint8_t* rdram, float dt)
+{
+
+    static const int s_sub = std::clamp(env_int("ROGUESQ_VI_SUBTICKS", 4), 1, 8);
+    static const bool s_log = env_on("ROGUESQ_LOG_RATE");
+    static auto s_last = std::chrono::steady_clock::now();
+
+    g_rate_frame_seen = true;
+
+    // A lockstep session runs at its recording's rate.
+    const int ls_hz = rs64_ls_hz();
+    const int hz = ls_hz > 0 ? ls_hz : rs64_logic_hz();
+    // A demo's recorded input holds its gameplay at 30 fps; its opening cutscene reads none, so it runs at the mission rate.
+    const bool demo_play = rs64::ls::demo_active(rdram) && !rs64_state_in_cinematic();
+    const bool on = hz > 30 && !demo_play && rs64::host::flag("ghost_mode") == 0;
+    const int sub = on ? s_sub : 1;
+    const auto now = std::chrono::steady_clock::now();
+    const float real = std::chrono::duration<float>(now - s_last).count();
+
+    s_last = now;
+
+    // With several ticks per frame the game's dt mispredicts the swap tick and makes it up a frame later, and the wall-clock interval jitters: both judder fast motion.
+    // A smoothed interval plus the time it still owes keeps steps even and game time on real time.
+    static float s_smooth = 0.0f;
+    static float s_debt = 0.0f;
+    static bool s_keeping_up = true;
+
+    if (sub > 1 && real > 0.0f && real <= 0.1f && !rs64_fixed_step())
+    {
+        s_smooth = s_smooth > 0.0f ? s_smooth + (real - s_smooth) * 0.1f : real;
+        s_keeping_up = rs64::rate::keeps_up(s_smooth, hz, s_keeping_up);
+
+        if (!s_keeping_up)
         {
-            const auto& [mod_id, src_path] = from;
-            const auto src = sources.find(src_path);
+            s_debt = 0.0f;
+        }
+        else
+        {
+            s_debt = std::clamp(s_debt + real, -0.05f, 0.05f + s_smooth);
+            dt = std::clamp(s_smooth + (s_debt - s_smooth) * 0.05f, 0.25f * s_smooth, 4.0f * s_smooth);
+            s_debt -= dt;
+        }
+    }
+    else
+    {
+        s_smooth = 0.0f;
+        s_debt = 0.0f;
+        s_keeping_up = true;
+    }
 
-            if (src == sources.end())
+    dt = rs64_ls_rate_dt(dt);
+    rs64::rate::update(g_rate, dt, on);
+    rs64::mips::wb(rdram, 0x80128EAFu, on ? (uint8_t)sub : 2);
+    ultramodern::set_vi_rate(on ? (uint32_t)(hz * sub) : 60u);
+
+    if (s_log) {
+        rate_log(dt);
+    }
+
+    return dt;
+}
+
+// ROGUESQ_LOG_DAT_SPAWN: each DAT record's unit spawn (load and grid streaming, including a destroyed unit's record queued again), with its +0x4C flags (bit 31 set once tripped or dead).
+extern "C" void rs64_log_dat_spawn(uint8_t* rdram, uint32_t record)
+{
+
+    static const bool s_on = recomp::dbg::env_on("ROGUESQ_LOG_DAT_SPAWN");
+
+    if (!s_on)
+    {
+        return;
+    }
+
+    using rs64::mips::rh;
+    using rs64::mips::rf;
+
+    fprintf(stderr, "[dat-spawn] rec %08X type %04X slot %04X flags %08X at %.1f,%.1f,%.1f\n", record, rh(rdram, record), rh(rdram, record + 6u), rw(rdram, record + 0x4Cu),
+        rf(rdram, record + 0x10u), rf(rdram, record + 0x14u), rf(rdram, record + 0x18u));
+}
+
+// An attack run (executeActorType4Effect) flies at player 0. A Rebel-side TIE-family unit (npcTieVariantUpdate, never Rebel in a stock level) instead gets the nearest Imperial craft, ground unit or building
+// written to the run's fallback target (+0xA0) and takes the game's own "player is down" branch, which flies at it. Returns 1 when it did.
+extern "C" int rs64_attack_run_target(uint8_t* rdram, uint32_t run)
+{
+
+    using rs64::mips::rb;
+    using rs64::mips::rh;
+    using rs64::mips::rf;
+    using rs64::mips::wf;
+
+    constexpr uint32_t kRebel = 3;
+    constexpr uint32_t kTieVariantUpdate = 0x800DB11Cu;
+    constexpr uint32_t kImperial = 2;
+    constexpr uint32_t kGroupHeads = 0x80139560u;
+    constexpr uint32_t kImperialGroups[] = {5, 7, 6};
+
+    const auto ok = [](uint32_t a) { return a >= 0x80000000u && a < 0x807FFF00u; };
+    const uint32_t table = rw(rdram, 0x80130BB0u);
+    const uint32_t slot = rh(rdram, run + 0x198u);
+
+    if (!ok(table) || slot >= 0x800)
+    {
+        return 0;
+    }
+
+    const uint32_t self = rw(rdram, table + slot * 8u);
+
+    if (!ok(self) || rw(rdram, self) != kTieVariantUpdate || (rb(rdram, self + 0x15u) >> 6) != kRebel)
+    {
+        return 0;
+    }
+
+    const uint32_t from = rw(rdram, self + 8u);
+
+    if (!ok(from))
+    {
+        return 0;
+    }
+
+    const float fx = rf(rdram, from);
+    const float fy = rf(rdram, from + 4u);
+    const float fz = rf(rdram, from + 8u);
+    uint32_t best = 0;
+    float best_d = 0.0f;
+
+    for (uint32_t group : kImperialGroups)
+    {
+        const uint32_t head = rh(rdram, kGroupHeads + group * 2u);
+        uint32_t s = head < 0x800 ? rh(rdram, table + head * 8u + 4u) : 0xFFFF;
+
+        for (int guard = 0; s < 0x800 && guard < 4096; guard++)
+        {
+            const uint32_t npc = rw(rdram, table + s * 8u);
+            const uint32_t at = ok(npc) ? rw(rdram, npc + 8u) : 0;
+
+            if (ok(at) && (rb(rdram, npc + 0x15u) >> 6) == kImperial)
             {
-                fprintf(stderr, "[assets] %s: %s is made from %s, which the game does not have\n", mod_id.c_str(), path.c_str(), src_path.c_str());
-                continue;
-            }
+                const float dx = rf(rdram, at) - fx;
+                const float dy = rf(rdram, at + 4u) - fy;
+                const float dz = rf(rdram, at + 8u) - fz;
+                const float d = dx * dx + dy * dy + dz * dz;
 
-            std::vector<uint8_t> out = src->second;
-
-            if (const auto p = patches.find(path); p != patches.end())
-            {
-                std::vector<uint8_t> patched;
-
-                if (recomp::patcher::patch_rom(src->second, p->second.second, patched) != recomp::patcher::PatcherResult::Success || patched.empty())
+                if (!best || d < best_d)
                 {
-                    fprintf(stderr, "[assets] %s: patch for %s does not apply to %s\n", mod_id.c_str(), path.c_str(), src_path.c_str());
-                    patches.erase(p);
-                    continue;
+                    best = at;
+                    best_d = d;
                 }
-
-                out = std::move(patched);
-                patches.erase(p);
             }
 
-            s_asset_overrides[path] = append(out);
-
-            fprintf(stderr, "[assets] %s adds %s from %s (%zu bytes)\n", mod_id.c_str(), path.c_str(), src_path.c_str(), out.size());
+            s = rh(rdram, table + s * 8u + 4u);
         }
     }
 
-    if (!patches.empty())
+    if (!best)
     {
-        for (const auto& [path, src] : rom_assets(recomp::get_rom(), [&](const std::string& p) { return patches.count(p) != 0; }))
-        {
-            const auto& [mod_id, bps] = patches[path];
-            std::vector<uint8_t> out;
-            const auto res = recomp::patcher::patch_rom(src, bps, out);
-
-            if (res != recomp::patcher::PatcherResult::Success || out.empty())
-            {
-                fprintf(stderr, "[assets] %s: patch for %s does not apply (%s)\n", mod_id.c_str(), path.c_str(), res == recomp::patcher::PatcherResult::WrongRom ? "made from a different asset" : "invalid patch");
-                continue;
-            }
-
-            s_asset_overrides[path] = append(out);
-
-            fprintf(stderr, "[assets] %s patches %s (%zu bytes)\n", mod_id.c_str(), path.c_str(), out.size());
-        }
+        return 0;
     }
 
-    // Every colour variant is built up front so a change in the mod's config applies at the next level load.
-    if (recomp::mods::is_mod_enabled(kExhaustMod))
-    {
-        const auto is_craft = [](const std::string& p) { return p.rfind("pl_crafts/", 0) == 0 && p.size() > 4 && p.compare(p.size() - 4, 4, "_HOB") == 0; };
-
-        for (auto& [path, hob] : rom_assets(recomp::get_rom(), is_craft)) {
-            auto& variants = s_exhaust_variants[path];
-            variants.resize(std::size(kExhaustTints));
-
-            for (size_t t = 1; t < std::size(kExhaustTints); t++) {
-                std::vector<uint8_t> data = hob;
-
-                if (!tint_exhaust(data, kExhaustTints[t])) break;
-
-                variants[t] = append(data);
-            }
-
-            if (!variants[1].size) s_exhaust_variants.erase(path);
-        }
-
-        fprintf(stderr, "[assets] exhaust colours for %zu craft models\n", s_exhaust_variants.size());
-    }
-
-    if (!rom.empty()) recomp::set_rom_contents(std::move(rom));
-}
-
-// findManifestEntryByName exit: slot idx of gManifestTable (0x80110A80, 0x50 each) has just had its manifest loaded.
-extern "C" void rs64_asset_overrides_patch(uint8_t* rdram, uint32_t idx)
-{
-
-    if ((s_asset_overrides.empty() && s_exhaust_variants.empty()) || idx >= 4) return;
-
-    const uint32_t exhaust = exhaust_choice();
-    const uint32_t slot = 0x80110A80u + idx * 0x50u;
-
-    // Loaded slots have +0x4E = 1; findManifestEntryByName also reaches this exit (from 0x800048D0) with a free slot.
-    if (rdram[(slot + 0x4E - 0x80000000u) ^ 3] != 1) return;
-
-    const uint32_t manifest = rd_w(rdram, slot + 0x40);
-    const uint32_t block_rom = rd_w(rdram, slot + 0x44) & 0x0FFFFFFFu;
-    const uint32_t count = rd_w(rdram, slot + 0x48);
-
-    if ((manifest & 0xFF800000u) != 0x80000000u) return;
-
-    std::vector<std::pair<std::string, uint32_t>> dirs;
-    std::unordered_set<std::string> seen, top_dirs;
-
-    for (uint32_t i = 0; i < count; i++)
-    {
-        while (!dirs.empty() && i >= dirs.back().second) dirs.pop_back();
-
-        const uint32_t e = manifest + i * 0x20u;
-        char name[17] = {};
-
-        for (int c = 0; c < 16; c++) name[c] = (char)rdram[(e + 0x10 + c - 0x80000000u) ^ 3];
-
-        std::string path;
-
-        for (const auto& d : dirs) path += d.first + "/";
-
-        path += name;
-        const uint32_t w3 = rd_w(rdram, e + 0x0C);
-
-        if (w3 & 0x80000000u) {
-            if (dirs.empty()) top_dirs.insert(name);
-
-            dirs.emplace_back(name, i + ((w3 & 0xFFFFu) >> 5));
-            continue;
-        }
-
-        seen.insert(path);
-        AssetOverride ov{};
-
-        if (const auto it = s_asset_overrides.find(path); it != s_asset_overrides.end())
-        {
-            ov = it->second;
-        } else if (const auto ex = s_exhaust_variants.find(path); exhaust && ex != s_exhaust_variants.end() && exhaust < ex->second.size())
-        {
-            ov = ex->second[exhaust];
-        }
-
-        if (!ov.size) continue;
-
-        wr_w(rdram, e + 0x00, ov.rom_off - block_rom);
-        wr_w(rdram, e + 0x04, ov.size);
-        wr_w(rdram, e + 0x08, 0xFFFFFFFFu);
-        wr_w(rdram, e + 0x0C, w3 & 0xFFFFu);
-
-        fprintf(stderr, "[assets] slot %u: %s -> rom 0x%X\n", idx, path.c_str(), ov.rom_off);
-    }
-
-    std::vector<std::pair<std::string, AssetOverride>> added;
-
-    for (const auto& [path, ov] : s_asset_overrides)
-    {
-        if (!seen.count(path) && top_dirs.count(path.substr(0, path.find('/')))) added.emplace_back(path, ov);
-    }
-
-    if (!added.empty()) add_manifest_files(rdram, idx, block_rom, added);
-}
-
-// rs_free of a manifest copied to host RAM frees the game's own buffer instead (freeManifestSegmentAssets 0x80004A0C / 0x80004A80).
-extern "C" uint32_t rs64_asset_manifest_to_free(uint32_t ptr) {
-
-    for (auto& [copy, orig] : s_manifest_copies) {
-        if (copy && ptr == copy) {
-            copy = 0;
-
-            return orig;
-        }
-    }
-
-    return ptr;
-}
-
-// ---- Mid-mission camera shots: mods link a level trigger to an in-level camera item in camera_shots.txt ----
-namespace {
-std::vector<rs64shots::Link> s_shot_links;
-rs64shots::Queue s_shot_queue;
-uint32_t s_shot_frame = 0;
-
-// Shots queued through the camera.shots service (another player's, in co-op); they never call the listener back.
-std::deque<rs64shots::Shot> s_remote_shots;
-rs64_shot_fn s_shot_listener = nullptr;
-void* s_shot_listener_user = nullptr;
-
-// Host RAM for the camera name the game's shot starter reads (above the manifest copies).
-constexpr uint32_t kShotName = 0x80C40000u;
-std::string rd_cstr(uint8_t* rdram, uint32_t a, size_t max) {
-
-    std::string s;
-
-    for (size_t i = 0; i < max; i++) {
-        const char c = (char)rdram[(a + i - 0x80000000u) ^ 3];
-
-        if (!c) break;
-
-        s += c;
-    }
-
-    return s;
-}
-}
-
-extern "C" const char* rs64_mod_levels_current_folder();
-
-extern "C" void rs64_camera_shots_init() {
-
-    for (const auto& d : recomp::mods::get_all_mod_details("rs64"))
-    {
-        if (!recomp::mods::is_mod_enabled(d.mod_id)) continue;
-
-        std::ifstream in(recomp::mods::get_mod_filename(d.mod_id) / "camera_shots.txt", std::ios::binary);
-
-        if (!in) continue;
-
-        const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-        const size_t before = s_shot_links.size();
-
-        for (const auto& old : rs64shots::addLinks(s_shot_links, text))
-        {
-            fprintf(stderr, "[shots] %s: overrides the earlier link %s %s -> %s\n", d.mod_id.c_str(), old.level.c_str(), old.trigger.c_str(), old.camera.c_str());
-        }
-
-        fprintf(stderr, "[shots] %s: camera_shots.txt read (%zu links in all, %zu new)\n", d.mod_id.c_str(), s_shot_links.size(), s_shot_links.size() - before);
-    }
-}
-
-extern "C" void rs64_camera_shots_mission_start(uint8_t* rdram)
-{
-
-    s_remote_shots.clear();
-
-    if (s_shot_links.empty()) return;
-
-    static const char* digits = "0123456789abcdefghijklmnopqrstuvwxyz";
-    const uint32_t level = rd_w(rdram, 0x80130B70u);
-    std::string id;
-
-    for (uint32_t v = level; ; v /= 36) {
-        id.insert(id.begin(), digits[v % 36]);
-
-        if (v < 36) break;
-    }
-
-    // A mod level (playing as its template) has its own links, under its folder name.
-    const char* mod_folder = rs64_mod_levels_current_folder();
-    s_shot_queue.reset(mod_folder ? std::string(mod_folder) : "lv_" + id);
-    s_shot_frame = 0;
-}
-
-extern "C" void rs64_camera_shots_trigger(uint8_t* rdram, uint32_t item, uint32_t phase)
-{
-
-    if (s_shot_links.empty() || phase != 1 || (item & 0xFF800000u) != 0x80000000u) return;
-
-    // Like the function itself, only subtypes 0x18 / 0x19 are trigger items. Loading turns the file's name offset (+0x0C) into a pointer.
-    const uint32_t sub = rd_w(rdram, item) >> 16, name = rd_w(rdram, item + 0x0C);
-
-    if ((sub != 0x18 && sub != 0x19) || (name & 0xFF800000u) != 0x80000000u) return;
-
-    const std::string trigger = rd_cstr(rdram, name, 255);
-
-    // Co-op: the multiplayer mod raises mp_trigger_for_peer while the host applies the other player's trigger.
-    const bool for_peer = rs64::host::flag("mp_trigger_for_peer") != 0;
-
-    if (s_shot_queue.fired(s_shot_links, trigger, for_peer)) fprintf(stderr, "[shots] %s: %s fired%s (mission frame %u)\n", s_shot_queue.level().c_str(), trigger.c_str(), for_peer ? " by the other player" : "", s_shot_frame);
-}
-
-extern "C" void rs64_camera_shots_frame(uint8_t* rdram, recomp_context* ctx)
-{
-
-    if (s_shot_links.empty() && s_remote_shots.empty()) return;
-
-    s_shot_frame++;
-    const bool busy = rs64shots::busy(rd_w(rdram, 0x8010C9E0u), rd_w(rdram, 0x8010CA1Cu));
-    auto shot = s_shot_queue.take(busy);
-
-    const auto put_name = [&](const std::string& name) {
-
-        for (size_t i = 0; i <= name.size(); i++) rdram[(kShotName + i - 0x80000000u) ^ 3] = (uint8_t)(i < name.size() ? name[i] : 0);
-
-        return rs64::mips::mips_call(rdram, ctx, 0x80047B48u, { kShotName }).v0;
-    };
-
-    if (shot && !shot->destroy.empty()) {
-        for (const auto& obj : shot->destroy)
-        {
-            const std::string name = obj.substr(0, 255);
-            const uint32_t item = put_name(name);
-
-            if ((item & 0xFF800000u) != 0x80000000u)
-            {
-                fprintf(stderr, "[shots] %s: no object %s; skipped\n", s_shot_queue.level().c_str(), name.c_str());
-                continue;
-            }
-
-            const uint32_t slot = rd_w(rdram, item + 4) & 0xFFFFu, table = rd_w(rdram, 0x80130BB0u);
-            const int32_t health = (int32_t)rd_w(rdram, item + 0x6C + (rd_w(rdram, 0x80137CE4u) & 3u) * 4);
-
-            // The slot's NPC context (table + slot * 8) must name the same slot back (+0x16), as the co-op damage sync checks.
-            const uint32_t npc = slot < 0x800u && table >= 0x80000000u && table < 0x80800000u ? rd_w(rdram, table + slot * 8) : 0;
-            const bool consistent = npc >= 0x80000000u && npc < 0x807FFFC0u && (rd_w(rdram, npc + 0x14) & 0xFFFFu) == slot;
-            const auto kind = rs64shots::destroyKind(health, slot, consistent, (rd_w(rdram, item + 0x4C) & 0x80000000u) != 0);
-
-            if (kind == rs64shots::Destroy::Skip)
-            {
-                fprintf(stderr, "[shots] %s: %s is already destroyed or mid-teardown; skipped\n", s_shot_queue.level().c_str(), name.c_str());
-                continue;
-            }
-
-            if (kind == rs64shots::Destroy::CutHealth)
-            {
-                // Not loaded (far from the player): dealDamagetoDatItem only cuts its stored health, so it streams in as rubble.
-                rs64::mips::mips_call(rdram, ctx, 0x800C7390u, { kShotName, (uint32_t)health });
-
-                fprintf(stderr, "[shots] %s: %s is not loaded; health cut, no explosion (mission frame %u)\n", s_shot_queue.level().c_str(), name.c_str(), s_shot_frame);
-                continue;
-            }
-
-            // dealDamagetoDatItem's lethal HIT (action 5, weapon 7, damage -1) through the unit's own handler, without its follow-up
-            // lookup, which reads the freed slot after the kill. The name scratch holds the message.
-            const uint32_t msg[3] = { 0xFFFFFFFFu, (7u << 16) | 0xFFFFu, 0u };
-
-            for (int i = 0; i < 3; i++) *(uint32_t*)(rdram + kShotName + i * 4 - 0x80000000u) = msg[i];
-
-            rs64::mips::mips_call(rdram, ctx, 0x8003E8DCu, { slot, 5u, kShotName });
-
-            fprintf(stderr, "[shots] %s: destroyed %s (mission frame %u)\n", s_shot_queue.level().c_str(), name.c_str(), s_shot_frame);
-        }
-
-        return;
-    }
-
-    const bool local = shot.has_value();
-
-    if (local && !rs64shots::playsHere(*shot))
-    {
-        // Personal, set off by the other player: theirs only.
-        fprintf(stderr, "[shots] %s: %s handed to the other player\n", s_shot_queue.level().c_str(), shot->camera.c_str());
-
-        if (s_shot_listener) s_shot_listener(shot->camera.c_str(), shot->trigger.c_str(), s_shot_listener_user);
-
-        return;
-    }
-
-    if (!shot && !busy && !s_remote_shots.empty()) {
-        shot = std::move(s_remote_shots.front());
-        s_remote_shots.pop_front();
-    }
-
-    if (!shot) return;
-
-    const std::string name = shot->camera.substr(0, 255);
-    const uint32_t item = put_name(name);
-
-    if ((item & 0xFF800000u) != 0x80000000u || !rs64shots::isCameraItem(rd_w(rdram, item)))
-    {
-        fprintf(stderr, "[shots] %s: no camera %s; dropped\n", s_shot_queue.level().c_str(), name.c_str());
-
-        return;
-    }
-
-    rs64::mips::mips_call(rdram, ctx, 0x800C7884u, { kShotName });
-
-    fprintf(stderr, "[shots] %s: playing %s (mission frame %u)%s\n", s_shot_queue.level().c_str(), name.c_str(), s_shot_frame, local ? "" : " for the other player");
-
-    if (local && rs64shots::tellsPeer(*shot) && s_shot_listener) s_shot_listener(name.c_str(), shot->trigger.c_str(), s_shot_listener_user);
-}
-
-// ---- Mod levels: levels.json entries shown in SELECT LEVEL after the stock ones, played as their template level ----
-namespace recomp { void* alloc(uint8_t* rdram, size_t size); }
-namespace {
-std::vector<rs64levels::ModLevel> s_mod_levels;
-rs64levels::Entries s_level_entries;
-bool s_level_select_open = false;
-
-// The mod level being played (index into s_mod_levels), -1 for a stock level.
-int s_current_mod_level = -1;
-
-// Manifest paths the enabled mods ship under assets/ (files, .from and .bps), so a lookup is redirected only to a file that exists.
-std::set<std::string> s_mod_level_files;
-
-// Host RAM for a redirected asset name (after the mid-mission shot name).
-constexpr uint32_t kLookupName = 0x80C40100u;
-
-// The SELECT LEVEL cursor (menu overlay, u8 at 0x800CDAC1).
-const rs64levels::ModLevel* entry_at_cursor(uint8_t* rdram)
-{
-
-    if (!s_level_select_open) return nullptr;
-
-    const int i = rdram[(0x800CDAC1u - 0x80000000u) ^ 3] - s_level_entries.base;
-
-    return i >= 0 && i < s_level_entries.count ? &s_mod_levels[i] : nullptr;
-}
-
-// ROGUESQ_MOD_LEVEL=<id>: that mod level plays whenever its template does (replays and BOOT_TARGET runs); -1 without it.
-int forced_mod_level()
-{
-
-    static const char* forced = recomp::dbg::env_str("ROGUESQ_MOD_LEVEL");
-
-    for (size_t k = 0; forced && k < s_mod_levels.size(); k++) {
-        if (s_mod_levels[k].id == forced) return (int)k;
-    }
-
-    return -1;
-}
-void write_cstr(uint8_t* rdram, uint32_t addr, const std::string& s)
-{
-    for (size_t i = 0; i <= s.size(); i++) rdram[(addr + i - 0x80000000u) ^ 3] = (uint8_t)(i < s.size() ? s[i] : 0);
-}
-uint32_t level_str(uint8_t* rdram, const std::string& s)
-{
-
-    static std::unordered_map<std::string, uint32_t> cache;
-
-    if (auto it = cache.find(s); it != cache.end()) return it->second;
-
-    auto* p = (uint8_t*)recomp::alloc(rdram, s.size() + 1);
-
-    if (!p) return 0;
-
-    const uint32_t off = (uint32_t)(p - rdram);
-
-    for (size_t i = 0; i <= s.size(); i++) rdram[(off + i) ^ 3] = (uint8_t)(i < s.size() ? s[i] : 0);
-
-    return cache[s] = off + 0x80000000u;
-}
-}
-
-extern "C" void rs64_mod_levels_init() {
-
-    for (const auto& d : recomp::mods::get_all_mod_details("rs64"))
-    {
-        if (!recomp::mods::is_mod_enabled(d.mod_id)) continue;
-
-        std::ifstream in(recomp::mods::get_mod_filename(d.mod_id) / "levels.json", std::ios::binary);
-
-        if (!in) continue;
-
-        std::vector<std::string> errors;
-
-        for (auto& l : rs64levels::parseModLevels(d.mod_id, std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()), errors))
-        {
-            fprintf(stderr, "[levels] %s: %s (\"%s\", plays as level %d, folder %s)\n", d.mod_id.c_str(), l.id.c_str(), l.title.c_str(), l.tmpl, l.folder.c_str());
-            s_mod_levels.push_back(std::move(l));
-        }
-
-        for (const auto& e : errors) fprintf(stderr, "[levels] %s\n", e.c_str());
-
-        std::error_code ec;
-        const auto assets = recomp::mods::get_mod_filename(d.mod_id) / "assets";
-
-        for (auto it = std::filesystem::recursive_directory_iterator(assets, ec); !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec))
-        {
-            if (!it->is_regular_file()) continue;
-
-            std::string p = std::filesystem::relative(it->path(), assets, ec).generic_string();
-
-            for (const char* ext : { ".from", ".bps" })
-            {
-                if (p.size() > strlen(ext) && p.compare(p.size() - strlen(ext), strlen(ext), ext) == 0) p.resize(p.size() - strlen(ext));
-            }
-
-            s_mod_level_files.insert(p);
-        }
-    }
-
-    s_current_mod_level = forced_mod_level();
-}
-
-// SELECT LEVEL opens (a2 = highest stock entry shown): mod levels take the next entries.
-extern "C" void rs64_mod_levels_select_open(uint8_t*, recomp_context* ctx)
-{
-
-    if (s_mod_levels.empty()) return;
-
-    s_level_entries = rs64levels::layout((int)ctx->r6, s_mod_levels.size());
-
-    if (s_level_entries.count < (int)s_mod_levels.size()) fprintf(stderr, "[levels] %zu mod levels do not fit SELECT LEVEL; %d shown\n", s_mod_levels.size(), s_level_entries.count);
-
-    ctx->r6 = s_level_entries.base + s_level_entries.count - 1;
-    s_level_select_open = true;
-}
-
-// Confirmed (s0 = entry): a mod entry plays as its template; a stock one clears the mod level.
-extern "C" void rs64_mod_levels_select_confirm(uint8_t*, recomp_context* ctx)
-{
-
-    s_current_mod_level = forced_mod_level();
-
-    if (!s_level_select_open) return;
-
-    const int i = (int)ctx->r16 - s_level_entries.base;
-
-    if (i < 0 || i >= s_level_entries.count) return;
-
-    s_current_mod_level = i;
-    ctx->r16 = s_mod_levels[i].tmpl;
-
-    fprintf(stderr, "[levels] playing %s (as level %d)\n", s_mod_levels[i].id.c_str(), s_mod_levels[i].tmpl);
-}
-
-extern "C" void rs64_mod_levels_select_close() {
-    s_level_select_open = false;
-}
-
-// SELECT LEVEL text for the entry under the cursor: v0 = its title (desc 0) or description (desc 1).
-extern "C" void rs64_mod_levels_text(uint8_t* rdram, recomp_context* ctx, int desc)
-{
-
-    const auto* l = entry_at_cursor(rdram);
-
-    if (!l) return;
-
-    const std::string& s = desc ? l->description : l->title;
-
-    if (const uint32_t p = level_str(rdram, s.empty() ? " " : rs64levels::menuText(s))) ctx->r2 = (gpr)(int32_t)p;
-}
-
-// A per-level lookup made for a mod entry while SELECT LEVEL is open (preview image, craft icons) uses its template.
-extern "C" void rs64_mod_levels_entry_level(uint32_t* level)
-{
-
-    if (!s_level_select_open) return;
-
-    const int i = (int)*level - s_level_entries.base;
-
-    if (i >= 0 && i < s_level_entries.count) *level = (uint32_t)s_mod_levels[i].tmpl;
-}
-
-// Available craft for level: a mod level's approved craft mask (a SELECT LEVEL mod entry, or the template id while one plays), else -1
-// with a mod entry's index turned into its template's.
-extern "C" int rs64_mod_levels_craft(uint32_t* level) {
-
-    const rs64levels::ModLevel* l = nullptr;
-    const int i = (int)*level - s_level_entries.base;
-
-    if (s_level_select_open && i >= 0 && i < s_level_entries.count)
-    {
-        l = &s_mod_levels[i];
-        *level = (uint32_t)l->tmpl;
-    } else if (s_current_mod_level >= 0 && (int)*level == s_mod_levels[s_current_mod_level].tmpl)
-    {
-        l = &s_mod_levels[s_current_mod_level];
-    }
-
-    return l ? l->craftMask : -1;
-}
-
-// A mod level's own briefing recording (a MORT stream at assets/level/<folder>/brief) plays through its template's briefing voice id:
-// s_brief_index is that voice's speech index while the recording waits to start, s_brief_rom the stream's cart offset.
-int32_t s_brief_index = -1;
-uint32_t s_brief_rom = 0;
-bool s_brief_now = false;
-
-// SELECT LEVEL briefing voice (v0): a mod entry's recording or chosen stock line, or 0xFFFF (an empty line list) for none.
-extern "C" void rs64_mod_levels_voice(uint8_t* rdram, recomp_context* ctx)
-{
-
-    s_brief_index = -1;
-    const auto* l = entry_at_cursor(rdram);
-
-    if (!l) return;
-
-    ctx->r2 = l->voice >= 0 ? (uint32_t)l->voice : 0xFFFFu;
-    const auto it = s_asset_overrides.find("level/" + l->folder + "/brief");
-
-    if (it == s_asset_overrides.end()) return;
-
-    const uint32_t carrier = 0x279u + (uint32_t)l->tmpl;
-    ctx->r2 = carrier;
-    s_brief_index = (int16_t)MEM_H(0, (gpr)(int32_t)(0x8009FFE0u + carrier * 2u));
-    s_brief_rom = it->second.rom_off;
-}
-
-// allocAndConfigureNewVoice 0x8009B114 (s3 = speech index, s2 = rate or 0 for the table's): the recording is 8 kHz.
-extern "C" void rs64_mod_levels_brief_rate(recomp_context* ctx)
-{
-
-    s_brief_now = s_brief_index >= 0 && (int32_t)ctx->r19 == s_brief_index;
-
-    if (s_brief_now) ctx->r18 = 8000;
-}
-
-// allocAndConfigureNewVoice 0x8009B1F4: a1 = the stream's address (speech base + table offset), here the recording's.
-extern "C" void rs64_mod_levels_brief_stream(uint8_t* rdram, recomp_context* ctx) {
-
-    if (!s_brief_now) return;
-
-    s_brief_now = false;
-    s_brief_index = -1;
-    const uint32_t base = (uint32_t)MEM_W(0, (gpr)(int32_t)0x80154684u);
-    ctx->r5 = (gpr)(int32_t)((base & 0xF0000000u) | s_brief_rom);
-}
-
-// Back in the menus (menuOverlayInit state; 3 = a mission's debrief, after which a death replays the level): no mod level is being
-// played until SELECT LEVEL confirms one.
-extern "C" void rs64_mod_levels_menu(int state) {
-    if (state != 3) s_current_mod_level = forced_mod_level();
-}
-
-extern "C" int rs64_mod_levels_playing() {
-    return s_current_mod_level >= 0;
-}
-
-// The opening crawl for the level being played: -2 the template's, -1 none, 0-3 its own (planet pan-down).
-extern "C" int rs64_mod_levels_crawl_id()
-{
-    return s_current_mod_level >= 0 ? s_mod_levels[s_current_mod_level].crawl : rs64levels::kCrawlTemplate;
-}
-
-// Its crawl text, written to host RAM (0x80C41000-0x80C41FFF); 0 when the level shows the game's own.
-extern "C" uint32_t rs64_mod_levels_crawl_text(uint8_t* rdram)
-{
-
-    if (s_current_mod_level < 0 || s_mod_levels[s_current_mod_level].crawl < 0) return 0;
-
-    constexpr uint32_t kCrawlText = 0x80C41000u;
-    write_cstr(rdram, kCrawlText, rs64levels::crawlString(s_mod_levels[s_current_mod_level]).substr(0, 0xFFF));
-
-    return kCrawlText;
-}
-
-extern "C" const char* rs64_mod_levels_current_folder()
-{
-    return s_current_mod_level >= 0 ? s_mod_levels[s_current_mod_level].folder.c_str() : nullptr;
-}
-
-// ---- Mod level medals: their own thresholds and their own record (roguesq_mod_medals.json), never the game's medals ----
-namespace {
-rs64levels::MedalStore s_mod_medals;
-bool s_mod_medals_loaded = false;
-bool s_debrief = false;
-int s_earned_medal = -1;
-uint32_t s_debrief_level = 0, s_saved_medal_info = 0;
-uint8_t s_saved_medal = 0, s_saved_rank = 0;
-
-// Host RAM for a mod level's three medal_info records (after the redirected asset name).
-constexpr uint32_t kModMedals = 0x80C40200u;
-constexpr const char* kModMedalsFile = "roguesq_mod_medals.json";
-
-// Per profile: the account (0-2) the game plays with is the byte at 0x80130B44, the same number as its SELECT GAME slot.
-std::string medal_key(int profile, const rs64levels::ModLevel& l) {
-    return "p" + std::to_string(profile) + "/" + l.mod + "/" + l.id;
-}
-int current_profile(uint8_t* rdram) {
-    return rdram[(0x80130B44u - 0x80000000u) ^ 3];
-}
-rs64levels::MedalStore& mod_medals() {
-
-    if (!s_mod_medals_loaded)
-    {
-        std::ifstream in(kModMedalsFile, std::ios::binary);
-        s_mod_medals.load(std::string((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>()));
-        s_mod_medals_loaded = true;
-    }
-
-    return s_mod_medals;
-}
-uint8_t& ram_b(uint8_t* rdram, uint32_t addr) {
-    return rdram[(addr - 0x80000000u) ^ 3];
-}
-uint32_t& ram_w(uint8_t* rdram, uint32_t addr) {
-    return *(uint32_t*)(rdram + addr - 0x80000000u);
-}
-}
-
-// postLevelStatScreen entry (level): for a mod level, its thresholds (medal_info pointer at 0x800D03DC, indexed level * 3 + medal - 1)
-// and its best medal (0x80130B1C[level], what "new medal" compares against) stand in for the template's until the debrief returns.
-extern "C" void rs64_mod_levels_debrief_begin(uint8_t* rdram, uint32_t level)
-{
-
-    if (s_current_mod_level < 0) return;
-
-    const auto& l = s_mod_levels[s_current_mod_level];
-    s_debrief = true;
-    s_earned_medal = -1;
-    s_debrief_level = level & 0xFF;
-    s_saved_medal_info = ram_w(rdram, 0x800D03DCu);
-    s_saved_medal = ram_b(rdram, 0x80130B1Cu + s_debrief_level);
-    s_saved_rank = ram_b(rdram, 0x80130B11u);
-
-    if (l.hasMedals)
-    {
-        const auto rec = rs64levels::medalRecords(l);
-
-        for (size_t i = 0; i < rec.size(); i++) ram_b(rdram, kModMedals + (uint32_t)i) = rec[i];
-
-        // Bonuses are the level's secret pickups, which the template's mission script awards: keep its thresholds (u16 at +0xA).
-        for (uint32_t t = 0; t < 3; t++)
-        {
-            for (uint32_t k = 0; k < 2; k++) ram_b(rdram, kModMedals + t * 0xCu + 0xAu + k) = ram_b(rdram, s_saved_medal_info + s_debrief_level * 0x24u + t * 0xCu + 0xAu + k);
-        }
-
-        ram_w(rdram, 0x800D03DCu) = kModMedals - s_debrief_level * 0x24u;
-    }
-
-    ram_b(rdram, 0x80130B1Cu + s_debrief_level) = (uint8_t)mod_medals().best(medal_key(current_profile(rdram), l));
-}
-
-extern "C" int rs64_mod_levels_debriefing() {
-    return s_debrief;
-}
-
-extern "C" void rs64_mod_levels_medal_earned(int medal) {
-    if (s_debrief) s_earned_medal = medal;
-}
-
-// The debrief header: the mod level's title.
-extern "C" void rs64_mod_levels_title(uint8_t* rdram, recomp_context* ctx)
-{
-
-    if (!s_debrief) return;
-    if (const uint32_t p = level_str(rdram, rs64levels::menuText(s_mod_levels[s_current_mod_level].title))) ctx->r2 = (gpr)(int32_t)p;
-}
-
-// The debrief returned: the template's medal_info, medal and rank come back; a better medal goes to the mod medal record.
-extern "C" void rs64_mod_levels_debrief_end(uint8_t* rdram)
-{
-
-    if (!s_debrief) return;
-
-    s_debrief = false;
-    ram_w(rdram, 0x800D03DCu) = s_saved_medal_info;
-    ram_b(rdram, 0x80130B1Cu + s_debrief_level) = s_saved_medal;
-    ram_b(rdram, 0x80130B11u) = s_saved_rank;
-    const auto& l = s_mod_levels[s_current_mod_level];
-
-    fprintf(stderr, "[levels] %s debrief: medal %d (best %d)\n", l.id.c_str(), s_earned_medal, mod_medals().best(medal_key(current_profile(rdram), l)));
-
-    if (s_earned_medal > 0 && mod_medals().record(medal_key(current_profile(rdram), l), s_earned_medal))
-    {
-        std::ofstream(kModMedalsFile, std::ios::binary) << mod_medals().save();
-    }
-}
-
-// SELECT GAME (setupCraftAnimationFlagSet, after it drew the profile's medal totals as text group 8 entries 1-3; s1 = the slot record at
-// 0x800CF180 + slot * 0x48, +0xC = account data or 0): the profile's mod level medals as a second set, entries 4-6, beside the game's.
-extern "C" void rs64_mod_levels_select_game(uint8_t* rdram, recomp_context* ctx)
-{
-
-    if (s_mod_levels.empty()) return;
-
-    const uint32_t rec = (uint32_t)ctx->r17;
-
-    if (rec < 0x800CF180u || (rec - 0x800CF180u) % 0x48u || (rec - 0x800CF180u) / 0x48u >= 3 || !ram_w(rdram, rec + 0xC)) return;
-
-    const int profile = (int)((rec - 0x800CF180u) / 0x48u);
-    int count[4] = {};
-
-    for (const auto& l : s_mod_levels) count[mod_medals().best(medal_key(profile, l)) & 3]++;
-
-    constexpr uint32_t kIcons = 0x80C40300u, kCounts = 0x80C40320u, kColour = 0x80C40360u;
-    write_cstr(rdram, kIcons, rd_cstr(rdram, 0x800A6964u, 31));
-    char counts[64];
-    snprintf(counts, sizeof(counts), "~%d\n\n~~~~~~~~~%d\n\n~~~~~~~~%d", count[3], count[2], count[1]);
-    write_cstr(rdram, kCounts, counts);
-
-    // Counts in light blue, so the mod set reads apart from the game's medals; icons untinted.
-    ram_w(rdram, kColour) = 0x90C8FFFFu;
-    ram_w(rdram, kColour + 4) = 0xFFFFFFFFu;
-    constexpr int kDx = 64;
-    const uint32_t scale = ram_w(rdram, 0x800A6970u);
-
-    const struct { uint32_t entry, str; int x, y; uint32_t key, colour, scale; } e[3] = {
-        { 4, kIcons, -0x74 + kDx, -0x7F, 0xF, kColour + 4, 0x3F800000u },
-        { 5, kCounts, -0x7C + kDx, -0x7F, 0xA, kColour, scale },
-        { 6, kCounts, -0x7B + kDx, -0x7D, 0xC, 0x800CC870u, scale },
-    };
-
-    for (const auto& x : e)
-    {
-        rs64::mips::mips_call(rdram, ctx, 0x80063CFCu, { 8, x.str, x.entry, (uint32_t)x.x }, { (uint32_t)x.y });
-        const uint32_t elem = rs64::mips::mips_call(rdram, ctx, 0x80063C3Cu, { 8, x.entry }).v0;
-        rs64::mips::mips_call(rdram, ctx, 0x800646F8u, { ram_w(rdram, 0x800CF078u), elem, x.key });
-        rs64::mips::mips_call(rdram, ctx, 0x80063E54u, { 8, x.entry, x.colour });
-        rs64::mips::mips_call(rdram, ctx, 0x80061F34u, { 8, x.entry, x.scale });
-    }
-}
-
-// ---- Mod level objectives: a level with its own objectives runs none of its template's mission script ----
-namespace {
-float s_obj_elapsed = 0;
-unsigned s_obj_done = 0;
-const std::vector<rs64levels::Objective>* own_objectives() {
-
-    if (s_current_mod_level < 0) return nullptr;
-
-    const auto& o = s_mod_levels[s_current_mod_level].objectives;
-
-    return o.empty() ? nullptr : &o;
-}
-}
-
-// initializeObjectiveTracking entry: the pause list shows the level's objectives (missionObjectiveTextIds row non-zero, count, none
-// hidden or complete). Returns 1 to skip the template's handlers.
-extern "C" int rs64_mod_levels_objectives_init(uint8_t* rdram)
-{
-
-    const auto* objs = own_objectives();
-
-    if (!objs) return 0;
-
-    s_obj_elapsed = 0;
-    s_obj_done = 0;
-    const uint32_t row = 0x80109D2Cu + ram_w(rdram, 0x80130B70u) * 4u;
-
-    for (uint32_t i = 0; i < rs64levels::kMaxObjectives; i++) ram_b(rdram, row + i) = i < objs->size() ? 1 : 0;
-
-    ram_b(rdram, 0x80130B17u) = (uint8_t)objs->size();
-    ram_b(rdram, 0x80130B16u) = 0;
-    ram_b(rdram, 0x80130B15u) = 0;
+    wf(rdram, run + 0xA0u, rf(rdram, best));
+    wf(rdram, run + 0xA4u, rf(rdram, best + 4u));
+    wf(rdram, run + 0xA8u, rf(rdram, best + 8u));
 
     return 1;
 }
 
-// checkComplexObjectives entry ($f12 = frame time): green each objective as it completes, then end the mission through the game's
-// own setters (fail 0x800C7738 wins over success 0x800C776C). Returns 1 to skip the template's checks.
-extern "C" int rs64_mod_levels_objectives_tick(uint8_t* rdram, recomp_context* ctx)
+// ROGUESQ_LOG_KILLS: each destroyed unit (tallyMidDetailObject), named by the level item whose live slot holds its context. Side is the context's byte
+// +0x15 >> 6, and 2 (enemy) is what the game adds to missionStats.enemies_destroyed (0x80130B84), so "kills" is that count with this one.
+extern "C" void rs64_log_kill(uint8_t* rdram, uint32_t npc)
 {
 
-    const auto* objs = own_objectives();
+    static const bool s_on = recomp::dbg::env_on("ROGUESQ_LOG_KILLS");
 
-    if (!objs) return 0;
-
-    s_obj_elapsed += ctx->f12.fl;
-    int32_t counts[128];
-    uint8_t flags[128];
-    const uint32_t c = rs64::ls::relocated(0x80138060u), f = rs64::ls::relocated(0x801388A0u);
-
-    for (uint32_t i = 0; i < 128; i++) {
-        counts[i] = (int32_t)ram_w(rdram, c + i * 4u);
-        flags[i] = ram_b(rdram, f + i);
-    }
-
-    const auto st = rs64levels::evaluateObjectives(*objs, counts, flags, s_obj_elapsed);
-
-    for (uint32_t i = 0; i < objs->size(); i++)
+    if (!s_on)
     {
-        if ((st.done & ~s_obj_done) & (1u << i)) rs64::mips::mips_call(rdram, ctx, 0x800C76B0u, { i + 1 });
+        return;
     }
 
-    s_obj_done |= st.done;
+    using rs64::mips::rb;
+    using rs64::mips::rh;
+    using rs64::mips::rf;
 
-    if (st.fail) rs64::mips::mips_call(rdram, ctx, 0x800C7738u, {});
-    else if (st.success) rs64::mips::mips_call(rdram, ctx, 0x800C776Cu, {});
+    const auto ok = [](uint32_t a) { return a >= 0x80000000u && a < 0x807FFF00u; };
 
-    return 1;
+    if (!ok(npc))
+    {
+        return;
+    }
+
+    const uint32_t side = rb(rdram, npc + 0x15u) >> 6;
+    const uint32_t table = rw(rdram, 0x80130BB0u);
+    const uint32_t dat = rw(rdram, 0x801375D8u);
+    const uint32_t count = ok(dat) ? rw(rdram, dat) : 0;
+    const uint32_t list = count ? rw(rdram, dat + 4u) : 0;
+    std::string name = "-";
+    uint32_t sub = 0xFFFF;
+
+    for (uint32_t i = 0; ok(table) && ok(list) && i < count && i < 4096; i++)
+    {
+        const uint32_t item = rw(rdram, list + i * 4u);
+        const uint32_t slot = ok(item) ? rh(rdram, item + 6u) : 0xFFFF;
+
+        if (slot < 0x800 && rw(rdram, table + slot * 8u) == npc)
+        {
+            name = ok(rw(rdram, item + 0xCu)) ? rs64::mips::rstr(rdram, rw(rdram, item + 0xCu), 32) : "-";
+            sub = rh(rdram, item);
+            break;
+        }
+    }
+
+    const uint32_t at = rw(rdram, npc + 8u);
+    const uint32_t kills = rh(rdram, 0x80130B84u) + (side == 2 ? 1 : 0);
+
+    fprintf(stderr, "[kill] %s %s sub %04X side %u%s kills %u handler %08X at %.1f,%.1f,%.1f\n", rs64_clock_label().c_str(), name.c_str(), sub, side, side == 2 ? " (enemy)" : "",
+        kills, rw(rdram, npc), ok(at) ? rf(rdram, at) : 0.0f, ok(at) ? rf(rdram, at + 4u) : 0.0f, ok(at) ? rf(rdram, at + 8u) : 0.0f);
 }
 
-// calculateFriendliesSaved entry: a level with its own objectives counts none. Returns 1 to skip the template's count.
-extern "C" int rs64_mod_levels_objectives_friendlies(uint8_t* rdram, recomp_context* ctx) {
+#ifdef RS64_MCP
+extern "C" void rs64_mcp_focus_camera(uint8_t* rdram);
+#endif
 
-    if (!own_objectives()) return 0;
-
-    rs64::mips::mips_call(rdram, ctx, 0x800C77B0u, { 0 });
-
-    return 1;
-}
-
-// Pause list 0x800C2F1C (v0 = the line's text, s4 -> its 0-based index): the level's own objective text.
-extern "C" void rs64_mod_levels_objective_text(uint8_t* rdram, recomp_context* ctx)
+// After the mods' RS64_HOOK_MISSION_FRAME_CAMERA: the MCP focus tool's orbit replaces the drawn view.
+extern "C" void rs64_mission_camera(uint8_t* rdram)
 {
 
-    const auto* objs = own_objectives();
-
-    if (!objs) return;
-
-    const uint32_t i = (uint32_t)(int16_t)MEM_H(0, ctx->r20);
-
-    if (i >= objs->size()) return;
-
-    constexpr uint32_t kObjectiveText = 0x80C42000u;
-    write_cstr(rdram, kObjectiveText + i * 0x40u, rs64levels::menuText((*objs)[i].text).substr(0, 0x3F));
-    ctx->r2 = (gpr)(int32_t)(kObjectiveText + i * 0x40u);
+#ifdef RS64_MCP
+    rs64_mcp_focus_camera(rdram);
+#else
+    (void)rdram;
+#endif
 }
 
-// SELECT LEVEL medal for the entry at index: a mod entry's own best medal, -1 for a stock entry.
-extern "C" int rs64_mod_levels_entry_medal(uint8_t* rdram, uint32_t index)
+// A player's A/START ended the crawl (the toml hook at the game's skip branch): the host flag counts them, which co-op reads.
+extern "C" void rs64_scene_skipped(const char* flag)
+{
+    rs64::host::set_flag(flag, rs64::host::flag(flag) + 1);
+}
+
+// ---- Sound settings ----
+
+// The SOUND SETTINGS in gGameSettings: volumes 0-127 at 0x80130B60 (music, sound FX, speech), and in the settings word 0x80130B50 subtitles off (0x10) and mono (0x80).
+constexpr uint32_t kGameVolumes = 0x80130B60u;
+constexpr uint32_t kSettingsWord = 0x80130B50u;
+constexpr uint32_t kSubtitlesOff = 0x10u;
+constexpr uint32_t kMono = 0x80u;
+
+static std::atomic<bool> s_sound_loaded{false};
+static std::atomic<uint32_t> s_sound_seen{0};
+
+static uint32_t sound_snapshot(const uint8_t* rdram)
 {
 
-    if (!s_level_select_open) return -1;
+    const uint32_t vol = (uint32_t)rb(rdram, kGameVolumes) << 24 | (uint32_t)rb(rdram, kGameVolumes + 1) << 16 | (uint32_t)rb(rdram, kGameVolumes + 2) << 8;
 
-    const int i = (int)index - s_level_entries.base;
-
-    return i >= 0 && i < s_level_entries.count ? mod_medals().best(medal_key(current_profile(rdram), s_mod_levels[i])) : -1;
+    return vol | (rw(rdram, kSettingsWord) & (kSubtitlesOff | kMono));
 }
 
-// find_manifest_entry: while a mod level plays, a lookup of a template file it ships returns the mod's copy (the name is rewritten
-// into kLookupName); returns the name address to use.
-extern "C" uint32_t rs64_mod_levels_lookup(uint8_t* rdram, uint32_t name)
+// applyAccountUnlocksToSettings's exit, once at boot: the save's sound settings are in place. roguesq_video.json's replace them, or take them when it has none yet.
+extern "C" void rs64_sound_settings_loaded(uint8_t* rdram)
 {
 
-    if (s_current_mod_level < 0 || (name & 0xFF800000u) != 0x80000000u) return name;
+    using namespace rs64::video;
 
-    const std::string cur = rd_cstr(rdram, name, 255), mod = rs64levels::remapPath(cur, s_mod_levels[s_current_mod_level], s_mod_level_files);
+    if (sound_settings_saved())
+    {
+        for (int c = 0; c < 3; c++) {
+            wb(rdram, kGameVolumes + c, (uint8_t)std::lround(game_volume(c) * 127.0f / 100.0f));
+        }
 
-    if (mod.empty()) return name;
+        uint32_t word = rw(rdram, kSettingsWord) & ~(kSubtitlesOff | kMono);
 
-    write_cstr(rdram, kLookupName, mod);
+        if (!subtitles()) word |= kSubtitlesOff;
+        if (!stereo()) word |= kMono;
 
-    fprintf(stderr, "[levels] %s -> %s\n", cur.c_str(), mod.c_str());
+        ww(rdram, kSettingsWord, word);
+    }
 
-    return kLookupName;
+    s_sound_seen = sound_snapshot(rdram);
+    s_sound_loaded = true;
 }
 
-// The camera.shots service (include/rs64/camera_shots.h), published before mods init.
-extern "C" void rs64_camera_shots_register_service() {
+// RESTORE DEFAULTS on the Sound Settings page: the game's own reset sets STEREO, and SURROUND goes with it.
+extern "C" void rs64_sound_settings_restored(void)
+{
+    rs64::video::set_surround(false);
+}
 
-    static const rs64_camera_shots svc = {
-        RS64_CAMERA_SHOTS_VERSION, (uint32_t)sizeof(rs64_camera_shots),
-        [](const char* camera, const char* trigger) {
-            if (!camera || !*camera || !trigger) return;
+// Each present outside attract demos (which swap in their own settings): a change on the game's page goes to roguesq_video.json.
+extern "C" void rs64_sound_settings_sync(const uint8_t* rdram)
+{
 
-            if (!s_shot_queue.remote(s_shot_links, trigger))
-            {
-                fprintf(stderr, "[shots] %s: %s from the other player already played here\n", s_shot_queue.level().c_str(), trigger);
+    using namespace rs64::video;
 
-                return;
-            }
+    if (!rdram || !s_sound_loaded || rs64::ls::demo_active(rdram)) return;
 
-            s_remote_shots.push_back(rs64shots::Shot{ camera, false, false, trigger });
-        },
-        [](rs64_shot_fn fn, void* user) {
-            s_shot_listener = fn;
-            s_shot_listener_user = user;
-        },
-    };
+    const uint32_t now = sound_snapshot(rdram);
 
-    rs64::host::add_service(RS64_CAMERA_SHOTS_SERVICE, &svc);
+    if (now == s_sound_seen.exchange(now) && sound_settings_saved()) return;
+
+    for (int c = 0; c < 3; c++) {
+        set_game_volume(c, std::min(100.0f, std::round(rb(rdram, kGameVolumes + c) * 100.0f / 127.0f)));
+    }
+
+    // ROGUESQ_SUBTITLES forces the game's bit on for the run only, so it never reaches the saved setting.
+    static const bool s_forced_subtitles = env_on("ROGUESQ_SUBTITLES");
+
+    if (!s_forced_subtitles) set_subtitles((now & kSubtitlesOff) == 0);
+
+    set_stereo((now & kMono) == 0);
+    set_sound_settings_saved(true);
 }
