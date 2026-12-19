@@ -6,6 +6,14 @@
 
 // Referenced from zstd.
 
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
+
 static unsigned bitScanForward64(uint64_t val) {
     assert(val != 0);
 
@@ -69,10 +77,13 @@ namespace RT64 {
             auto hashUpdate = [&](const uint8_t *tmemBytes, uint32_t byteCount) {
                 XXH3_64bits_update(&xxh3, tmemBytes, byteCount);
 
-                // Version 5 parses every byte individually if TLUT is enabled to determine the TLUT bytes that can be hashed.
-                // (Measured hot: unrolled / table driven so the per-byte dependency chain is broken.)
+                // Version 5: with TLUT on, only the palette entries the tile uses are hashed.
+                // Build a bitset of the texel indices from the tile bytes; the scan stops once the bitset is full.
                 if ((version >= 5) && usesTLUT) {
                     if (loadTile.siz == G_IM_SIZ_4b) {
+                        if (tlutBitset[0] == UINT16_MAX) {
+                            return;
+                        }
                         struct NibbleTable {
                             uint64_t v[256];
                             NibbleTable() {
@@ -82,20 +93,64 @@ namespace RT64 {
                             }
                         };
                         static const NibbleTable nibbleTable;
-                        uint64_t a0 = tlutBitset[0], a1 = 0, a2 = 0, a3 = 0;
+                        uint32_t mask = uint32_t(tlutBitset[0]);
                         uint32_t i = 0;
+#if defined(__ARM_NEON)
+                        // 32 bytes per step: map each nibble to its bit with vqtbl and OR the lanes.
+                        const uint8x16_t tabLo = { 1, 2, 4, 8, 16, 32, 64, 128, 0, 0, 0, 0, 0, 0, 0, 0 };
+                        const uint8x16_t tabHi = { 0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 4, 8, 16, 32, 64, 128 };
+                        const uint8x16_t nibbleMask = vdupq_n_u8(0x0F);
+                        auto orReduce = [](uint8x16_t v) -> uint32_t {
+                            uint8x8_t a = vorr_u8(vget_low_u8(v), vget_high_u8(v));
+                            a = vorr_u8(a, vext_u8(a, a, 4));
+                            a = vorr_u8(a, vext_u8(a, a, 2));
+                            a = vorr_u8(a, vext_u8(a, a, 1));
+                            return vget_lane_u8(a, 0);
+                        };
+                        for (; i + 32 <= byteCount; i += 32) {
+                            const uint8x16_t v0 = vld1q_u8(tmemBytes + i);
+                            const uint8x16_t v1 = vld1q_u8(tmemBytes + i + 16);
+                            const uint8x16_t lo0 = vandq_u8(v0, nibbleMask), hi0 = vshrq_n_u8(v0, 4);
+                            const uint8x16_t lo1 = vandq_u8(v1, nibbleMask), hi1 = vshrq_n_u8(v1, 4);
+                            uint8x16_t bitsLo = vorrq_u8(vqtbl1q_u8(tabLo, lo0), vqtbl1q_u8(tabLo, hi0));
+                            bitsLo = vorrq_u8(bitsLo, vorrq_u8(vqtbl1q_u8(tabLo, lo1), vqtbl1q_u8(tabLo, hi1)));
+                            uint8x16_t bitsHi = vorrq_u8(vqtbl1q_u8(tabHi, lo0), vqtbl1q_u8(tabHi, hi0));
+                            bitsHi = vorrq_u8(bitsHi, vorrq_u8(vqtbl1q_u8(tabHi, lo1), vqtbl1q_u8(tabHi, hi1)));
+                            mask |= orReduce(bitsLo) | (orReduce(bitsHi) << 8);
+                            if (mask == 0xFFFF) {
+                                tlutBitset[0] = UINT16_MAX;
+                                return;
+                            }
+                        }
+                        for (; i < byteCount; i++) {
+                            mask |= uint32_t(nibbleTable.v[tmemBytes[i]]);
+                        }
+#else
+                        uint64_t a0 = tlutBitset[0], a1 = 0, a2 = 0, a3 = 0;
                         for (; i + 4 <= byteCount; i += 4) {
                             a0 |= nibbleTable.v[tmemBytes[i]];
                             a1 |= nibbleTable.v[tmemBytes[i + 1]];
                             a2 |= nibbleTable.v[tmemBytes[i + 2]];
                             a3 |= nibbleTable.v[tmemBytes[i + 3]];
+                            if ((i & 63) == 60) {
+                                mask |= uint32_t(a0 | a1 | a2 | a3);
+                                if (mask == 0xFFFF) {
+                                    tlutBitset[0] = UINT16_MAX;
+                                    return;
+                                }
+                            }
                         }
-                        tlutBitset[0] = a0 | a1 | a2 | a3;
+                        mask |= uint32_t(a0 | a1 | a2 | a3);
                         for (; i < byteCount; i++) {
-                            tlutBitset[0] |= nibbleTable.v[tmemBytes[i]];
+                            mask |= uint32_t(nibbleTable.v[tmemBytes[i]]);
                         }
+#endif
+                        tlutBitset[0] = uint64_t(mask);
                     }
                     else {
+                        if ((tlutBitset[0] & tlutBitset[1] & tlutBitset[2] & tlutBitset[3]) == UINT64_MAX) {
+                            return;
+                        }
                         // Table driven so the per-byte dependency chain is broken.
                         struct ByteTable {
                             uint64_t mask[256];
@@ -109,9 +164,16 @@ namespace RT64 {
                         };
                         static const ByteTable byteTable;
                         uint64_t w[4] = { tlutBitset[0], tlutBitset[1], tlutBitset[2], tlutBitset[3] };
-                        for (uint32_t i = 0; i < byteCount; i++) {
-                            const uint32_t b = tmemBytes[i];
-                            w[byteTable.word[b]] |= byteTable.mask[b];
+                        uint32_t i = 0;
+                        while (i < byteCount) {
+                            const uint32_t end = (i + 64 < byteCount) ? (i + 64) : byteCount;
+                            for (; i < end; i++) {
+                                const uint32_t b = tmemBytes[i];
+                                w[byteTable.word[b]] |= byteTable.mask[b];
+                            }
+                            if ((w[0] & w[1] & w[2] & w[3]) == UINT64_MAX) {
+                                break;
+                            }
                         }
                         tlutBitset[0] = w[0]; tlutBitset[1] = w[1]; tlutBitset[2] = w[2]; tlutBitset[3] = w[3];
                     }
@@ -187,14 +249,25 @@ namespace RT64 {
                     uint8_t paletteBytes[0x800];
                     uint32_t paletteByteCount = 0;
                     const uint32_t bitsetCount = CI4 ? 1 : 4;
-                    for (uint32_t i = 0; i < bitsetCount; i++) {
-                        uint64_t bits = tlutBitset[i];
-                        while (bits > 0) {
-                            const uint32_t bitsetIndex = bitScanForward64(bits);
-                            const uint32_t paletteIndex = (i * 0x40) + bitsetIndex;
-                            memcpy(paletteBytes + paletteByteCount, &TMEM[paletteAddress + paletteIndex * 8], 8);
-                            paletteByteCount += 8;
-                            bits &= bits - 1;
+                    if (CI4 && (tlutBitset[0] == UINT16_MAX)) {
+                        memcpy(paletteBytes, &TMEM[paletteAddress], 0x80);
+                        paletteByteCount = 0x80;
+                    }
+                    else {
+                        for (uint32_t i = 0; i < bitsetCount; i++) {
+                            uint64_t bits = tlutBitset[i];
+                            while (bits > 0) {
+                                if (bits == UINT64_MAX) {
+                                    memcpy(paletteBytes + paletteByteCount, &TMEM[paletteAddress + i * 0x200], 0x200);
+                                    paletteByteCount += 0x200;
+                                    break;
+                                }
+                                const uint32_t bitsetIndex = bitScanForward64(bits);
+                                const uint32_t paletteIndex = (i * 0x40) + bitsetIndex;
+                                memcpy(paletteBytes + paletteByteCount, &TMEM[paletteAddress + paletteIndex * 8], 8);
+                                paletteByteCount += 8;
+                                bits &= bits - 1;
+                            }
                         }
                     }
                     if (paletteByteCount > 0) {
