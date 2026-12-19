@@ -287,9 +287,8 @@ int main(int argc, char** argv) {
     // Probe run: GPU draw timing plus draw/vertex counts and merge-block reasons ([rt-timing], [rt-counts], [rt-merge]).
     // One env switch, remove after the run.
     setenv("ROGUESQ_LOG_RT_TIMING", "1", 1);
-    // Run 58 probe: split of fullSync ([fsp]/[fspt] for calls >= 2 ms) and the 0x05 terrain record cost ([f5prof]).
-    setenv("ROGUESQ_LOG_FULLSYNC_PROFILE", "1", 1);
-    setenv("ROGUESQ_LOG_F5_PROFILE", "1", 1);
+    // Run 59 probe: split of fullSyncFramebufferPairTiles ([tprof] every 200 calls: load ops, uploads, texture hashing).
+    setenv("ROGUESQ_LOG_TPROF", "1", 1);
     // Run 26: 1x render scale and skip the native-resolution render pass (write-back is off).
     setenv("ROGUESQ_RES_SCALE", "1", 1);
     setenv("ROGUESQ_SKIP_NATIVE_RENDER", "1", 1);
