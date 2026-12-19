@@ -139,12 +139,15 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
         
         const GPUTile gpuTile = GPUTiles[globalTileIndex];
         const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? vertexUV : lowResUV;
-        texVal0 = sampleTexture(otherMode, rp.flags, textureUV, ddx(vertexUV), ddy(vertexUV), rdpTile, gpuTile, false, tileIndex0);
+#ifdef RT64_TEXTURE_SLOTS
+        gTextureSlot = tileIndex0;
+#endif
+        texVal0 = sampleTexture(otherMode, rp.flags, textureUV, ddx(vertexUV), ddy(vertexUV), rdpTile, gpuTile, false);
 #ifndef RT64_TEXTURE_SLOTS
         if (gpuTile.blendPrevWeight > 0.0f) {
             GPUTile prevTile = gpuTile;
             prevTile.textureIndex = gpuTile.blendTextureIndex;
-            texVal0 = lerp(texVal0, sampleTexture(otherMode, rp.flags, textureUV, ddx(vertexUV), ddy(vertexUV), rdpTile, prevTile, false, 0u), gpuTile.blendPrevWeight);
+            texVal0 = lerp(texVal0, sampleTexture(otherMode, rp.flags, textureUV, ddx(vertexUV), ddy(vertexUV), rdpTile, prevTile, false), gpuTile.blendPrevWeight);
         }
 #endif
     }
@@ -162,12 +165,15 @@ LIBRARY_EXPORT bool RasterPS(const RenderParams rp, float4 vertexPosition, float
         const GPUTile gpuTile = GPUTiles[globalTileIndex];
         const float2 textureUV = gpuTileFlagHighRes(gpuTile.flags) ? vertexUV : lowResUV;
         const uint nativeSampler = renderFlagNativeSampler1(rp.flags);
-        texVal1 = sampleTexture(otherMode, rp.flags, textureUV, ddx(vertexUV), ddy(vertexUV), rdpTile, gpuTile, oneCycleHardwareBug, oneCycleHardwareBug ? tileIndex0 : tileIndex1);
+#ifdef RT64_TEXTURE_SLOTS
+        gTextureSlot = oneCycleHardwareBug ? tileIndex0 : tileIndex1;
+#endif
+        texVal1 = sampleTexture(otherMode, rp.flags, textureUV, ddx(vertexUV), ddy(vertexUV), rdpTile, gpuTile, oneCycleHardwareBug);
 #ifndef RT64_TEXTURE_SLOTS
         if (gpuTile.blendPrevWeight > 0.0f) {
             GPUTile prevTile = gpuTile;
             prevTile.textureIndex = gpuTile.blendTextureIndex;
-            texVal1 = lerp(texVal1, sampleTexture(otherMode, rp.flags, textureUV, ddx(vertexUV), ddy(vertexUV), rdpTile, prevTile, oneCycleHardwareBug, 0u), gpuTile.blendPrevWeight);
+            texVal1 = lerp(texVal1, sampleTexture(otherMode, rp.flags, textureUV, ddx(vertexUV), ddy(vertexUV), rdpTile, prevTile, oneCycleHardwareBug), gpuTile.blendPrevWeight);
         }
 #endif
     }

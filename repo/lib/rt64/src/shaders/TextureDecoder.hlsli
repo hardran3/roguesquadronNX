@@ -16,18 +16,17 @@
 
 #ifdef RT64_TEXTURE_SLOTS
 // Only the word fetch switches on the draw's slot, so FXC compiles the decode once instead of once per slot (over a minute per shader).
-uint slotLoadTMEM(uint tmemAddress, uint textureSlot) {
-#   define RT64_CASE(k) if ((textureSlot) == (k)) { return gTMEM##k.Load(int2(tmemAddress, 0)); }
-    RT64_TMEM_SLOT_SWITCH(textureSlot, RT64_CASE);
+uint slotLoadTMEM(uint tmemAddress) {
+#   define RT64_CASE(k) return gTMEM##k.Load(int2(tmemAddress, 0));
+    RT64_TMEM_SLOT_SWITCH(RT64_CASE)
 #   undef RT64_CASE
-    return 0u;
 }
-#   define RT64_LOAD_TMEM(TMEM, tmemAddress) slotLoadTMEM(tmemAddress, textureSlot)
+#   define RT64_LOAD_TMEM(TMEM, tmemAddress) slotLoadTMEM(tmemAddress)
 #else
 #   define RT64_LOAD_TMEM(TMEM, tmemAddress) TMEM.Load(int2(tmemAddress, 0))
 #endif
 
-uint implLoadTMEM(uint relativeAddress, uint maskAddress, uint orAddress, bool oddRow, uint textureStart, uint rowSize, Texture1D<uint> TMEM, uint textureSlot) {
+uint implLoadTMEM(uint relativeAddress, uint maskAddress, uint orAddress, bool oddRow, uint textureStart, uint rowSize, Texture1D<uint> TMEM) {
     const uint rowStart = (relativeAddress / rowSize) * rowSize;
     const uint wordIndex = (relativeAddress - rowStart) / 4;
     const uint swapWordIndex = wordIndex ^ 1;
@@ -37,7 +36,7 @@ uint implLoadTMEM(uint relativeAddress, uint maskAddress, uint orAddress, bool o
     return RT64_LOAD_TMEM(TMEM, ((finalAddress & maskAddress) | orAddress) & RDP_TMEM_MASK8);
 }
 
-#define loadTMEMMasked(relativeAddress, mask, orAddress) implLoadTMEM(relativeAddress, mask, orAddress, oddRow, address, stride, TMEM, textureSlot)
+#define loadTMEMMasked(relativeAddress, mask, orAddress) implLoadTMEM(relativeAddress, mask, orAddress, oddRow, address, stride, TMEM)
 #define loadTLUT(paletteAddress) RT64_LOAD_TMEM(TMEM, (paletteAddress) & RDP_TMEM_MASK8)
 
 float4 sampleTMEMIA4(uint pixelValue4bit) {
@@ -159,7 +158,7 @@ float4 sampleTMEM32b(bool oddColumn, uint pixelValue0, uint pixelValue1, uint pi
     }
 }
 
-float4 sampleTMEM(int2 texelInt, uint siz, uint fmt, uint address, uint stride, uint tlut, uint palette, Texture1D<uint> TMEM, uint textureSlot) {
+float4 sampleTMEM(int2 texelInt, uint siz, uint fmt, uint address, uint stride, uint tlut, uint palette, Texture1D<uint> TMEM) {
     const bool oddRow = (texelInt.y & 1);
     const bool oddColumn = (texelInt.x & 1);
     const bool isRgba32 = and(fmt == G_IM_FMT_RGBA, siz == G_IM_SIZ_32b);

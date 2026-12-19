@@ -78,55 +78,52 @@ void computeLOD(OtherMode otherMode, uint rdpTileCount, float2 primLOD, float re
 
 #ifdef RT64_TEXTURE_SLOTS
 #define TileTexture uint
-#define TILE_TEXTURE(gpuTile) textureSlot
+#define TILE_TEXTURE(gpuTile) gTextureSlot
 #else
 #define TileTexture Texture2D
 #define TILE_TEXTURE(gpuTile) gTextures[NonUniformResourceIndex(gpuTile.textureIndex)]
 #endif
 
-float4 tileTextureLoad(uint textureIndex, int3 coord, uint textureSlot) {
+float4 tileTextureLoad(uint textureIndex, int3 coord) {
 #ifdef RT64_TEXTURE_SLOTS
-#   define RT64_CASE(k) if ((textureSlot) == (k)) { return gTextures##k.Load(coord); }
-    RT64_SLOT_SWITCH(textureSlot, RT64_CASE);
+#   define RT64_CASE(k) return gTextures##k.Load(coord);
+    RT64_SLOT_SWITCH(RT64_CASE)
 #   undef RT64_CASE
-    return float4(0.0f, 0.0f, 0.0f, 0.0f);
 #else
     return gTextures[NonUniformResourceIndex(textureIndex)].Load(coord);
 #endif
 }
 
-float4 tileTextureSampleLevel(TileTexture texture, SamplerState samplerState, float2 uv, float lod, uint textureSlot) {
+float4 tileTextureSampleLevel(TileTexture texture, SamplerState samplerState, float2 uv, float lod) {
 #ifdef RT64_TEXTURE_SLOTS
-#   define RT64_CASE(k) if ((textureSlot) == (k)) { return gTextures##k.SampleLevel(RT64_SLOT_SAMPLER(k, samplerState), uv, lod); }
-    RT64_SLOT_SWITCH(textureSlot, RT64_CASE);
+#   define RT64_CASE(k) return gTextures##k.SampleLevel(RT64_SLOT_SAMPLER(k, samplerState), uv, lod);
+    RT64_SLOT_SWITCH(RT64_CASE)
 #   undef RT64_CASE
-    return float4(0.0f, 0.0f, 0.0f, 0.0f);
 #else
     return texture.SampleLevel(samplerState, uv, lod);
 #endif
 }
 
-float4 tileTextureSampleGrad(TileTexture texture, SamplerState samplerState, float2 uv, float2 ddxUV, float2 ddyUV, uint textureSlot) {
+float4 tileTextureSampleGrad(TileTexture texture, SamplerState samplerState, float2 uv, float2 ddxUV, float2 ddyUV) {
 #ifdef RT64_TEXTURE_SLOTS
-#   define RT64_CASE(k) if ((textureSlot) == (k)) { return gTextures##k.SampleGrad(RT64_SLOT_SAMPLER(k, samplerState), uv, ddxUV, ddyUV); }
-    RT64_SLOT_SWITCH(textureSlot, RT64_CASE);
+#   define RT64_CASE(k) return gTextures##k.SampleGrad(RT64_SLOT_SAMPLER(k, samplerState), uv, ddxUV, ddyUV);
+    RT64_SLOT_SWITCH(RT64_CASE)
 #   undef RT64_CASE
-    return float4(0.0f, 0.0f, 0.0f, 0.0f);
 #else
     return texture.SampleGrad(samplerState, uv, ddxUV, ddyUV);
 #endif
 }
 
-float4 tileSampleTMEM(uint textureIndex, int2 texelInt, uint siz, uint fmt, uint address, uint stride, uint tlut, uint palette, uint textureSlot) {
+float4 tileSampleTMEM(uint textureIndex, int2 texelInt, uint siz, uint fmt, uint address, uint stride, uint tlut, uint palette) {
 #ifdef RT64_TEXTURE_SLOTS
-    // The TMEM fetches inside select on the slot (TextureDecoder.hlsli), so this resource is unused.
-    return sampleTMEM(texelInt, siz, fmt, address, stride, tlut, palette, gTMEM0, textureSlot);
+    // The TMEM fetches inside switch on the slot (TextureDecoder.hlsli), so this resource is unused.
+    return sampleTMEM(texelInt, siz, fmt, address, stride, tlut, palette, gTMEM0);
 #else
-    return sampleTMEM(texelInt, siz, fmt, address, stride, tlut, palette, gTMEM[NonUniformResourceIndex(textureIndex)], 0u);
+    return sampleTMEM(texelInt, siz, fmt, address, stride, tlut, palette, gTMEM[NonUniformResourceIndex(textureIndex)]);
 #endif
 }
 
-float4 clampWrapMirrorSample(const RDPTile rdpTile, const GPUTile gpuTile, float2 tcScale, int2 texelInt, uint tlut, bool gpuTileUsesTMEM, uint mipLevel, uint textureSlot) {
+float4 clampWrapMirrorSample(const RDPTile rdpTile, const GPUTile gpuTile, float2 tcScale, int2 texelInt, uint tlut, bool gpuTileUsesTMEM, uint mipLevel) {
     if (rdpTile.cms & G_TX_CLAMP) {
         texelInt.x = clamp(texelInt.x, 0, (round(tcScale.x * rdpTile.lrs) / 4) - (round(tcScale.x * rdpTile.uls) / 4) + round(tcScale.x - 1.0f));
     }
@@ -156,33 +153,45 @@ float4 clampWrapMirrorSample(const RDPTile rdpTile, const GPUTile gpuTile, float
 
     // Check if tile requires TMEM decoding and sample using dynamic decoding.
     if (gpuTileUsesTMEM) {
-        return tileSampleTMEM(gpuTile.textureIndex, texelInt, rdpTile.siz, rdpTile.fmt, rdpTile.address, rdpTile.stride, tlut, rdpTile.palette, textureSlot);
+        return tileSampleTMEM(gpuTile.textureIndex, texelInt, rdpTile.siz, rdpTile.fmt, rdpTile.address, rdpTile.stride, tlut, rdpTile.palette);
     }
     // Sample the color version directly.
     else {
-        return tileTextureLoad(gpuTile.textureIndex, int3(texelInt, mipLevel), textureSlot);
+        return tileTextureLoad(gpuTile.textureIndex, int3(texelInt, mipLevel));
     }
 }
 
 static const float LowPrecision = 128.0f;
 
-float4 sampleTextureNative(TileTexture texture, uint nativeSampler, int2 texelBaseInt, float2 textureSize, uint textureSlot) {
+float4 sampleTextureNative(TileTexture texture, uint nativeSampler, int2 texelBaseInt, float2 textureSize) {
     // Transform to native coordinate. Half pixel offset is required to reach the desired texel.
     float2 nativeUVCoord = (float2(texelBaseInt) + 0.5f) / textureSize;
             
-    // Choose the native sampler that was determined to be compatible (if-chain so uam can fold it).
-    if (nativeSampler == NATIVE_SAMPLER_WRAP_WRAP) return tileTextureSampleLevel(texture, gNearestWrapWrapSampler, nativeUVCoord, 0.0f, textureSlot);
-    if (nativeSampler == NATIVE_SAMPLER_WRAP_MIRROR) return tileTextureSampleLevel(texture, gNearestWrapMirrorSampler, nativeUVCoord, 0.0f, textureSlot);
-    if (nativeSampler == NATIVE_SAMPLER_WRAP_CLAMP) return tileTextureSampleLevel(texture, gNearestWrapClampSampler, nativeUVCoord, 0.0f, textureSlot);
-    if (nativeSampler == NATIVE_SAMPLER_MIRROR_WRAP) return tileTextureSampleLevel(texture, gNearestMirrorWrapSampler, nativeUVCoord, 0.0f, textureSlot);
-    if (nativeSampler == NATIVE_SAMPLER_MIRROR_MIRROR) return tileTextureSampleLevel(texture, gNearestMirrorMirrorSampler, nativeUVCoord, 0.0f, textureSlot);
-    if (nativeSampler == NATIVE_SAMPLER_MIRROR_CLAMP) return tileTextureSampleLevel(texture, gNearestMirrorClampSampler, nativeUVCoord, 0.0f, textureSlot);
-    if (nativeSampler == NATIVE_SAMPLER_CLAMP_WRAP) return tileTextureSampleLevel(texture, gNearestClampWrapSampler, nativeUVCoord, 0.0f, textureSlot);
-    if (nativeSampler == NATIVE_SAMPLER_CLAMP_MIRROR) return tileTextureSampleLevel(texture, gNearestClampMirrorSampler, nativeUVCoord, 0.0f, textureSlot);
-    return tileTextureSampleLevel(texture, gNearestClampClampSampler, nativeUVCoord, 0.0f, textureSlot);
+    // Choose the native sampler that was determined to be compatible.
+    switch (nativeSampler) {
+        case NATIVE_SAMPLER_WRAP_WRAP:
+            return tileTextureSampleLevel(texture, gNearestWrapWrapSampler, nativeUVCoord, 0.0f);
+        case NATIVE_SAMPLER_WRAP_MIRROR:
+            return tileTextureSampleLevel(texture, gNearestWrapMirrorSampler, nativeUVCoord, 0.0f);
+        case NATIVE_SAMPLER_WRAP_CLAMP:
+            return tileTextureSampleLevel(texture, gNearestWrapClampSampler, nativeUVCoord, 0.0f);
+        case NATIVE_SAMPLER_MIRROR_WRAP:
+            return tileTextureSampleLevel(texture, gNearestMirrorWrapSampler, nativeUVCoord, 0.0f);
+        case NATIVE_SAMPLER_MIRROR_MIRROR:
+            return tileTextureSampleLevel(texture, gNearestMirrorMirrorSampler, nativeUVCoord, 0.0f);
+        case NATIVE_SAMPLER_MIRROR_CLAMP:
+            return tileTextureSampleLevel(texture, gNearestMirrorClampSampler, nativeUVCoord, 0.0f);
+        case NATIVE_SAMPLER_CLAMP_WRAP:
+            return tileTextureSampleLevel(texture, gNearestClampWrapSampler, nativeUVCoord, 0.0f);
+        case NATIVE_SAMPLER_CLAMP_MIRROR:
+            return tileTextureSampleLevel(texture, gNearestClampMirrorSampler, nativeUVCoord, 0.0f);
+        case NATIVE_SAMPLER_CLAMP_CLAMP:
+        default:
+            return tileTextureSampleLevel(texture, gNearestClampClampSampler, nativeUVCoord, 0.0f);
+    }
 }
 
-float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool filterBilerp, bool filterAverage, bool linearFiltering, float2 uvCoord, uint tlut, bool canDecodeTMEM, uint mipLevel, bool usesHDR, uint textureSlot) {
+float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool filterBilerp, bool filterAverage, bool linearFiltering, float2 uvCoord, uint tlut, bool canDecodeTMEM, uint mipLevel, bool usesHDR) {
     float2 tcScale = gpuTile.tcScale;
     float mipScale = float(1U << mipLevel);
     uvCoord /= mipScale;
@@ -198,15 +207,15 @@ float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool fil
         int numSamples = select_uint(filtering, 4, 1);
         [unroll]
         for (int i = 0; i < numSamples; i++) {
-            samples[i] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt + int2(i >> 1, i & 1), tlut, gpuTileUsesTMEM, mipLevel, textureSlot);
+            samples[i] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt + int2(i >> 1, i & 1), tlut, gpuTileUsesTMEM, mipLevel);
         }
 #else
-        samples[0] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt, tlut, gpuTileUsesTMEM, mipLevel, textureSlot);
+        samples[0] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt, tlut, gpuTileUsesTMEM, mipLevel);
         
         if (filtering) {
-            samples[1] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt + int2(0, 1), tlut, gpuTileUsesTMEM, mipLevel, textureSlot);
-            samples[2] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt + int2(1, 0), tlut, gpuTileUsesTMEM, mipLevel, textureSlot);
-            samples[3] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt + int2(1, 1), tlut, gpuTileUsesTMEM, mipLevel, textureSlot);
+            samples[1] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt + int2(0, 1), tlut, gpuTileUsesTMEM, mipLevel);
+            samples[2] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt + int2(1, 0), tlut, gpuTileUsesTMEM, mipLevel);
+            samples[3] = clampWrapMirrorSample(rdpTile, gpuTile, tcScale, texelBaseInt + int2(1, 1), tlut, gpuTileUsesTMEM, mipLevel);
         }
 #endif
     }
@@ -216,15 +225,15 @@ float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool fil
         int numSamples = select_uint(filtering, 4, 1);
         [unroll]
         for (int i = 0; i < numSamples; i++) {
-            samples[i] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(i >> 1, i & 1), gpuTile.textureDimensions.xy, textureSlot);
+            samples[i] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(i >> 1, i & 1), gpuTile.textureDimensions.xy);
         }
 #else
-        samples[0] = sampleTextureNative(texture, nativeSampler, texelBaseInt, gpuTile.textureDimensions.xy, textureSlot);
+        samples[0] = sampleTextureNative(texture, nativeSampler, texelBaseInt, gpuTile.textureDimensions.xy);
         
         if (filtering) {
-            samples[1] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(0, 1), gpuTile.textureDimensions.xy, textureSlot);
-            samples[2] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(1, 0), gpuTile.textureDimensions.xy, textureSlot);
-            samples[3] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(1, 1), gpuTile.textureDimensions.xy, textureSlot);
+            samples[1] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(0, 1), gpuTile.textureDimensions.xy);
+            samples[2] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(1, 0), gpuTile.textureDimensions.xy);
+            samples[3] = sampleTextureNative(texture, nativeSampler, texelBaseInt + int2(1, 1), gpuTile.textureDimensions.xy);
         }
 #endif
     }
@@ -257,7 +266,7 @@ float4 sampleTextureLevel(const RDPTile rdpTile, const GPUTile gpuTile, bool fil
     }
 }
 
-float4 sampleTexture(OtherMode otherMode, RenderFlags renderFlags, float2 inputUV, float2 ddxUVx, float2 ddyUVy, const RDPTile rdpTile, const GPUTile gpuTile, bool nextPixelBug, uint textureSlot) {
+float4 sampleTexture(OtherMode otherMode, RenderFlags renderFlags, float2 inputUV, float2 ddxUVx, float2 ddyUVy, const RDPTile rdpTile, const GPUTile gpuTile, bool nextPixelBug) {
     const bool texturePerspective = (otherMode.textPersp() == G_TP_PERSP);
     const bool applyCorrection = (!texturePerspective && !renderFlagRect(renderFlags));
 
@@ -335,16 +344,28 @@ float4 sampleTexture(OtherMode otherMode, RenderFlags renderFlags, float2 inputU
             float2 ddxUVxNorm = ddxUVx / originalSize;
             float2 ddxUVyNorm = ddyUVy / originalSize;
             
-            // Choose the native sampler that was determined to be compatible (if-chain so uam can fold it).
-            if (nativeSampler == NATIVE_SAMPLER_WRAP_WRAP) return tileTextureSampleGrad(texture, gLinearWrapWrapSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
-            if (nativeSampler == NATIVE_SAMPLER_WRAP_MIRROR) return tileTextureSampleGrad(texture, gLinearWrapMirrorSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
-            if (nativeSampler == NATIVE_SAMPLER_WRAP_CLAMP) return tileTextureSampleGrad(texture, gLinearWrapClampSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
-            if (nativeSampler == NATIVE_SAMPLER_MIRROR_WRAP) return tileTextureSampleGrad(texture, gLinearMirrorWrapSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
-            if (nativeSampler == NATIVE_SAMPLER_MIRROR_MIRROR) return tileTextureSampleGrad(texture, gLinearMirrorMirrorSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
-            if (nativeSampler == NATIVE_SAMPLER_MIRROR_CLAMP) return tileTextureSampleGrad(texture, gLinearMirrorClampSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
-            if (nativeSampler == NATIVE_SAMPLER_CLAMP_WRAP) return tileTextureSampleGrad(texture, gLinearClampWrapSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
-            if (nativeSampler == NATIVE_SAMPLER_CLAMP_MIRROR) return tileTextureSampleGrad(texture, gLinearClampMirrorSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
-            return tileTextureSampleGrad(texture, gLinearClampClampSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm, textureSlot);
+            // Choose the native sampler that was determined to be compatible.
+            switch (nativeSampler) {
+                case NATIVE_SAMPLER_WRAP_WRAP:
+                    return tileTextureSampleGrad(texture, gLinearWrapWrapSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+                case NATIVE_SAMPLER_WRAP_MIRROR:
+                    return tileTextureSampleGrad(texture, gLinearWrapMirrorSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+                case NATIVE_SAMPLER_WRAP_CLAMP:
+                    return tileTextureSampleGrad(texture, gLinearWrapClampSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+                case NATIVE_SAMPLER_MIRROR_WRAP:
+                    return tileTextureSampleGrad(texture, gLinearMirrorWrapSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+                case NATIVE_SAMPLER_MIRROR_MIRROR:
+                    return tileTextureSampleGrad(texture, gLinearMirrorMirrorSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+                case NATIVE_SAMPLER_MIRROR_CLAMP:
+                    return tileTextureSampleGrad(texture, gLinearMirrorClampSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+                case NATIVE_SAMPLER_CLAMP_WRAP:
+                    return tileTextureSampleGrad(texture, gLinearClampWrapSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+                case NATIVE_SAMPLER_CLAMP_MIRROR:
+                    return tileTextureSampleGrad(texture, gLinearClampMirrorSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+                case NATIVE_SAMPLER_CLAMP_CLAMP:
+                default:
+                    return tileTextureSampleGrad(texture, gLinearClampClampSampler, nativeUVCoord, ddxUVxNorm, ddxUVyNorm);
+            }
         }
     }
     else {
@@ -357,13 +378,13 @@ float4 sampleTexture(OtherMode otherMode, RenderFlags renderFlags, float2 inputU
 #if USE_FOR_LOOPS
     [unroll]
     for (uint i = 0; i < numRDPSamples; i++) {
-        textureSamples[i] = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, RDPMipLevels[i], usesHDR, textureSlot);
+        textureSamples[i] = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, RDPMipLevels[i], usesHDR);
     }
 #else
-    textureSamples[0] = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, RDPMipLevels[0], usesHDR, textureSlot);
+    textureSamples[0] = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, RDPMipLevels[0], usesHDR);
     
     if (numRDPSamples > 1) {
-        textureSamples[1] = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, RDPMipLevels[1], usesHDR, textureSlot);
+        textureSamples[1] = sampleTextureLevel(rdpTile, gpuTile, filterBilerp, filterAverage, linearFiltering, uvCoord, tlut, canDecodeTMEM, RDPMipLevels[1], usesHDR);
     }
 #endif
 

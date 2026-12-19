@@ -96,27 +96,13 @@ Texture1D<uint> gTMEM6 : register(t6, space2);
 Texture1D<uint> gTMEM7 : register(t7, space2);
 #endif
 
-// ROGUESQ: if-chains, not switch. uam (deko3d) does not fold switch statements on constants,
-// so these stay branchy at run time; with if-chains the slot constant folds to one case.
-#define RT64_SLOT_SWITCH(SLOT, CASE) do { \
-    if ((SLOT) == 0) { CASE(0) } \
-    else if ((SLOT) == 1) { CASE(1) } \
-    else if ((SLOT) == 2) { CASE(2) } \
-    else if ((SLOT) == 3) { CASE(3) } \
-    else if ((SLOT) == 4) { CASE(4) } \
-    else if ((SLOT) == 5) { CASE(5) } \
-    else if ((SLOT) == 6) { CASE(6) } \
-    else { CASE(7) } \
-} while (0)
+// RasterPS sets the tile slot before sampling; each switch folds to one case once the slot is a constant.
+static uint gTextureSlot = 0;
+#define RT64_SLOT_SWITCH(CASE) switch (gTextureSlot) { case 0: CASE(0) case 1: CASE(1) case 2: CASE(2) case 3: CASE(3) case 4: CASE(4) case 5: CASE(5) case 6: CASE(6) default: CASE(7) }
 #if RT64_TMEM_SLOTS == 4
-#define RT64_TMEM_SLOT_SWITCH(SLOT, CASE) do { \
-    if ((SLOT) == 0) { CASE(0) } \
-    else if ((SLOT) == 1) { CASE(1) } \
-    else if ((SLOT) == 2) { CASE(2) } \
-    else { CASE(3) } \
-} while (0)
+#define RT64_TMEM_SLOT_SWITCH(CASE) switch (gTextureSlot) { case 0: CASE(0) case 1: CASE(1) case 2: CASE(2) default: CASE(3) }
 #else
-#define RT64_TMEM_SLOT_SWITCH(SLOT, CASE) RT64_SLOT_SWITCH(SLOT, CASE)
+#define RT64_TMEM_SLOT_SWITCH RT64_SLOT_SWITCH
 #endif
 #else
 // Set 1 - RGBA32 texture cache.
