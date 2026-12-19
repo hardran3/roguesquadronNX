@@ -321,46 +321,27 @@ namespace interop {
             float shadeAlpha;
         };
 
+        // ROGUESQ: if-chains, not switch, so uam can fold the spec-constant inputs.
         static float3 fromInputPM(InputPM inputPM, Inputs inputs, float3 ccOrBlender) {
-            switch (inputPM) {
-            case PM_CC_OR_BLENDER:
-                return ccOrBlender;
-            case PM_BLEND_COLOR:
-                return inputs.blendColor.rgb;
-            case PM_FOG_COLOR:
-                return inputs.fogColor.rgb;
-            default:
-                return float3(1.0f, 1.0f, 1.0f);
-            }
+            if (inputPM == PM_CC_OR_BLENDER) return ccOrBlender;
+            if (inputPM == PM_BLEND_COLOR) return inputs.blendColor.rgb;
+            if (inputPM == PM_FOG_COLOR) return inputs.fogColor.rgb;
+            return float3(1.0f, 1.0f, 1.0f);
         }
 
         static float fromInputA(InputA inputA, Inputs inputs, float combinerAlpha) {
-            switch (inputA) {
-            case A_CC_ALPHA:
-                return combinerAlpha;
-            case A_FOG_ALPHA:
-                return inputs.fogColor.a;
-            case A_SHADE_ALPHA:
-                return inputs.shadeAlpha;
-            case A_ZERO:
-            default:
-                return 0.0f;
-            }
+            if (inputA == A_CC_ALPHA) return combinerAlpha;
+            if (inputA == A_FOG_ALPHA) return inputs.fogColor.a;
+            if (inputA == A_SHADE_ALPHA) return inputs.shadeAlpha;
+            return 0.0f;
         }
 
         static float fromInputB(InputB inputB, float aMultiplier) {
-            switch (inputB) {
-            case B_ONE_MINUS_A:
-                return (1.0f - aMultiplier);
-                // Coverage is not emulated. We intentionally return full coverage whenever it's requested.
-            case B_FRAMEBUFFER_ALPHA:
-                return 1.0f;
-            case B_ONE:
-                return 1.0f;
-            case B_ZERO:
-            default:
-                return 0.0f;
-            }
+            // Coverage is not emulated. We intentionally return full coverage whenever it's requested.
+            if (inputB == B_ONE_MINUS_A) return (1.0f - aMultiplier);
+            if (inputB == B_FRAMEBUFFER_ALPHA) return 1.0f;
+            if (inputB == B_ONE) return 1.0f;
+            return 0.0f;
         }
 
         static void runCycle(Inputs inputs, bool forceBlend, bool lastCycle, bool notFirstCycle, float4 combinerColor,
@@ -466,14 +447,13 @@ namespace interop {
             // Run blender approximations if they were specified.
             Approximation blenderApproximation = (Approximation)(renderBlenderApproximation(renderFlags));
             if (blenderApproximation != Approximation::None) {
-                switch (blenderApproximation) {
-                case Approximation::CombinerFramebuffer1MA_SquareMix:
+                if (blenderApproximation == Approximation::CombinerFramebuffer1MA_SquareMix) {
                     return float4(combinerColor.rgb, pow(combinerColor.a, 2.0f));
-                case Approximation::AnyFramebuffer1MA_MultiplyMix:
-                    return float4(fromInputPM(P0, inputs, combinerColor.rgb), fromInputA(A0, inputs, combinerColor.a) * fromInputA(A1, inputs, combinerColor.a));
-                default:
-                    return float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
+                if (blenderApproximation == Approximation::AnyFramebuffer1MA_MultiplyMix) {
+                    return float4(fromInputPM(P0, inputs, combinerColor.rgb), fromInputA(A0, inputs, combinerColor.a) * fromInputA(A1, inputs, combinerColor.a));
+                }
+                return float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
 
             const uint combinerCycles = combineCycleCount(otherMode);

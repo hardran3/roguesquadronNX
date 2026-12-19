@@ -56,21 +56,15 @@ namespace interop {
             A_ZERO
         };
 
+        // ROGUESQ: if-chains, not switch. uam (deko3d) does not fold switch statements on
+        // spec-constant values, so a switch here keeps the whole combiner branchy at run time.
         ColorInput colorInputCommon(uint index) constmethod {
-            switch (index) {
-            case 0:
-                return C_COMBINED;
-            case 1:
-                return C_TEXEL0;
-            case 2:
-                return C_TEXEL1;
-            case 3:
-                return C_PRIMITIVE;
-            case 4:
-                return C_SHADE;
-            case 5:
-                return C_ENVIRONMENT;
-            }
+            if (index == 0) return C_COMBINED;
+            if (index == 1) return C_TEXEL0;
+            if (index == 2) return C_TEXEL1;
+            if (index == 3) return C_PRIMITIVE;
+            if (index == 4) return C_SHADE;
+            if (index == 5) return C_ENVIRONMENT;
 
             // Should be unreachable.
             return C_ZERO;
@@ -81,14 +75,9 @@ namespace interop {
                 return colorInputCommon(index);
             }
 
-            switch (index) {
-            case 6:
-                return C_ONE;
-            case 7:
-                return C_NOISE;
-            default:
-                return C_ZERO;
-            }
+            if (index == 6) return C_ONE;
+            if (index == 7) return C_NOISE;
+            return C_ZERO;
         }
 
         ColorInput colorInputB(uint index) constmethod {
@@ -96,14 +85,9 @@ namespace interop {
                 return colorInputCommon(index);
             }
 
-            switch (index) {
-            case 6:
-                return C_KEY_CENTER;
-            case 7:
-                return C_K4;
-            default:
-                return C_ZERO;
-            }
+            if (index == 6) return C_KEY_CENTER;
+            if (index == 7) return C_K4;
+            return C_ZERO;
         }
 
         ColorInput colorInputC(uint index) constmethod {
@@ -111,30 +95,17 @@ namespace interop {
                 return colorInputCommon(index);
             }
 
-            switch (index) {
-            case 6:
-                return C_KEY_SCALE;
-            case 7:
-                return C_COMBINED_ALPHA;
-            case 8:
-                return C_TEXEL0_ALPHA;
-            case 9:
-                return C_TEXEL1_ALPHA;
-            case 10:
-                return C_PRIMITIVE_ALPHA;
-            case 11:
-                return C_SHADE_ALPHA;
-            case 12:
-                return C_ENV_ALPHA;
-            case 13:
-                return C_LOD_FRACTION;
-            case 14:
-                return C_PRIM_LOD_FRAC;
-            case 15:
-                return C_K5;
-            default:
-                return C_ZERO;
-            }
+            if (index == 6) return C_KEY_SCALE;
+            if (index == 7) return C_COMBINED_ALPHA;
+            if (index == 8) return C_TEXEL0_ALPHA;
+            if (index == 9) return C_TEXEL1_ALPHA;
+            if (index == 10) return C_PRIMITIVE_ALPHA;
+            if (index == 11) return C_SHADE_ALPHA;
+            if (index == 12) return C_ENV_ALPHA;
+            if (index == 13) return C_LOD_FRACTION;
+            if (index == 14) return C_PRIM_LOD_FRAC;
+            if (index == 15) return C_K5;
+            return C_ZERO;
         }
 
         ColorInput colorInputD(uint index) constmethod {
@@ -142,54 +113,30 @@ namespace interop {
                 return colorInputCommon(index);
             }
 
-            switch (index) {
-            case 6:
-                return C_ONE;
-            default:
-                return C_ZERO;
-            }
+            if (index == 6) return C_ONE;
+            return C_ZERO;
         }
 
         AlphaInput alphaInputABD(uint index) constmethod {
-            switch (index) {
-            case 0:
-                return A_COMBINED;
-            case 1:
-                return A_TEXEL0;
-            case 2:
-                return A_TEXEL1;
-            case 3:
-                return A_PRIMITIVE;
-            case 4:
-                return A_SHADE;
-            case 5:
-                return A_ENVIRONMENT;
-            case 6:
-                return A_ONE;
-            default:
-                return A_ZERO;
-            }
+            if (index == 0) return A_COMBINED;
+            if (index == 1) return A_TEXEL0;
+            if (index == 2) return A_TEXEL1;
+            if (index == 3) return A_PRIMITIVE;
+            if (index == 4) return A_SHADE;
+            if (index == 5) return A_ENVIRONMENT;
+            if (index == 6) return A_ONE;
+            return A_ZERO;
         }
 
         AlphaInput alphaInputC(uint index) constmethod {
-            switch (index) {
-            case 0:
-                return A_LOD_FRACTION;
-            case 1:
-                return A_TEXEL0;
-            case 2:
-                return A_TEXEL1;
-            case 3:
-                return A_PRIMITIVE;
-            case 4:
-                return A_SHADE;
-            case 5:
-                return A_ENVIRONMENT;
-            case 6:
-                return A_PRIM_LOD_FRAC;
-            default:
-                return A_ZERO;
-            }
+            if (index == 0) return A_LOD_FRACTION;
+            if (index == 1) return A_TEXEL0;
+            if (index == 2) return A_TEXEL1;
+            if (index == 3) return A_PRIMITIVE;
+            if (index == 4) return A_SHADE;
+            if (index == 5) return A_ENVIRONMENT;
+            if (index == 6) return A_PRIM_LOD_FRAC;
+            return A_ZERO;
         }
 
         uint parseColorInputA(bool secondCycle) constmethod {
@@ -209,18 +156,11 @@ namespace interop {
         }
 
         ColorInput decodeColorInput(uint index, bool secondCycle) constmethod {
-            switch (index) {
-            case 0:
-                return colorInputA(parseColorInputA(secondCycle));
-            case 1:
-                return colorInputB(parseColorInputB(secondCycle));
-            case 2:
-                return colorInputC(parseColorInputC(secondCycle));
-            case 3:
-                return colorInputD(parseColorInputD(secondCycle));
-            default:
-                return C_ZERO;
-            }
+            if (index == 0) return colorInputA(parseColorInputA(secondCycle));
+            if (index == 1) return colorInputB(parseColorInputB(secondCycle));
+            if (index == 2) return colorInputC(parseColorInputC(secondCycle));
+            if (index == 3) return colorInputD(parseColorInputD(secondCycle));
+            return C_ZERO;
         }
 
         uint parseAlphaInputA(bool secondCycle) constmethod {
@@ -240,30 +180,18 @@ namespace interop {
         }
 
         AlphaInput decodeAlphaInput(uint index, bool secondCycle) constmethod {
-            switch (index) {
-            case 0:
-                return alphaInputABD(parseAlphaInputA(secondCycle));
-            case 1:
-                return alphaInputABD(parseAlphaInputB(secondCycle));
-            case 2:
-                return alphaInputC(parseAlphaInputC(secondCycle));
-            case 3:
-                return alphaInputABD(parseAlphaInputD(secondCycle));
-            default:
-                return A_ZERO;
-            }
+            if (index == 0) return alphaInputABD(parseAlphaInputA(secondCycle));
+            if (index == 1) return alphaInputABD(parseAlphaInputB(secondCycle));
+            if (index == 2) return alphaInputC(parseAlphaInputC(secondCycle));
+            if (index == 3) return alphaInputABD(parseAlphaInputD(secondCycle));
+            return A_ZERO;
         }
 
         uint cycleCount(OtherMode otherMode) constmethod {
             const uint cycleType = otherMode.cycleType();
-            switch (cycleType) {
-            case G_CYC_2CYCLE:
-                return 2;
-            case G_CYC_1CYCLE:
-                return 1;
-            default:
-                return 0;
-            }
+            if (cycleType == G_CYC_2CYCLE) return 2;
+            if (cycleType == G_CYC_1CYCLE) return 1;
+            return 0;
         }
 
 #ifdef HLSL_CPU
@@ -466,77 +394,40 @@ namespace interop {
         };
 
         float3 fromColorInput(Inputs inputs, bool secondCycle, ColorInput colorInput, float4 combinerColor) {
-            switch (colorInput) {
-            case C_COMBINED:
-                return combinerColor.rgb;
-            case C_TEXEL0:
-                return secondCycle ? inputs.texVal1.rgb : inputs.texVal0.rgb;
-            case C_TEXEL1:
-                return secondCycle ? inputs.texVal0.rgb : inputs.texVal1.rgb;
-            case C_PRIMITIVE:
-                return inputs.primColor.rgb;
-            case C_SHADE:
-                return inputs.shadeColor.rgb;
-            case C_ENVIRONMENT:
-                return inputs.envColor.rgb;
-            case C_KEY_CENTER:
-                return inputs.keyCenter.rgb;
-            case C_KEY_SCALE:
-                return inputs.keyScale.rgb;
-            case C_COMBINED_ALPHA:
-                return combinerColor.a;
-            case C_TEXEL0_ALPHA:
-                return secondCycle ? inputs.texVal1.a : inputs.texVal0.a;
-            case C_TEXEL1_ALPHA:
-                return secondCycle ? inputs.texVal0.a : inputs.texVal1.a;
-            case C_PRIMITIVE_ALPHA:
-                return inputs.primColor.a;
-            case C_SHADE_ALPHA:
-                return inputs.shadeColor.a;
-            case C_ENV_ALPHA:
-                return inputs.envColor.a;
-            case C_LOD_FRACTION:
-                return inputs.lodFraction;
-            case C_PRIM_LOD_FRAC:
-                return inputs.primLodFrac;
-            case C_NOISE:
-                return inputs.noise;
-            case C_K4:
-                return inputs.K4;
-            case C_K5:
-                return inputs.K5;
-            case C_ONE:
-                return 1.0f;
-            case C_ZERO:
-            default:
-                return 0.0f;
-            }
+            if (colorInput == C_COMBINED) return combinerColor.rgb;
+            if (colorInput == C_TEXEL0) return secondCycle ? inputs.texVal1.rgb : inputs.texVal0.rgb;
+            if (colorInput == C_TEXEL1) return secondCycle ? inputs.texVal0.rgb : inputs.texVal1.rgb;
+            if (colorInput == C_PRIMITIVE) return inputs.primColor.rgb;
+            if (colorInput == C_SHADE) return inputs.shadeColor.rgb;
+            if (colorInput == C_ENVIRONMENT) return inputs.envColor.rgb;
+            if (colorInput == C_KEY_CENTER) return inputs.keyCenter.rgb;
+            if (colorInput == C_KEY_SCALE) return inputs.keyScale.rgb;
+            if (colorInput == C_COMBINED_ALPHA) return combinerColor.a;
+            if (colorInput == C_TEXEL0_ALPHA) return secondCycle ? inputs.texVal1.a : inputs.texVal0.a;
+            if (colorInput == C_TEXEL1_ALPHA) return secondCycle ? inputs.texVal0.a : inputs.texVal1.a;
+            if (colorInput == C_PRIMITIVE_ALPHA) return inputs.primColor.a;
+            if (colorInput == C_SHADE_ALPHA) return inputs.shadeColor.a;
+            if (colorInput == C_ENV_ALPHA) return inputs.envColor.a;
+            if (colorInput == C_LOD_FRACTION) return inputs.lodFraction;
+            if (colorInput == C_PRIM_LOD_FRAC) return inputs.primLodFrac;
+            if (colorInput == C_NOISE) return inputs.noise;
+            if (colorInput == C_K4) return inputs.K4;
+            if (colorInput == C_K5) return inputs.K5;
+            if (colorInput == C_ONE) return 1.0f;
+            return 0.0f;
         }
 
         float fromAlphaInput(Inputs inputs, bool secondCycle, AlphaInput alphaInput, float combinerAlpha) {
-            switch (alphaInput) {
-            case A_COMBINED:
-                return combinerAlpha;
-            case A_TEXEL0:
-                return secondCycle ? inputs.texVal1.a : inputs.texVal0.a;
-            case A_TEXEL1:
-                return secondCycle ? inputs.texVal0.a : inputs.texVal1.a;
-            case A_PRIMITIVE:
-                return inputs.primColor.a;
-            case A_SHADE:
-                return inputs.shadeColor.a;
-            case A_ENVIRONMENT:
-                return inputs.envColor.a;
-            case A_LOD_FRACTION:
-                return inputs.lodFraction;
-            case A_PRIM_LOD_FRAC:
-                return inputs.primLodFrac;
-            case A_ONE:
-                return 1.0f;
-            case A_ZERO:
-            default:
-                return 0.0f;
-            }
+            if (alphaInput == A_COMBINED) return combinerAlpha;
+            if (alphaInput == A_TEXEL0) return secondCycle ? inputs.texVal1.a : inputs.texVal0.a;
+            if (alphaInput == A_TEXEL1) return secondCycle ? inputs.texVal0.a : inputs.texVal1.a;
+            if (alphaInput == A_PRIMITIVE) return inputs.primColor.a;
+            if (alphaInput == A_SHADE) return inputs.shadeColor.a;
+            if (alphaInput == A_ENVIRONMENT) return inputs.envColor.a;
+            if (alphaInput == A_LOD_FRACTION) return inputs.lodFraction;
+            if (alphaInput == A_PRIM_LOD_FRAC) return inputs.primLodFrac;
+            if (alphaInput == A_ONE) return 1.0f;
+            return 0.0f;
         }
 
         void wrap(inout float i, const float Low, const float High) {

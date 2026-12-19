@@ -87,7 +87,7 @@ void rs64CutoutTexels(RS64CutoutDraw d, uint prim, float2 bary, bool both, out f
         const GPUTile gpuTile = GPUTiles[d.tileIndex + k];
         // Mirrors rs64lights::cutoutMipGradient: gradients that land on mip 0 (zero gradients give log2(0) = NaN on mipmapped replacements).
         const float2 g = 1.18920712f / gpuTile.tcScale;
-        texels[k] = sampleTexture(otherMode, rp.flags, uv, float2(g.x, 0.0f), float2(0.0f, g.y), rdpTile, gpuTile, false);
+        texels[k] = sampleTexture(otherMode, rp.flags, uv, float2(g.x, 0.0f), float2(0.0f, g.y), rdpTile, gpuTile, false, 0u);
     }
     texel0 = texels[0];
     texel1 = both ? texels[1] : texels[0];

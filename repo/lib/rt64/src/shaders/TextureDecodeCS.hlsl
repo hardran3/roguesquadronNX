@@ -25,6 +25,6 @@ Texture1D<uint> TMEM : register(t1);
 [numthreads(GROUP_SIZE, GROUP_SIZE, 1)]
 void CSMain(uint2 coord : SV_DispatchThreadID) {
     if ((coord.x < gConstants.Resolution.x) && (coord.y < gConstants.Resolution.y)) {
-        RGBA32[coord] = sampleTMEM(coord, gConstants.siz, gConstants.fmt, gConstants.address, gConstants.stride, gConstants.tlut, gConstants.palette, TMEM);
+        RGBA32[coord] = sampleTMEM(coord, gConstants.siz, gConstants.fmt, gConstants.address, gConstants.stride, gConstants.tlut, gConstants.palette, TMEM, 0u);
     }
 }
