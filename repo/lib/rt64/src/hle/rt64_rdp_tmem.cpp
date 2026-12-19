@@ -36,20 +36,22 @@ namespace RT64 {
 
     // Hash texel words written before this tile's own load as zero: a partial load leaves stale bytes from earlier textures in the sampled area, and they differ run to run. ROGUESQ_TEX_HASH_ALL_TMEM=1 restores upstream hashing.
     static void copyTMEMForHash(const RDP &rdp, const LoadTile &loadTile, uint32_t tlut, uint64_t (&hashTMEM)[RDP_TMEM_WORDS]) {
-        memcpy(hashTMEM, rdp.TMEM, sizeof(hashTMEM));
-
         static const bool hashAllTMEM = rs64env::on("ROGUESQ_TEX_HASH_ALL_TMEM");
         if (hashAllTMEM) {
+            memcpy(hashTMEM, rdp.TMEM, sizeof(hashTMEM));
             return;
         }
 
         const bool RGBA32 = (loadTile.siz == G_IM_SIZ_32b) && (loadTile.fmt == G_IM_FMT_RGBA);
         const uint32_t texelWords = ((tlut > 0) && !RGBA32) ? (RDP_TMEM_WORDS >> 1) : RDP_TMEM_WORDS;
         const uint32_t baseTag = rdp.tmemWordTags[loadTile.tmem & RDP_TMEM_MASK64];
+        // Copy and mask in one branchless pass: words written before the tile's own load are zeroed.
         for (uint32_t i = 0; i < texelWords; i++) {
-            // Branchless so the compiler can vectorize the mask pass.
-            const bool stale = static_cast<int32_t>(rdp.tmemWordTags[i] - baseTag) < 0;
-            hashTMEM[i] = stale ? 0 : hashTMEM[i];
+            const uint64_t keep = 0ULL - uint64_t(static_cast<int32_t>(rdp.tmemWordTags[i] - baseTag) >= 0);
+            hashTMEM[i] = rdp.TMEM[i] & keep;
+        }
+        if (texelWords < RDP_TMEM_WORDS) {
+            memcpy(&hashTMEM[texelWords], &rdp.TMEM[texelWords], (RDP_TMEM_WORDS - texelWords) * sizeof(uint64_t));
         }
     }
 

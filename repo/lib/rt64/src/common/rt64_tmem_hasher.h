@@ -96,17 +96,24 @@ namespace RT64 {
                         }
                     }
                     else {
-                        uint64_t w0 = tlutBitset[0], w1 = tlutBitset[1], w2 = tlutBitset[2], w3 = tlutBitset[3];
+                        // Table driven so the per-byte dependency chain is broken.
+                        struct ByteTable {
+                            uint64_t mask[256];
+                            uint8_t word[256];
+                            ByteTable() {
+                                for (uint32_t b = 0; b < 256; b++) {
+                                    mask[b] = 1ULL << (b & 0x3FU);
+                                    word[b] = uint8_t(b >> 6U);
+                                }
+                            }
+                        };
+                        static const ByteTable byteTable;
+                        uint64_t w[4] = { tlutBitset[0], tlutBitset[1], tlutBitset[2], tlutBitset[3] };
                         for (uint32_t i = 0; i < byteCount; i++) {
                             const uint32_t b = tmemBytes[i];
-                            const uint64_t bit = 1ULL << (b & 0x3FU);
-                            const uint32_t idx = b >> 6U;
-                            w0 |= (idx == 0) ? bit : 0;
-                            w1 |= (idx == 1) ? bit : 0;
-                            w2 |= (idx == 2) ? bit : 0;
-                            w3 |= (idx == 3) ? bit : 0;
+                            w[byteTable.word[b]] |= byteTable.mask[b];
                         }
-                        tlutBitset[0] = w0; tlutBitset[1] = w1; tlutBitset[2] = w2; tlutBitset[3] = w3;
+                        tlutBitset[0] = w[0]; tlutBitset[1] = w[1]; tlutBitset[2] = w[2]; tlutBitset[3] = w[3];
                     }
                 }
             };
@@ -175,29 +182,23 @@ namespace RT64 {
 
                 // Version 5 stores a bitset of all the indices that should be hashed.
                 if (version >= 5) {
-                    // Fast path for a full bitset for CI4.
-                    if (CI4 && (tlutBitset[0] == UINT16_MAX)) {
-                        XXH3_64bits_update(&xxh3, &TMEM[paletteAddress], 0x80);
-                    }
-                    else {
-                        const uint32_t bitsetCount = CI4 ? 1 : 4;
-                        uint32_t bitsetIndex = 0;
-                        uint32_t paletteIndex = 0;
-                        for (uint32_t i = 0; i < bitsetCount; i++) {
-                            // Fast path for a full bitset.
-                            if (tlutBitset[i] == UINT64_MAX) {
-                                XXH3_64bits_update(&xxh3, &TMEM[paletteAddress + i * 0x200], 0x200);
-                            }
-                            else {
-                                // Must check every bit individually.
-                                while (tlutBitset[i] > 0) {
-                                    bitsetIndex = bitScanForward64(tlutBitset[i]);
-                                    paletteIndex = (i * 0x40) + bitsetIndex;
-                                    XXH3_64bits_update(&xxh3, &TMEM[paletteAddress + paletteIndex * 8], 8);
-                                    tlutBitset[i] &= ~(1ULL << bitsetIndex);
-                                }
-                            }
+                    // Gather the used palette entries in index order and hash them in one update.
+                    // The bytes fed to XXH3 are the same as updating one 8-byte entry at a time.
+                    uint8_t paletteBytes[0x800];
+                    uint32_t paletteByteCount = 0;
+                    const uint32_t bitsetCount = CI4 ? 1 : 4;
+                    for (uint32_t i = 0; i < bitsetCount; i++) {
+                        uint64_t bits = tlutBitset[i];
+                        while (bits > 0) {
+                            const uint32_t bitsetIndex = bitScanForward64(bits);
+                            const uint32_t paletteIndex = (i * 0x40) + bitsetIndex;
+                            memcpy(paletteBytes + paletteByteCount, &TMEM[paletteAddress + paletteIndex * 8], 8);
+                            paletteByteCount += 8;
+                            bits &= bits - 1;
                         }
+                    }
+                    if (paletteByteCount > 0) {
+                        XXH3_64bits_update(&xxh3, paletteBytes, paletteByteCount);
                     }
                 }
                 else {
