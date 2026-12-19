@@ -25,6 +25,7 @@ extern SDL_Window* g_sdl_window;
 
 #ifdef __SWITCH__
 #include "nx_settings.h"
+#include "render/rt64_raster_shader.h"
 #endif
 
 #include "ultramodern/ultramodern.hpp"
@@ -356,6 +357,10 @@ public:
 #include "rs64_shader_combos.inl"
             ;
 
+#ifdef __SWITCH__
+        // Use the embedded PC-built DKSH cache for specialized raster shaders (before the device is created).
+        RT64::setupDeko3DShaderCache();
+#endif
         app = std::make_unique<RT64::Application>(appCore, appConfig);
 
         // F1 inspector: default on in Debug, off in Release. ROGUESQ_HLE_DEV_MODE=0/1 overrides.

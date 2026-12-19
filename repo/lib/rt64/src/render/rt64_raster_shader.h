@@ -132,4 +132,11 @@ namespace RT64 {
         uint32_t pipelineStateIndex(bool zCmp, bool zUpd, bool cvgAdd) const;
         const RenderPipeline *getPipeline(bool zCmp, bool zUpd, bool cvgAdd) const;
     };
+
+#ifdef __SWITCH__
+    // Switch: embedded PC-built DKSH cache for the specialized raster shaders.
+    void setupDeko3DShaderCache();
+    bool rs64PrecompiledRasterCombo(const ShaderDescription &desc);
+    void rs64RecordMissingRasterCombo(const ShaderDescription &desc);
+#endif
 };

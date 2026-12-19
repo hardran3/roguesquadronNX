@@ -396,9 +396,13 @@ namespace RT64 {
 
     void RasterShaderCache::submit(const ShaderDescription &desc, bool warmup) {
 #ifdef __SWITCH__
-        // The deko3d ubershader covers every combination without waiting for the very slow specialized compiles.
+        // Specialized pipelines come from the embedded DKSH cache. A combo outside it stays on the ubershader
+        // and is recorded for the next build; with the ubershader off, queue it as before.
         if (!noUbershader) {
-            return;
+            if (!rs64PrecompiledRasterCombo(desc)) {
+                rs64RecordMissingRasterCombo(desc);
+                return;
+            }
         }
 #endif
         {

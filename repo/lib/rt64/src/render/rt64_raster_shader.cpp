@@ -8,6 +8,12 @@
 
 #ifdef __SWITCH__
 #include "shaders/deko3d/deko3d_raster.h"
+#include "shaders/deko3d/deko3d_raster_variants.h"
+#include "plume_deko3d.h"
+#include <atomic>
+#include <cstdio>
+#include <mutex>
+#include <unordered_set>
 #else
 #include "shaders/RenderParams.hlsli.rw.h"
 #include "shaders/RasterPSDynamic.hlsl.spirv.h"
@@ -746,4 +752,104 @@ namespace RT64 {
     const RenderPipeline *RasterShaderUber::getPipeline(bool zCmp, bool zUpd, bool cvgAdd) const {
         return pipelines[pipelineStateIndex(zCmp, zUpd, cvgAdd)].get();
     }
+
+#ifdef __SWITCH__
+    namespace {
+        std::atomic<uint64_t> g_rs64VariantCacheHits{0};
+        std::atomic<uint64_t> g_rs64VariantCacheMisses{0};
+
+        bool rs64Deko3DCacheLookup(uint64_t key, std::vector<uint8_t> &dksh) {
+            size_t lo = 0;
+            size_t hi = sizeof(rs64RasterVariantEntries) / sizeof(rs64RasterVariantEntries[0]);
+            while (lo < hi) {
+                const size_t mid = lo + (hi - lo) / 2;
+                const Rs64RasterVariantEntry &e = rs64RasterVariantEntries[mid];
+                if (e.key == key) {
+                    dksh.assign(rs64RasterVariantData + e.offset, rs64RasterVariantData + e.offset + e.size);
+                    g_rs64VariantCacheHits.fetch_add(1, std::memory_order_relaxed);
+                    return true;
+                }
+                else if (e.key < key) {
+                    lo = mid + 1;
+                }
+                else {
+                    hi = mid;
+                }
+            }
+            g_rs64VariantCacheMisses.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+
+        void rs64Deko3DCacheStore(uint64_t key, const std::vector<uint8_t> &dksh) {
+            // Device-side compile is off: a cache miss is recorded as a combo and stays on the ubershader.
+            static std::atomic<int> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 8) {
+                std::fprintf(stderr, "[shader-spec] cache store ignored for variant %016llX (%zu bytes)\n", (unsigned long long)key, dksh.size());
+                std::fflush(stderr);
+            }
+        }
+
+        const std::unordered_set<uint64_t> &rs64PrecompiledComboHashes() {
+            static const std::unordered_set<uint64_t> set = [] {
+                std::unordered_set<uint64_t> out;
+                const size_t count = sizeof(rs64RasterVariantCombos) / sizeof(rs64RasterVariantCombos[0]);
+                out.reserve(count * 2);
+                for (size_t i = 0; i < count; i++) {
+                    ShaderDescription desc{};
+                    desc.otherMode.L = rs64RasterVariantCombos[i][0];
+                    desc.otherMode.H = rs64RasterVariantCombos[i][1];
+                    desc.colorCombiner.L = rs64RasterVariantCombos[i][2];
+                    desc.colorCombiner.H = rs64RasterVariantCombos[i][3];
+                    desc.flags.value = rs64RasterVariantCombos[i][4];
+                    out.insert(desc.hash());
+                }
+                return out;
+            }();
+            return set;
+        }
+    }
+
+    void setupDeko3DShaderCache() {
+        plume::Deko3DOptions options;
+        options.uamFlags = 1471u;  // Matches the uam default and the PC-built DKSH cache.
+        plume::Deko3DSetOptions(options);
+        plume::SetDeko3DShaderCache(&rs64Deko3DCacheLookup, &rs64Deko3DCacheStore);
+        const size_t comboCount = sizeof(rs64RasterVariantCombos) / sizeof(rs64RasterVariantCombos[0]);
+        const size_t entryCount = sizeof(rs64RasterVariantEntries) / sizeof(rs64RasterVariantEntries[0]);
+        std::fprintf(stderr, "[shader-spec] embedded DKSH cache: %zu combos, %zu variants, %zu bytes; uamFlags=1471\n",
+            comboCount, entryCount, sizeof(rs64RasterVariantData));
+        std::fflush(stderr);
+    }
+
+    bool rs64PrecompiledRasterCombo(const ShaderDescription &desc) {
+        return rs64PrecompiledComboHashes().find(desc.hash()) != rs64PrecompiledComboHashes().end();
+    }
+
+    void rs64RecordMissingRasterCombo(const ShaderDescription &desc) {
+        static std::mutex mutex;
+        static std::unordered_set<uint64_t> seen;
+        static FILE *file = nullptr;
+        static int logged = 0;
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!seen.insert(desc.hash()).second) {
+            return;
+        }
+        char line[128];
+        std::snprintf(line, sizeof(line), "%08X %08X %08X %08X %08X\n",
+            unsigned(desc.otherMode.L), unsigned(desc.otherMode.H),
+            unsigned(desc.colorCombiner.L), unsigned(desc.colorCombiner.H), unsigned(desc.flags.value));
+        if (file == nullptr) {
+            file = std::fopen("sdmc:/switch/rs64recomp/missing_shader_combos.txt", "a");
+        }
+        if (file != nullptr) {
+            std::fputs(line, file);
+            std::fflush(file);
+        }
+        if (logged < 64) {
+            std::fprintf(stderr, "[shader-spec] missing combo %s", line);
+            std::fflush(stderr);
+            logged++;
+        }
+    }
+#endif
 };
