@@ -858,9 +858,15 @@ namespace RT64 {
                 }
                 timingSwitch(cls);
                 if (rs64TimingPool != nullptr) {
-                    if (cls == RS64TimeTris) rs64FrameCounts[0]++;
-                    else if (cls == RS64TimeRects) rs64FrameCounts[1]++;
-                    else rs64FrameCounts[2]++;
+                    const uint32_t ci = (cls == RS64TimeTris) ? 0u : ((cls == RS64TimeRects) ? 1u : 2u);
+                    rs64FrameCounts[ci]++;
+                    if ((drawCall.type == InstanceDrawCall::Type::IndexedTriangles) ||
+                        (drawCall.type == InstanceDrawCall::Type::RawTriangles) ||
+                        (drawCall.type == InstanceDrawCall::Type::RegularRect)) {
+                        const uint32_t faces = drawCall.triangles.faceCount;
+                        rs64FrameCounts[4 + ci] += faces;
+                        rs64FrameCounts[8 + ci] += faces * 3;
+                    }
                 }
             }
 
@@ -1007,23 +1013,35 @@ namespace RT64 {
                 uint32_t runFaces = triangles.faceCount;
                 if (!s_no_coalesce && !textureSlots && coalescable && !triangles.postBlendDitherNoise) {
                     uint32_t nextIndex = triangles.indexStart + triangles.faceCount * 3;
+                    uint32_t block = (sceneIdx + 1 >= rasterScene.instanceIndices.size()) ? 0u : 0xFFu;
                     for (size_t j = sceneIdx + 1; j < rasterScene.instanceIndices.size(); ++j) {
                         const InstanceDrawCall &d2 = instanceDrawCallVector[rasterScene.instanceIndices[j]];
-                        if (d2.type != drawCall.type) break;
-                        if (d2.rs64TerrainAnchor) break;
+                        if (d2.type != drawCall.type) { block = 1; break; }
+                        if (d2.rs64TerrainAnchor) { block = 2; break; }
                         const auto &t2 = d2.triangles;
-                        if (t2.pipeline != triangles.pipeline) break;
-                        if (t2.vertexTestZ != triangles.vertexTestZ) break;
-                        if (t2.postBlendDitherNoise) break;
-                        if (t2.indexStart != nextIndex) break;
-                        if (t2.scissor.isEmpty()) break;
-                        if (t2.scissor != triangles.scissor) break;
-                        if (t2.screenScale.x != triangles.screenScale.x || t2.screenScale.y != triangles.screenScale.y) break;
-                        if (t2.screenOffset.x != triangles.screenOffset.x || t2.screenOffset.y != triangles.screenOffset.y) break;
+                        if (t2.pipeline != triangles.pipeline) { block = 3; break; }
+                        if (t2.vertexTestZ != triangles.vertexTestZ) { block = 4; break; }
+                        if (t2.postBlendDitherNoise) { block = 5; break; }
+                        if (t2.indexStart != nextIndex) { block = 6; break; }
+                        if (t2.scissor.isEmpty()) { block = 7; break; }
+                        if (t2.scissor != triangles.scissor) { block = 8; break; }
+                        if (t2.screenScale.x != triangles.screenScale.x || t2.screenScale.y != triangles.screenScale.y) { block = 9; break; }
+                        if (t2.screenOffset.x != triangles.screenOffset.x || t2.screenOffset.y != triangles.screenOffset.y) { block = 10; break; }
                         runFaces += t2.faceCount;
                         nextIndex += t2.faceCount * 3;
                         runEnd = j;
+                        block = 0xFF;
                     }
+                    if ((runEnd == sceneIdx) && (block != 0xFF) && (rs64TimingPool != nullptr)) {
+                        rs64FrameMerge[block]++;
+                    }
+                }
+                else if (rs64TimingPool != nullptr) {
+                    uint32_t block = 12; // default: draw type cannot merge
+                    if (textureSlots) block = 11;
+                    else if (coalescable && triangles.postBlendDitherNoise) block = 13;
+                    else if (coalescable && s_no_coalesce) block = 14;
+                    rs64FrameMerge[block]++;
                 }
 
                 if (runEnd > sceneIdx) {

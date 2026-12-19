@@ -2688,6 +2688,9 @@ namespace RT64 {
         for (uint32_t &c : rs64FrameCounts) {
             c = 0;
         }
+        for (uint32_t &c : rs64FrameMerge) {
+            c = 0;
+        }
         if (!rs64lights::config().logTiming) {
             return;
         }
@@ -2746,8 +2749,11 @@ namespace RT64 {
                 }
             }
         }
-        for (uint32_t i = 0; i < 4; i++) {
+        for (uint32_t i = 0; i < 12; i++) {
             rs64TimingCountSum[i] += double(rs64FrameCounts[i]);
+        }
+        for (uint32_t i = 0; i < 16; i++) {
+            rs64TimingMergeSum[i] += double(rs64FrameMerge[i]);
         }
         if (++rs64TimingFrames >= 30) {
             const double n = double(rs64TimingFrames);
@@ -2756,12 +2762,21 @@ namespace RT64 {
                 rs64TimingSum[RS64TimeScene] / n, rs64TimingSum[RS64TimeTris] / n, rs64TimingSum[RS64TimeRects] / n,
                 rs64TimingSum[RS64TimeOther] / n, rs64TimingSum[RS64TimeEmissive] / n, rs64TimingSum[RS64TimeTerrain] / n,
                 shadows / n, rs64TimingSum[RS64TimeFog] / n, rs64TimingSum[RS64TimeLights] / n);
-            std::fprintf(stderr, "[rt-counts] avg per workload over %u: tris=%.1f rects=%.1f other=%.1f emissive=%.1f\n", rs64TimingFrames,
-                rs64TimingCountSum[0] / n, rs64TimingCountSum[1] / n, rs64TimingCountSum[2] / n, rs64TimingCountSum[3] / n);
+            std::fprintf(stderr, "[rt-counts] avg per workload over %u: tris=%.1f rects=%.1f other=%.1f emissive=%.1f trisFaces=%.0f rectFaces=%.0f trisVerts=%.0f rectVerts=%.0f\n", rs64TimingFrames,
+                rs64TimingCountSum[0] / n, rs64TimingCountSum[1] / n, rs64TimingCountSum[2] / n, rs64TimingCountSum[3] / n,
+                rs64TimingCountSum[4] / n, rs64TimingCountSum[5] / n, rs64TimingCountSum[8] / n, rs64TimingCountSum[9] / n);
+            std::fprintf(stderr, "[rt-merge] avg per workload over %u: noNext=%.1f type=%.1f anchor=%.1f pipe=%.1f testZ=%.1f dither=%.1f idx=%.1f scisEmpty=%.1f scis=%.1f scale=%.1f offset=%.1f texSlots=%.1f notCoal=%.1f curDither=%.1f noCoal=%.1f\n", rs64TimingFrames,
+                rs64TimingMergeSum[0] / n, rs64TimingMergeSum[1] / n, rs64TimingMergeSum[2] / n, rs64TimingMergeSum[3] / n,
+                rs64TimingMergeSum[4] / n, rs64TimingMergeSum[5] / n, rs64TimingMergeSum[6] / n, rs64TimingMergeSum[7] / n,
+                rs64TimingMergeSum[8] / n, rs64TimingMergeSum[9] / n, rs64TimingMergeSum[10] / n, rs64TimingMergeSum[11] / n,
+                rs64TimingMergeSum[12] / n, rs64TimingMergeSum[13] / n, rs64TimingMergeSum[14] / n);
             for (double &v : rs64TimingSum) {
                 v = 0.0;
             }
             for (double &v : rs64TimingCountSum) {
+                v = 0.0;
+            }
+            for (double &v : rs64TimingMergeSum) {
                 v = 0.0;
             }
             rs64TimingFrames = 0;
