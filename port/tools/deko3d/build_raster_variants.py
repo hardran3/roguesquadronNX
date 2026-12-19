@@ -25,7 +25,7 @@ Run after gen_deko3d_shaders.py regenerated the blobs:
   python3 port/tools/deko3d/build_raster_variants.py \
       --blobs repo/lib/rt64/src/shaders/deko3d \
       --combos port/tools/d3d11/shader_combos.txt \
-      --uam .shader-tools/uam-build/uam \
+      --uam tools/shader-tools/uam-build/uam \
       --out repo/lib/rt64/src/shaders/deko3d/deko3d_raster_variants.h
 """
 import argparse
@@ -106,7 +106,7 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--blobs", default=str(root / "repo/lib/rt64/src/shaders/deko3d"))
     ap.add_argument("--combos", default=str(root / "port/tools/d3d11/shader_combos.txt"))
-    ap.add_argument("--uam", default=str(root / ".shader-tools/uam-build/uam"))
+    ap.add_argument("--uam", default=str(root / "tools/shader-tools/uam-build/uam"))
     ap.add_argument("--out", default=str(root / "repo/lib/rt64/src/shaders/deko3d/deko3d_raster_variants.h"))
     ap.add_argument("--uam-flags", type=int, default=1471)
     ap.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))

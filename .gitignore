@@ -1,12 +1,14 @@
 # Track only the Switch port and the modified RT64 sources. Everything else stays untracked.
 /*
 !/.gitignore
+!/AGENTS.md
+!/PLAN.md
 !/port/
 !/repo/
 
 # Toolchains, build trees, logs and the decomp project (not part of this port)
-/build/
-/build-tools/
+/tools/
+/other-projects/
 /logs/
 /rogue_squadron64/
 /RogueSquadron.z64
