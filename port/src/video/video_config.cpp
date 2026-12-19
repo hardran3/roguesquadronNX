@@ -90,7 +90,12 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
 constexpr const char* kVrScaleKeys[3] = { "vrScale", "vrScaleMenus", "vrScaleCutscenes" };
 constexpr const char* kGameVolumeKeys[3] = { "musicVolume", "soundFxVolume", "speechVolume" };
 
+#ifdef __SWITCH__
+// The whole-map terrain pass causes a GPU page fault on deko3d; use the game's own terrain by default.
+std::atomic<bool> g_legacy_terrain{true};
+#else
 std::atomic<bool> g_legacy_terrain{false};
+#endif
 
 #if defined(__ANDROID__)
 std::atomic<int> g_terrain_tessellation{2};

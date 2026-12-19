@@ -1404,6 +1404,8 @@ public:
         app->userConfig.refreshRate = UC::RefreshRate::Original;
         app->userConfig.refreshRateTarget = 60;
         rs64::video::set_framebuffer_writeback(false);
+        // The whole-map terrain pass causes a GPU page fault on deko3d. Keep the game's own terrain until that pass is fixed.
+        rs64::video::set_legacy_terrain(true);
 
         fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, threePoint=%d\n", app->userConfig.resolutionMultiplier,
                 nx::widescreen() ? "16:9" : "4:3", app->userConfig.threePointFiltering ? 1 : 0);

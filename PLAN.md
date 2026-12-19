@@ -14,12 +14,18 @@ Base facts:
 1. **Test 1.0.5 on Switch and fix runtime bugs.**
    - Status: the NRO boots to the first screen and the LucasArts intro. The intro shows graphical corruption, then the game stops with a GPU page fault in deko3d.
    - Last test logs are in `logs/switch-run76/`.
-   - Next: find the cause, fix it, rebuild, upload, and test again.
-2. **Future-update cleanup.**
+   - Investigation: the old 1.0.1 Switch build forced `rs64_static_terrain_mode()` to 0 (game's own terrain). The 1.0.5 code now returns 1 (whole-map terrain pass), and the log loads the terrain map right before the fault.
+   - Result (run 77): with `legacyTerrain: true`, the same NRO has no GPU fault, no crash, looks much better, reaches the main menu, and exits cleanly. Logs are in `logs/switch-run77/`. The original SD config is saved as `logs/switch-run76/roguesq_video.original.json`.
+   - The whole-map terrain pass causes the corruption and GPU page fault on deko3d. One missing raster shader combo was recorded: `00504240 00080CFF FCFFFFFF FFFE793C 08000010`.
+   - Next: make legacy terrain the Switch default for now, add the missing shader combo, rebuild, test gameplay; then debug the whole-map terrain pass separately.
+   - Done in source: added the missing combo to `port/tools/d3d11/shader_combos.txt` (317 combos, 624 variants). Set `g_legacy_terrain` default to true on Switch, and force legacy terrain in the Switch config block because existing SD configs may still say false. Rebuilt and uploaded the NRO; restored the original SD config to verify the force. The hardware test passed; the game performs well.
+   - Step 1 done. Whole-map terrain on deko3d remains a known issue for later.
+2. **Future-update cleanup (next).**
    - Record the upstream base in the repo.
    - Add an update helper.
    - Save the RT64/plume Switch changes as patch files.
    - Reduce edits in shared files where practical.
+   - Keep new Switch work in `port/switch/` or patch files where possible.
 3. **GUI settings phase.**
    - Add the settings menu after the renderer and runtime are stable.
 
