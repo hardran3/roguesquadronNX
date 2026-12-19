@@ -1096,8 +1096,6 @@ namespace RT64 {
                 continue;
             }
 
-            fprintf(stderr, "fbdiscard-dbg: address=0x%X retire=%d spares=%zu\n", address, int(retire), spareNativeBuffers.size());
-            fflush(stderr);
             if (retire) {
                 retiredFramebuffers.emplace_back(framebuffers.extract(it));
             }
@@ -1109,8 +1107,6 @@ namespace RT64 {
     }
 
     void FramebufferManager::clearRetired() {
-        fprintf(stderr, "fbdiscard-dbg: clearRetired count=%zu spares=%zu\n", retiredFramebuffers.size(), spareNativeBuffers.size());
-        fflush(stderr);
         for (auto &node : retiredFramebuffers) {
             recycleNativeBuffers(node.mapped());
         }
@@ -1127,10 +1123,6 @@ namespace RT64 {
 
         // Only the CPU-side buffers carry over: the write shader leaves parts of the GPU buffer untouched, so it must start fresh.
         for (NativeTarget::ReadBuffer &readBuffer : nt.readBufferHistory) {
-            fprintf(stderr, "fbdiscard-dbg: recycle fb=0x%X nativeBuffer=0x%llx size=%u upload=0x%llx\n", fb.addressStart,
-                    (unsigned long long)(readBuffer.nativeBuffer ? readBuffer.nativeBuffer->getDeviceAddress() : 0),
-                    readBuffer.nativeBufferSize,
-                    (unsigned long long)(readBuffer.nativeUploadBuffer ? readBuffer.nativeUploadBuffer->getDeviceAddress() : 0));
             NativeTarget::ReadBuffer kept;
             kept.nativeUploadBuffer = std::move(readBuffer.nativeUploadBuffer);
             kept.nativeUploadBufferSize = readBuffer.nativeUploadBufferSize;

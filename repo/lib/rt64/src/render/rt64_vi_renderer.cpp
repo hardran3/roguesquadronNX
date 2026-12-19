@@ -131,19 +131,6 @@ namespace RT64 {
         const float texelsPerNativeY = (nativeSize.y > 0) ? (float(p.textureHeight) / float(nativeSize.y)) : 0.0f;
         pushConstants.overscan = (s_overscan > 0.0f) ? hlslpp::float2(s_overscan * texelsPerNativeX + 0.5f, s_overscan * texelsPerNativeY + 0.5f) : hlslpp::float2(0.0f, 0.0f);
 
-#ifdef __SWITCH__
-        {
-            static std::atomic<uint32_t> dbgViCount{0};
-            const uint32_t dbgViIndex = dbgViCount.fetch_add(1, std::memory_order_relaxed);
-            if (dbgViIndex < 4 || (dbgViIndex % 300) == 0) {
-                std::fprintf(stderr, "[vi-dbg] n=%u pipe=%p tex=%p fmt=%d texRes=%ux%u target=%dx%d vp=%.0f,%.0f %.0fx%.0f sc=%d,%d,%d,%d gamma=%.2f\n",
-                    dbgViIndex, (const void*)shader->pipeline.get(), (const void*)p.texture, int(p.textureFormat),
-                    p.textureWidth, p.textureHeight, p.targetWidth, p.targetHeight, viewport.x, viewport.y, viewport.width, viewport.height,
-                    scissor.left, scissor.top, scissor.right, scissor.bottom, pushConstants.gamma);
-            }
-        }
-#endif
-
         p.commandList->setPipeline(shader->pipeline.get());
         p.commandList->setGraphicsPipelineLayout(shader->pipelineLayout.get());
         p.commandList->setGraphicsDescriptorSet(descriptorSet->get(), 0);

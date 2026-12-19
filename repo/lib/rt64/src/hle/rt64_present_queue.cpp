@@ -1560,20 +1560,6 @@ namespace RT64 {
                 presentProfiler.logAndRestart();
             }
 
-#ifdef __SWITCH__
-            {
-                static std::atomic<uint32_t> dbgPresentCount{0};
-                const uint32_t dbgPresentIndex = dbgPresentCount.fetch_add(1, std::memory_order_relaxed);
-                if (dbgPresentIndex < 4 || (dbgPresentIndex % 300) == 0) {
-                    std::fprintf(stderr, "[present-dbg] n=%u frame=%d valid=%d visible=%d color=%p fmt=%d %ux%u vi=0x%08X w=%u\n",
-                        dbgPresentIndex, presentFrame ? 1 : 0, swapChainValid ? 1 : 0, present.screenVI.visible() ? 1 : 0,
-                        (const void*)colorTarget, (colorTarget != nullptr) ? int(colorTarget->format) : -1,
-                        (colorTarget != nullptr) ? colorTarget->width : 0u, (colorTarget != nullptr) ? colorTarget->height : 0u,
-                        present.screenVI.fbAddress(), (unsigned)present.screenVI.width);
-                }
-            }
-#endif
-
             if (vrSession && presentFrame) {
                 rs64VrStats.windowUs += Timer::deltaMicroseconds(windowStart, Timer::current());
             }

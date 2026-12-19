@@ -103,16 +103,6 @@ namespace RT64 {
                 // A variant the compiler fails on (an error, or a dxcompiler fault turned into one) is skipped; its draws stay on the ubershader.
                 std::unique_ptr<RasterShader> newShader;
                 const auto compileStart = std::chrono::steady_clock::now();
-                {
-                    static std::atomic<uint32_t> dbgCompileStart{0};
-                    const uint32_t n = dbgCompileStart.fetch_add(1, std::memory_order_relaxed);
-                    if (n < 12 || (n % 100) == 0) {
-                        std::fprintf(stderr, "[raster-cache-dbg] compile-start #%u hash=%016llX om=%08X:%08X cc=%08X:%08X flags=%08X warmup=%d\n",
-                            n, (unsigned long long)shaderDesc.hash(), shaderDesc.otherMode.L, shaderDesc.otherMode.H,
-                            shaderDesc.colorCombiner.L, shaderDesc.colorCombiner.H, shaderDesc.flags.value, fromWarmup ? 1 : 0);
-                        std::fflush(stderr);
-                    }
-                }
                 try {
                     newShader = std::make_unique<RasterShader>(shaderCache->device, shaderDesc, uberPipelineLayout, shaderCache->shaderFormat, multisampling, shaderCompiler.get(), &shaderCache->optimizerCacheSPIRV);
                 }
@@ -126,13 +116,6 @@ namespace RT64 {
                 }
 
                 if (newShader != nullptr) {
-                    static std::atomic<uint32_t> dbgCompileDone{0};
-                    const uint32_t n = dbgCompileDone.fetch_add(1, std::memory_order_relaxed);
-                    if (n < 12 || (n % 100) == 0) {
-                        std::fprintf(stderr, "[raster-cache-dbg] compile-done #%u hash=%016llX pipeline=%p\n",
-                            n, (unsigned long long)shaderDesc.hash(), (const void*)newShader->pipeline.get());
-                        std::fflush(stderr);
-                    }
                     const std::unique_lock<std::mutex> lock(shaderCache->GPUShadersMutex);
                     shaderCache->GPUShaders[shaderDesc.hash()] = std::move(newShader);
                 }
@@ -165,17 +148,8 @@ namespace RT64 {
                 {
                     const std::unique_lock<std::mutex> queueLock(shaderCache->descQueueMutex);
                     shaderCache->warmupBusy = false;
-                    const uint32_t done = shaderCache->warmupDone.fetch_add(1, std::memory_order_relaxed) + 1;
-                    const uint32_t total = shaderCache->warmupTotal.load(std::memory_order_relaxed);
-                    if (total > 0 && (done % 25 == 0) && done < total) {
-                        const int64_t nowUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-                        const int64_t elapsedUs = nowUs - shaderCache->warmupStartUs.load(std::memory_order_relaxed);
-                        std::fprintf(stderr, "[shader-spec] warmup progress: %u/%u combos in %.1f ms\n", done, total, double(elapsedUs) / 1000.0);
-                        std::fflush(stderr);
-                    }
                 }
 
-                shaderCache->warmupDoneCondition.notify_all();
                 shaderCache->descQueueChanged.notify_all();
             }
         }
@@ -402,50 +376,6 @@ namespace RT64 {
         if (!comboPath.empty()) {
             comboFile = std::fopen(comboPath.c_str(), "a");
         }
-
-#ifdef __SWITCH__
-        // Warm every combo in the embedded DKSH cache before the first frame. This runs at boot and is timed.
-        if (shaderFormat == RenderShaderFormat::DEKO3D) {
-            const size_t warmCount = rs64EmbeddedRasterComboCount();
-            if (warmCount > 0) {
-                uint64_t hitsBefore = 0, missesBefore = 0;
-                rs64GetVariantCacheStats(hitsBefore, missesBefore);
-                const int64_t startUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-                warmupDone.store(0, std::memory_order_relaxed);
-                warmupTotal.store(0, std::memory_order_relaxed);
-                warmupStartUs.store(startUs, std::memory_order_relaxed);
-                std::fprintf(stderr, "[shader-spec] warmup start: %zu combos\n", warmCount);
-                std::fflush(stderr);
-
-                uint32_t submitted = 0;
-                for (size_t i = 0; i < warmCount; i++) {
-                    ShaderDescription warmDesc;
-                    if (rs64EmbeddedRasterCombo(i, warmDesc)) {
-                        submit(warmDesc, true);
-                        submitted++;
-                    }
-                }
-
-                warmupTotal.store(submitted, std::memory_order_release);
-                {
-                    std::unique_lock<std::mutex> queueLock(descQueueMutex);
-                    warmupDoneCondition.notify_all();
-                    warmupDoneCondition.wait(queueLock, [this]() {
-                        return warmupDone.load(std::memory_order_acquire) >= warmupTotal.load(std::memory_order_acquire);
-                    });
-                }
-
-                const int64_t endUs = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
-                const double elapsedMs = double(endUs - startUs) / 1000.0;
-                uint64_t hitsAfter = 0, missesAfter = 0;
-                rs64GetVariantCacheStats(hitsAfter, missesAfter);
-                std::fprintf(stderr, "[shader-spec] warmup done: %u/%zu combos in %.1f ms (avg %.2f ms/combo, variant hits %llu, misses %llu)\n",
-                    submitted, warmCount, elapsedMs, double(submitted) > 0.0 ? elapsedMs / double(submitted) : 0.0,
-                    (unsigned long long)(hitsAfter - hitsBefore), (unsigned long long)(missesAfter - missesBefore));
-                std::fflush(stderr);
-            }
-        }
-#endif
     }
 
     void RasterShaderCache::submit(const ShaderDescription &desc, bool warmup) {

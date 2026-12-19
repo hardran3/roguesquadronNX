@@ -21,8 +21,6 @@ namespace RT64 {
         commandQueue = highPriority ? device->createHighPriorityCommandQueue(commandListType) : device->createCommandQueue(commandListType);
         commandList = commandQueue->createCommandList();
         commandFence = device->createCommandFence();
-        fprintf(stderr, "worker-dbg: name=%s cl=%p\n", name.c_str(), (void *)commandList.get());
-        fflush(stderr);
 #ifdef __SWITCH__
         plume::Rs64TagCommandList(commandList.get(), name.c_str());
 #endif

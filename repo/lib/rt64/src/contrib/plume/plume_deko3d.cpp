@@ -766,16 +766,6 @@ namespace plume {
             return;
         gpu = dkMemBlockGetGpuAddr(block);
         cpu = static_cast<uint8_t *>(dkMemBlockGetCpuAddr(block));
-        if (size >= (64u << 10)) {
-            static std::atomic<uint32_t> dbgBigBuf{0};
-            if (dbgBigBuf.fetch_add(1, std::memory_order_relaxed) < 200)
-                logf("buf-dbg: gpu=0x%" PRIX64 " size=%u heap=%d flags=%08X", gpu, uint32_t(size), int(desc.heapType),
-                     uint32_t(desc.flags));
-        }
-        if ((desc.heapType == RenderHeapType::DEFAULT) && ((uint32_t(desc.flags) & 0x214u) == 0x214u)) {
-            logf("natbuf-dbg: NEW gpu=0x%" PRIX64 " size=%u serial=%" PRIu64, gpu, uint32_t(desc.size),
-                 device->submitSerial.load());
-        }
         // No line of the memory (from whatever used it before) may be dirty in the CPU's caches: one written back over the
         // GPU's results later would lose them. The CPU never writes a readback buffer after this.
         // sasrt-nx (2026-11-09, sasrt_rt_cached_export_seeds; port 54): a cached upload buffer the GPU writes too (the
@@ -795,10 +785,6 @@ namespace plume {
             {
                 std::lock_guard<std::mutex> lock(device->bufferMutex);
                 device->bufferRanges.erase(gpu);
-            }
-            if ((desc.heapType == RenderHeapType::DEFAULT) && ((uint32_t(desc.flags) & 0x214u) == 0x214u)) {
-                logf("natbuf-dbg: DTOR gpu=0x%" PRIX64 " size=%u serial=%" PRIu64, gpu, uint32_t(desc.size),
-                     device->submitSerial.load());
             }
             g_deko3dStats.bufferBytes -= dkMemBlockGetSize(block);
             device->retire({}, block);
@@ -1724,13 +1710,6 @@ namespace plume {
             }
         }
         const uint64_t bytes = dkMemBlockGetSize(block);  // blur-nx (2026-11-13): the live figures
-        {
-            static std::atomic<uint32_t> dbgFreed{0};
-            const DkGpuAddr ga = dkMemBlockGetGpuAddr(block);
-            if (bytes >= 262144 && (dbgFreed.fetch_add(1, std::memory_order_relaxed) < 400))
-                logf("free-dbg: gpu=0x%" PRIX64 " size=%" PRIu64 " doneSerial=%" PRIu64, ga, bytes,
-                     completedSerial.load());
-        }
         dbgRangeFree(dkMemBlockGetGpuAddr(block), bytes);
         dkMemBlockDestroy(block);
         g_blocksLive.fetch_sub(1, std::memory_order_relaxed);

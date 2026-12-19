@@ -33,8 +33,6 @@ namespace RT64 {
     }
 
     void NativeTarget::createReadBuffer(RenderWorker *worker, ReadBuffer &readBuffer, uint32_t bufferSize) {
-        const uint64_t oldGpu = readBuffer.nativeBuffer ? readBuffer.nativeBuffer->getDeviceAddress() : 0;
-        const uint32_t oldSize = readBuffer.nativeBufferSize;
         readBuffer.readDescSet.reset();
         readBuffer.nativeBufferView.reset();
         readBuffer.nativeBufferNextView.reset();
@@ -46,9 +44,6 @@ namespace RT64 {
 
         readBuffer.nativeBuffer = worker->device->createBuffer(RenderBufferDesc::DefaultBuffer(bufferSize, RenderBufferFlag::STORAGE | RenderBufferFlag::UNORDERED_ACCESS | RenderBufferFlag::FORMATTED));
         readBuffer.nativeBufferSize = bufferSize;
-        fprintf(stderr, "nat-dbg: createReadBuffer worker=%s old=0x%llx/%u new=0x%llx/%u\n", worker->name.c_str(),
-                (unsigned long long)oldGpu, oldSize, (unsigned long long)(readBuffer.nativeBuffer ? readBuffer.nativeBuffer->getDeviceAddress() : 0), bufferSize);
-        fflush(stderr);
     }
 
     RenderFormat NativeTarget::getBufferFormat(uint8_t siz) const {
@@ -116,13 +111,6 @@ namespace RT64 {
         if (readBuffer.nativeUploadBuffer == nullptr) {
             readBuffer.nativeUploadBuffer = worker->device->createBuffer(RenderBufferDesc::UploadBuffer(readBuffer.nativeBufferSize));
             readBuffer.nativeUploadBufferSize = readBuffer.nativeBufferSize;
-        }
-
-        {
-            static std::atomic<uint32_t> dbgFromRam{0};
-            if (dbgFromRam.fetch_add(1, std::memory_order_relaxed) < 500)
-                fprintf(stderr, "nat-dbg: fromRAM worker=%s gpu=0x%llx size=%u hist=%u\n", worker->name.c_str(),
-                        (unsigned long long)readBuffer.nativeBuffer->getDeviceAddress(), bufferSize, readBufferHistoryCount);
         }
 
         if ((readBuffer.nativeBufferView == nullptr) || (readBuffer.nativeBufferViewFormat != siz)) {
@@ -352,13 +340,6 @@ namespace RT64 {
         }
 
         writeBuffer.writeDescSet->setBuffer(writeBuffer.writeDescSet->gOutput, readBuffer->nativeBuffer.get(), bufferSize, readBuffer->nativeBufferWriteView.get());
-
-        {
-            static std::atomic<uint32_t> dbgToNative{0};
-            if (dbgToNative.fetch_add(1, std::memory_order_relaxed) < 500)
-                fprintf(stderr, "nat-dbg: toNative worker=%s gpu=0x%llx size=%u hist=%u\n", worker->name.c_str(),
-                        (unsigned long long)readBuffer->nativeBuffer->getDeviceAddress(), bufferSize, readBufferHistoryCount);
-        }
 
         if (smallerReadBuffer != nullptr) {
             RenderBufferBarrier copyBarriers[] = {

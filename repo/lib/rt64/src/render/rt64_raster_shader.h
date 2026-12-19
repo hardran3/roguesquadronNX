@@ -138,8 +138,5 @@ namespace RT64 {
     void setupDeko3DShaderCache();
     bool rs64PrecompiledRasterCombo(const ShaderDescription &desc);
     void rs64RecordMissingRasterCombo(const ShaderDescription &desc);
-    size_t rs64EmbeddedRasterComboCount();
-    bool rs64EmbeddedRasterCombo(size_t index, ShaderDescription &desc);
-    void rs64GetVariantCacheStats(uint64_t &hits, uint64_t &misses);
 #endif
 };

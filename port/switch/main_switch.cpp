@@ -284,11 +284,6 @@ int main(int argc, char** argv) {
     // ROGUESQ_LOG_GPU_WAIT, ROGUESQ_LOG_RT_TIMING, ROGUESQ_LOG_SWAPCHAIN, ROGUESQ_LOG_WALK_PROFILE,
     // ROGUESQ_LOG_RIPROF, ROGUESQ_LOG_TPROF, ROGUESQ_LOG_F5_PROFILE.
     setenv("ROGUESQ_LOG_FRAME_PROFILE", "1", 1);
-    // Probe run: GPU draw timing plus draw/vertex counts and merge-block reasons ([rt-timing], [rt-counts], [rt-merge]).
-    // One env switch, remove after the run.
-    setenv("ROGUESQ_LOG_RT_TIMING", "1", 1);
-    // Run 64 probe: confirm the new hash cost after the run 63 palette scan with [tprof]/[hashprof]/[loadprof].
-    setenv("ROGUESQ_LOG_TPROF", "1", 1);
     // Run 26: 1x render scale and skip the native-resolution render pass (write-back is off).
     setenv("ROGUESQ_RES_SCALE", "1", 1);
     setenv("ROGUESQ_SKIP_NATIVE_RENDER", "1", 1);

@@ -732,13 +732,6 @@ namespace RT64 {
             vertexShader.reset();
             pixelShader.reset();
             pipelinesCreated = true;
-#ifdef __SWITCH__
-            std::fprintf(stderr, "[uber-dbg] pipelines: %p %p %p %p %p emissive=%p,%p\n",
-                (const void *)pipelines[0].get(), (const void *)pipelines[1].get(), (const void *)pipelines[2].get(),
-                (const void *)pipelines[3].get(), (const void *)pipelines[4].get(),
-                (const void *)rs64EmissivePipelines[0].get(), (const void *)rs64EmissivePipelines[1].get());
-            std::fflush(stderr);
-#endif
         }
     }
 
@@ -823,29 +816,6 @@ namespace RT64 {
 
     bool rs64PrecompiledRasterCombo(const ShaderDescription &desc) {
         return rs64PrecompiledComboHashes().find(desc.hash()) != rs64PrecompiledComboHashes().end();
-    }
-
-    size_t rs64EmbeddedRasterComboCount() {
-        return sizeof(rs64RasterVariantCombos) / sizeof(rs64RasterVariantCombos[0]);
-    }
-
-    bool rs64EmbeddedRasterCombo(size_t index, ShaderDescription &desc) {
-        if (index >= rs64EmbeddedRasterComboCount()) {
-            return false;
-        }
-
-        desc = ShaderDescription{};
-        desc.otherMode.L = rs64RasterVariantCombos[index][0];
-        desc.otherMode.H = rs64RasterVariantCombos[index][1];
-        desc.colorCombiner.L = rs64RasterVariantCombos[index][2];
-        desc.colorCombiner.H = rs64RasterVariantCombos[index][3];
-        desc.flags.value = rs64RasterVariantCombos[index][4];
-        return true;
-    }
-
-    void rs64GetVariantCacheStats(uint64_t &hits, uint64_t &misses) {
-        hits = g_rs64VariantCacheHits.load(std::memory_order_relaxed);
-        misses = g_rs64VariantCacheMisses.load(std::memory_order_relaxed);
     }
 
     void rs64RecordMissingRasterCombo(const ShaderDescription &desc) {
