@@ -162,6 +162,52 @@ namespace RT64 {
                         if ((tlutBitset[0] & tlutBitset[1] & tlutBitset[2] & tlutBitset[3]) == UINT64_MAX) {
                             return;
                         }
+#if defined(__ARM_NEON)
+                        // Run 68: mark each seen byte value in a 256-byte table (one store per byte, no RMW),
+                        // then build the bitset with NEON. Fullness is checked with a NEON min every 512 bytes.
+                        alignas(16) uint8_t present[256];
+                        const uint8x16_t zero = vdupq_n_u8(0);
+                        for (uint32_t j = 0; j < 256; j += 16) {
+                            vst1q_u8(present + j, zero);
+                        }
+                        const uint8x16_t weights16 = { 1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128 };
+                        uint32_t i = 0;
+                        bool full = false;
+                        while (i < byteCount) {
+                            const uint32_t end = (i + 512 < byteCount) ? (i + 512) : byteCount;
+                            for (; i < end; i++) {
+                                present[tmemBytes[i]] = 1;
+                            }
+                            if (end < byteCount) {
+                                uint8x16_t m = vld1q_u8(present);
+                                for (uint32_t j = 16; j < 256; j += 16) {
+                                    m = vminq_u8(m, vld1q_u8(present + j));
+                                }
+                                if (vminvq_u8(m) != 0) {
+                                    full = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (full) {
+                            tlutBitset[0] = UINT64_MAX;
+                            tlutBitset[1] = UINT64_MAX;
+                            tlutBitset[2] = UINT64_MAX;
+                            tlutBitset[3] = UINT64_MAX;
+                            return;
+                        }
+                        for (uint32_t word = 0; word < 4; word++) {
+                            uint64_t bits = 0;
+                            for (uint32_t chunk = 0; chunk < 4; chunk++) {
+                                const uint8x16_t v = vld1q_u8(present + word * 64 + chunk * 16);
+                                const uint8x16_t masked = vandq_u8(vtstq_u8(v, v), weights16);
+                                const uint32_t lo = vaddlv_u8(vget_low_u8(masked));
+                                const uint32_t hi = vaddlv_u8(vget_high_u8(masked));
+                                bits |= uint64_t(lo | (hi << 8)) << (chunk * 16);
+                            }
+                            tlutBitset[word] |= bits;
+                        }
+#else
                         // Table driven so the per-byte dependency chain is broken.
                         struct ByteTable {
                             uint64_t mask[256];
@@ -187,6 +233,7 @@ namespace RT64 {
                             }
                         }
                         tlutBitset[0] = w[0]; tlutBitset[1] = w[1]; tlutBitset[2] = w[2]; tlutBitset[3] = w[3];
+#endif
                     }
                 }
             };
