@@ -849,6 +849,9 @@ namespace RT64 {
             // A GPU readback of the count waits behind the previous frame's whole render, so it's only used before the first tracked copy of this RAM exists.
             const bool tracked = (fb->trackedRAM.size() == fb->RAMBytes) && (fb->siz > 0);
             uint32_t differentPixels = fb->copyRAMToNativeAndChanges(renderWorker, fbChange, fbRAM, 0, fb->height, fb->lastWriteFmt, false, shaderLibrary, !tracked);
+            // An upload-only framebuffer does not pass through the RDP render path, which is where the history is normally trimmed.
+            // Keep only the newest read buffer so the next upload reuses the other slot instead of making a new 600 KiB buffer each frame.
+            fb->nativeTarget.resetBufferHistory();
             if (tracked) {
                 differentPixels = rs64lights::changedPixels(fbRAM, fb->trackedRAM.data(), fb->RAMBytes, (1u << fb->siz) >> 1);
             }
