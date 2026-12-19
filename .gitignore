@@ -1,0 +1,44 @@
+# Track only the Switch port and the modified RT64 sources. Everything else stays untracked.
+/*
+!/.gitignore
+!/port/
+!/repo/
+
+# Toolchains, build trees, logs and the decomp project (not part of this port)
+/build/
+/build-tools/
+/logs/
+/rogue_squadron64/
+/RogueSquadron.z64
+
+# History folders of the old nested repositories (kept on disk, not in git)
+**/.git-upstream/
+
+# repo/: only lib/rt64 and lib/uam are used by the Switch build
+/repo/*
+!/repo/lib/
+/repo/lib/*
+!/repo/lib/rt64/
+!/repo/lib/uam/
+
+# RT64: skip third-party contrib except plume (deko3d backend) and implot (Switch time fix),
+# and the generated deko3d shader blobs
+/repo/lib/rt64/src/contrib/*
+!/repo/lib/rt64/src/contrib/plume/
+!/repo/lib/rt64/src/contrib/implot/
+/repo/lib/rt64/src/shaders/deko3d/
+/repo/lib/rt64/build*/
+
+# uam: skip generated GLSL
+/repo/lib/uam/generated/
+
+# port/: skip docs, screenshots, tool recordings, submodule clones and build trees
+/port/docs/
+/port/screenshots/
+/port/tools/recordings/
+/port/lib/N64ModernRuntime/
+/port/syms/
+/port/switch/build*/
+/port/build*/
+/port/.claude/
+/port/.vscode/
