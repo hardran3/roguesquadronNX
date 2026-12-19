@@ -1181,7 +1181,6 @@ namespace RT64 {
                     bDraws, bRuns, (long long)batchTimer.elapsedMicroseconds(), bPipeSw, dPipe, (int)bPipeSw - dPipe,
                     bScisSw, dScis, (int)bScisSw - dScis,
                     (unsigned long long)s_ri_collisions.load(std::memory_order_relaxed));
-                std::fflush(stderr);
             }
         }
 
