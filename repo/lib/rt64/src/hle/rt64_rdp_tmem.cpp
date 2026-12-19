@@ -22,6 +22,8 @@ namespace RT64 {
     // Upload diagnostics (printed with [tprof]): where the per-pair upload time goes.
     volatile long long g_tex_calls = 0, g_tex_memo = 0, g_tex_hash_ns = 0, g_tex_queued = 0, g_tex_copy_ns = 0, g_tex_hasher_ns = 0;
     volatile long long g_tex_tmem_calls = 0, g_tex_tmem_ns = 0, g_tex_tmem_queued = 0;
+    // Run 60: texture hash time per format bucket (index = siz | (fmt ? 4 : 0) | (tlut ? 8 : 0)).
+    volatile long long g_th_total_ns[16] = {}, g_th_copy_ns[16] = {}, g_th_hasher_ns[16] = {}, g_th_calls[16] = {}, g_th_bytes[16] = {}, g_th_rows[16] = {}, g_th_rowwise[16] = {};
     // ROGUESQ_LOG_TPROF=1: per-tile timing for [tprof]. Off by default; the clock reads cost CPU time.
     static inline long long tex_dbg_ns() {
         static const bool on = rs64env::on("ROGUESQ_LOG_TPROF");
@@ -137,19 +139,22 @@ namespace RT64 {
             }
         }
 
+#if defined(__SWITCH__)
+        long long t_dbgCopy0 = 0, t_dbgCopy1 = 0, t_dbgHash1 = 0;
+#endif
         if (!memoHit) {
 #if defined(__SWITCH__)
-            const long long t_dbgCopy0 = tex_dbg_ns();
+            t_dbgCopy0 = tex_dbg_ns();
 #endif
             uint64_t hashTMEM[RDP_TMEM_WORDS];
             copyTMEMForHash(*state->rdp, loadTile, tlut, hashTMEM);
 #if defined(__SWITCH__)
-            const long long t_dbgCopy1 = tex_dbg_ns();
+            t_dbgCopy1 = tex_dbg_ns();
 #endif
 
             hash = TMEMHasher::hash(reinterpret_cast<const uint8_t *>(hashTMEM), loadTile, width, height, tlut, TMEMHasher::CurrentHashVersion);
 #if defined(__SWITCH__)
-            const long long t_dbgHash1 = tex_dbg_ns();
+            t_dbgHash1 = tex_dbg_ns();
             g_tex_copy_ns += t_dbgCopy1 - t_dbgCopy0;
             g_tex_hasher_ns += t_dbgHash1 - t_dbgCopy1;
 #endif
@@ -158,8 +163,27 @@ namespace RT64 {
             }
         }
 #if defined(__SWITCH__)
-        if (memoHit) g_tex_memo++;
-        else g_tex_hash_ns += tex_dbg_ns() - t_dbg0;
+        if (memoHit) {
+            g_tex_memo++;
+        }
+        else {
+            const long long t_dbgEnd = tex_dbg_ns();
+            g_tex_hash_ns += t_dbgEnd - t_dbg0;
+            const int hb = int(loadTile.siz & 3) | (loadTile.fmt ? 4 : 0) | (tlut ? 8 : 0);
+            const bool RGBA32h = (loadTile.siz == G_IM_SIZ_32b) && (loadTile.fmt == G_IM_FMT_RGBA);
+            const uint32_t dbfpr = std::max(uint32_t(width) << (RGBA32h ? G_IM_SIZ_16b : loadTile.siz) >> 1U, 1U);
+            const bool rowwise = TMEMHasher::needsToHashRowsIndividually(loadTile, width);
+            const uint32_t tmemBpr = loadTile.line << 3;
+            const uint32_t hgt = (height > 0) ? height : 1;
+            const uint64_t hbytes = (rowwise ? (uint64_t(dbfpr) * hgt) : (uint64_t(tmemBpr) * (hgt - 1) + dbfpr)) + ((tlut > 0) ? ((loadTile.siz == G_IM_SIZ_4b) ? 0x80ull : 0x800ull) : 0ull);
+            g_th_total_ns[hb] += t_dbgEnd - t_dbg0;
+            g_th_copy_ns[hb] += t_dbgCopy1 - t_dbgCopy0;
+            g_th_hasher_ns[hb] += t_dbgHash1 - t_dbgCopy1;
+            g_th_calls[hb] += 1;
+            g_th_bytes[hb] += (long long)hbytes;
+            g_th_rows[hb] += rowwise ? hgt : 1;
+            g_th_rowwise[hb] += rowwise ? 1 : 0;
+        }
 #endif
 
         // Even on a memo hit: the texture cache may have evicted the hash since.
@@ -177,6 +201,34 @@ namespace RT64 {
 
         return hash;
     }
+
+#if defined(__SWITCH__)
+    // Run 60: print per-format hash cost and the XXH3 baseline, then reset the buckets.
+    void rs64TextureHashProfilePrint() {
+        static bool s_base = false;
+        if (!s_base) {
+            s_base = true;
+            static uint8_t zeros[2048] = {};
+            const auto t0 = std::chrono::steady_clock::now();
+            volatile uint64_t sink = 0;
+            for (int i = 0; i < 200; i++) sink = sink ^ XXH3_64bits(zeros, sizeof(zeros));
+            const double us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count() / 200.0;
+            std::fprintf(stderr, "[hashbase] xxh3 2048B=%.2fus\n", us);
+        }
+        static const char *sizName[4] = { "4b", "8b", "16b", "32b" };
+        static const char *fmtName[4] = { "RGBA", "YUV", "CI", "IA" };
+        for (int b = 0; b < 16; b++) {
+            const long long n = g_th_calls[b];
+            if (n == 0) continue;
+            const double dn = double(n);
+            std::fprintf(stderr, "[hashprof] %s/%s%s n=%lld us=%.2f copy=%.2f hash=%.2f bytes=%.0f rows=%.0f rowwise=%.0f%%\n",
+                sizName[b & 3], fmtName[(b >> 2) & 3], (b & 8) ? "+T" : "",
+                n, g_th_total_ns[b] / 1000.0 / dn, g_th_copy_ns[b] / 1000.0 / dn, g_th_hasher_ns[b] / 1000.0 / dn,
+                double(g_th_bytes[b]) / dn, double(g_th_rows[b]) / dn, 100.0 * double(g_th_rowwise[b]) / dn);
+            g_th_total_ns[b] = g_th_copy_ns[b] = g_th_hasher_ns[b] = g_th_calls[b] = g_th_bytes[b] = g_th_rows[b] = g_th_rowwise[b] = 0;
+        }
+    }
+#endif
 
     void TextureManager::dumpTexture(uint64_t hash, State *state, const LoadTile &loadTile, uint16_t width, uint16_t height, uint32_t tlut) {
         if (dumpedSet.find(hash) != dumpedSet.end()) {

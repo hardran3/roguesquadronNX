@@ -1049,12 +1049,20 @@ namespace RT64 {
         const auto tFn0 = s_tprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 #endif
         double tLoadMs = 0, tTileMs = 0;
+#ifdef __SWITCH__
+        // Run 60: load operation cost per type (0=block, 1=tile, 2=tlut).
+        static uint64_t s_ldCalls[3] = {}, s_ldNs[3] = {};
+#endif
         auto loadOperation = [&](uint32_t loadOpIndex) {
             const auto &loadOp = workload.drawData.loadOperations[loadOpIndex];
 
             // For emulating how Rice hashes textures, we need information about the load operation that was performed in the particular TMEM address.
             rdp->rice.lastLoadOpByTMEM[loadOp.tile.tmem] = loadOp;
 
+#ifdef __SWITCH__
+            const auto ldT0 = s_tprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+            const int ldType = (loadOp.type == LoadOperation::Type::Block) ? 0 : ((loadOp.type == LoadOperation::Type::Tile) ? 1 : 2);
+#endif
             switch (loadOp.type) {
             case LoadOperation::Type::Block:
                 rdp->loadBlockOperation(loadOp.tile, loadOp.texture, false);
@@ -1066,6 +1074,12 @@ namespace RT64 {
                 rdp->loadTLUTOperation(loadOp.tile, loadOp.texture, false);
                 break;
             };
+#ifdef __SWITCH__
+            if (s_tprofOn) {
+                s_ldCalls[ldType]++;
+                s_ldNs[ldType] += (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - ldT0).count();
+            }
+#endif
         };
 
         auto uploadTile = [&](uint32_t rdpTileIndex, FramebufferPair &fbPair, const DrawCall &drawCall) {
@@ -1227,8 +1241,16 @@ namespace RT64 {
                     (unsigned long long)s_n, s_tot / 1000.0 / s_n, s_load / 1000.0 / s_n, s_tile / 1000.0 / s_n,
                     (double)((int64_t)s_tot - (int64_t)s_load - (int64_t)s_tile) / 1000.0 / s_n,
                     calls - d_calls, memo - d_memo, (hashNs - d_hash) / 1e6, (copyNs - d_copy) / 1e6, (hasherNs - d_hasher) / 1e6, q - d_q, tc - d_tc, (tNs - d_tns) / 1e6, tq - d_tq);
+                std::fprintf(stderr, "[loadprof] block n=%llu us=%.2f | tile n=%llu us=%.2f | tlut n=%llu us=%.2f\n",
+                    (unsigned long long)s_ldCalls[0], s_ldCalls[0] ? double(s_ldNs[0]) / s_ldCalls[0] / 1000.0 : 0.0,
+                    (unsigned long long)s_ldCalls[1], s_ldCalls[1] ? double(s_ldNs[1]) / s_ldCalls[1] / 1000.0 : 0.0,
+                    (unsigned long long)s_ldCalls[2], s_ldCalls[2] ? double(s_ldNs[2]) / s_ldCalls[2] / 1000.0 : 0.0);
+                extern void rs64TextureHashProfilePrint();
+                rs64TextureHashProfilePrint();
                 std::fflush(stderr);
                 s_n = s_load = s_tile = s_tot = 0;
+                s_ldCalls[0] = s_ldCalls[1] = s_ldCalls[2] = 0;
+                s_ldNs[0] = s_ldNs[1] = s_ldNs[2] = 0;
                 d_calls = calls; d_memo = memo; d_hash = hashNs; d_q = q; d_tc = tc; d_tns = tNs; d_tq = tq; d_copy = copyNs; d_hasher = hasherNs;
             }
         }
