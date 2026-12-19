@@ -30,8 +30,9 @@ namespace RT64 {
 
         this->shaderCache = shaderCache;
 
-        thread = std::make_unique<std::thread>(&CompilationThread::loop, this);
+        // Set the flag before the thread starts: the thread sets it true itself and must not be overwritten after.
         threadRunning = false;
+        thread = std::make_unique<std::thread>(&CompilationThread::loop, this);
     }
 
     RasterShaderCache::CompilationThread::~CompilationThread() {
