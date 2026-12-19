@@ -18,6 +18,9 @@
 #include "common/rt64_load_types.h"
 #include "common/rt64_thread.h"
 #include "common/rt64_tmem_hasher.h"
+#ifdef __SWITCH__
+#include "common/rt64_wait_prof.h"
+#endif
 #include "render/rt64_raster_shader.h"
 #include "hle/rt64_workload_queue.h"
 
@@ -1330,6 +1333,9 @@ namespace RT64 {
     }
 
     void TextureCache::waitForGPUUploads() {
+#ifdef __SWITCH__
+        WaitProf::Scope waitScope(WaitProf::Cat::TextureUpload);
+#endif
         std::unique_lock queueLock(uploadQueueMutex);
         uploadQueueFinished.wait(queueLock, [this]() {
             return uploadQueue.empty();

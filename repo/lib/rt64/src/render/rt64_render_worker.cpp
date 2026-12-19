@@ -6,6 +6,7 @@
 #include <stdio.h>
 #ifdef __SWITCH__
 #include "contrib/plume/plume_deko3d.h"
+#include "common/rt64_wait_prof.h"
 #endif
 
 namespace RT64 {
@@ -34,6 +35,9 @@ namespace RT64 {
     }
 
     void RenderWorker::wait() {
+#ifdef __SWITCH__
+        WaitProf::Scope waitScope(WaitProf::Cat::Worker);
+#endif
         commandQueue->waitForCommandFence(commandFence.get());
     }
 

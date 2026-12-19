@@ -9,6 +9,9 @@
 
 #include "common/rt64_rs64_env.h"
 #include "common/rt64_thread.h"
+#ifdef __SWITCH__
+#include "common/rt64_wait_prof.h"
+#endif
 
 #include "rt64_buffer_uploader.h"
 
@@ -193,6 +196,9 @@ namespace RT64 {
     }
     
     void BufferUploader::wait() {
+#ifdef __SWITCH__
+        WaitProf::Scope waitScope(WaitProf::Cat::Uploader);
+#endif
         std::unique_lock<std::mutex> readyLock(readyMutex);
         readyCondition.wait(readyLock, [this]() {
             return !workAvailable;

@@ -7,6 +7,13 @@
 #include <cassert>
 #include <thread>
 
+#include "common/rt64_wait_prof.h"
+
+#if defined(__SWITCH__)
+// port/switch/threads_switch.c: register the calling thread in the CPU share report.
+extern "C" void cvnx_track_thread(const char *name);
+#endif
+
 #if defined(_WIN32)
 #   include <Windows.h>
 #   include "utf8conv/utf8conv.h"
@@ -47,11 +54,23 @@ namespace RT64 {
         pthread_setname_np(pthread_self(), str.c_str());
 #   elif defined(__APPLE__)
         pthread_setname_np(str.c_str());
-#   elif defined(__EMSCRIPTEN__) || defined(__SWITCH__)
+#   elif defined(__SWITCH__)
+        cvnx_track_thread(str.c_str());
+#   elif defined(__EMSCRIPTEN__)
         (void)str;
 #   else
         static_assert(false, "Unimplemented");
 #   endif
+    }
+
+    WaitProf::Data &WaitProf::data() {
+        static Data d;
+        return d;
+    }
+
+    uint32_t &WaitProf::phase() {
+        static thread_local uint32_t p = 0;
+        return p;
     }
 
     void Thread::setCurrentThreadPriority(Priority priority) {

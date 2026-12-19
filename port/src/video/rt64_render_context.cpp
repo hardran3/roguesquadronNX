@@ -26,6 +26,8 @@ extern SDL_Window* g_sdl_window;
 #ifdef __SWITCH__
 #include "nx_settings.h"
 #include "render/rt64_raster_shader.h"
+#include "common/rt64_wait_prof.h"
+extern "C" void cvnx_thread_cpu_report(char* out, size_t size);
 #endif
 
 #include "ultramodern/ultramodern.hpp"
@@ -863,6 +865,40 @@ public:
                 fsync_us / 1000.0, fsync_n, fsync_n ? (fsync_us / 1000.0) / (double)fsync_n : 0.0,
                 (fsync_us / (double)s_frames) / 1000.0,
                 (dl_us / (double)s_frames) / 1000.0);
+#ifdef __SWITCH__
+            // Switch: explicit waits inside the display-list walk and fullSync, and the process CPU share per thread role.
+            {
+                using WP = RT64::WaitProf;
+                static int64_t lastNs[WP::CatCount][WP::PhaseCount] = {};
+                WP::Data &wd = WP::data();
+                const double framesD = double(s_frames);
+                static const char *const catName[WP::CatCount] = { "worker", "uploader", "tex", "queue", "pipe" };
+                double walkWait = 0.0, fsyncWait = 0.0;
+                char walkCats[192], fsyncCats[192];
+                size_t wu = 0, fu = 0;
+                walkCats[0] = fsyncCats[0] = '\0';
+                for (uint32_t c = 0; c < WP::CatCount; c++) {
+                    const int64_t w = wd.ns[c][1].load(std::memory_order_relaxed);
+                    const int64_t f = wd.ns[c][2].load(std::memory_order_relaxed);
+                    const double wms = double(w - lastNs[c][1]) / 1e6 / framesD;
+                    const double fms = double(f - lastNs[c][2]) / 1e6 / framesD;
+                    lastNs[c][1] = w;
+                    lastNs[c][2] = f;
+                    walkWait += wms;
+                    fsyncWait += fms;
+                    if (wu < sizeof(walkCats) - 24) wu += snprintf(walkCats + wu, sizeof(walkCats) - wu, "%s%s=%.1f", c ? " " : "", catName[c], wms);
+                    if (fu < sizeof(fsyncCats) - 24) fu += snprintf(fsyncCats + fu, sizeof(fsyncCats) - fu, "%s%s=%.1f", c ? " " : "", catName[c], fms);
+                }
+                const double walkTotal = dl_us / 1000.0 / framesD;
+                const double fsyncTotal = fsync_us / 1000.0 / framesD;
+                fprintf(stderr, "[waitprof] walk total=%.1f wait=%.1f compute=%.1f (%s) | fsync total=%.1f wait=%.1f compute=%.1f (%s) ms/frame\n",
+                    walkTotal, walkWait, (walkTotal > walkWait) ? (walkTotal - walkWait) : 0.0, walkCats,
+                    fsyncTotal, fsyncWait, (fsyncTotal > fsyncWait) ? (fsyncTotal - fsyncWait) : 0.0, fsyncCats);
+                char cpu[160];
+                cvnx_thread_cpu_report(cpu, sizeof(cpu));
+                fprintf(stderr, "[threads] %s\n", cpu);
+            }
+#endif
             s_win0 = now;
             s_pdl_base = g_rs64_pdl_us_total;
             s_task_base = g_rs64_pdl_task_total;
@@ -1239,7 +1275,12 @@ private:
         // ROGUESQ_FB_COPY_GPU=0: textures read from a known framebuffer come from RDRAM instead of RT64's GPU render-target copy (A/B for fb-as-texture alignment).
         static const bool s_fb_copy_gpu = env_on("ROGUESQ_FB_COPY_GPU", true);
         app->emulatorConfig.framebuffer.copyWithGPU = s_fb_copy_gpu;
-        app->processDisplayLists(parseMem, task->t.data_ptr & 0x3FFFFFF, 0, /*isHLE*/ true);
+        {
+#ifdef __SWITCH__
+            RT64::WaitProf::PhaseScope waitPhase(RT64::WaitProf::Phase::Walk);
+#endif
+            app->processDisplayLists(parseMem, task->t.data_ptr & 0x3FFFFFF, 0, /*isHLE*/ true);
+        }
         app->state->RDRAM = app->core.RDRAM;
         app->state->writeBackRDRAM = nullptr;
         g_rs64_pdl_us = (long long)std::chrono::duration_cast<std::chrono::microseconds>(

@@ -73,8 +73,8 @@ void cvnx_remote_track_thread(const char* name, Handle handle);
 
 // CPU time per thread role for the perf line in the log (render_gliden64.cpp): kernel run time of each named
 // thread, summed by role, as a share of wall time since the previous report.
-enum { ROLE_GAME, ROLE_GFX, ROLE_RSP, ROLE_VI, ROLE_TIMER, ROLE_MAIN, ROLE_COUNT };
-static const char* const role_names[ROLE_COUNT] = {"game", "gfx", "rsp", "vi", "timer", "main"};
+enum { ROLE_GAME, ROLE_GFX, ROLE_RSP, ROLE_VI, ROLE_TIMER, ROLE_MAIN, ROLE_RT64, ROLE_COUNT };
+static const char* const role_names[ROLE_COUNT] = {"game", "gfx", "rsp", "vi", "timer", "main", "rt64"};
 #define MAX_TRACKED 48
 static struct { Handle handle; int role; u64 last; } tracked[MAX_TRACKED];
 static int tracked_count;
@@ -86,6 +86,7 @@ static int role_for(const char* name) {
     if (strncmp(name, "VI Thread", 9) == 0) return ROLE_VI;
     if (strncmp(name, "Timer Thread", 12) == 0) return ROLE_TIMER;
     if (strcmp(name, "Main") == 0) return ROLE_MAIN;
+    if (strncmp(name, "RT64 ", 5) == 0) return ROLE_RT64;
     return ROLE_GAME;
 }
 

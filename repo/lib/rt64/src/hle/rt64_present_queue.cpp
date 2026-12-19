@@ -4,6 +4,9 @@
 
 #include "rt64_present_queue.h"
 #include "common/rt64_rs64_env.h"
+#ifdef __SWITCH__
+#include "common/rt64_wait_prof.h"
+#endif
 #include "rt64_rs64_config.h"
 #include "shared/rt64_rs64_hdr.h"
 
@@ -777,6 +780,9 @@ namespace RT64 {
     }
 
     void PresentQueue::waitForPresentId(uint64_t waitId) {
+#ifdef __SWITCH__
+        WaitProf::Scope waitScope(WaitProf::Cat::Queue);
+#endif
         std::unique_lock<std::mutex> presentLock(presentIdMutex);
         presentIdCondition.wait(presentLock, [&]() {
             return (waitId <= presentId) || !presentThreadRunning;

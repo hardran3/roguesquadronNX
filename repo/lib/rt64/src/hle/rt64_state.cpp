@@ -25,6 +25,7 @@
 #include "common/rt64_math.h"
 #include "common/rt64_rs64_env.h"
 #include "common/rt64_tmem_hasher.h"
+#include "common/rt64_wait_prof.h"
 #include "render/rt64_raster_shader.h"
 #include "preset/rt64_preset_draw_call.h"
 #include "preset/rt64_preset_light.h"
@@ -1333,6 +1334,7 @@ extern "C" {
 #endif
     void State::fullSync() {
 #ifdef __SWITCH__
+        WaitProf::PhaseScope waitPhase(WaitProf::Phase::FullSync);
         // Switch timing: where the full sync time goes (waiting for GPU uploads, the native framebuffer render, etc.).
         using FspClock = std::chrono::steady_clock;
         auto fspNow = []() { return FspClock::now(); };
@@ -1739,10 +1741,13 @@ extern "C" {
         // of whether rendering to RAM is active so the workload queue is guaranteed to have the pipelines ready as well.
 #ifdef __SWITCH__
         fspUp = fspLap();
-#endif
-        ext.rasterShaderCache->shaderUber->waitForPipelineCreation();
-#ifdef __SWITCH__
+        {
+            WaitProf::Scope waitScope(WaitProf::Cat::Pipeline);
+            ext.rasterShaderCache->shaderUber->waitForPipelineCreation();
+        }
         fspPipe = fspLap();
+#else
+        ext.rasterShaderCache->shaderUber->waitForPipelineCreation();
 #endif
 
         if (renderToRDRAM) {

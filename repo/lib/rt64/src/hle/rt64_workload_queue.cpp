@@ -10,6 +10,7 @@
 
 #ifdef __SWITCH__
 #include "contrib/plume/plume_deko3d.h"
+#include "common/rt64_wait_prof.h"
 #endif
 #include "common/rt64_diag_bounds.h"
 #include "common/rt64_rs64_env.h"
@@ -232,6 +233,9 @@ namespace RT64 {
     }
 
     void WorkloadQueue::waitForWorkloadId(uint64_t waitId) {
+#ifdef __SWITCH__
+        WaitProf::Scope waitScope(WaitProf::Cat::Queue);
+#endif
         std::unique_lock<std::mutex> workloadLock(workloadIdMutex);
         workloadIdCondition.wait(workloadLock, [&]() {
             return (waitId <= workloadId) || !threadsRunning;
