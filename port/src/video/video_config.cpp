@@ -90,14 +90,13 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
 constexpr const char* kVrScaleKeys[3] = { "vrScale", "vrScaleMenus", "vrScaleCutscenes" };
 constexpr const char* kGameVolumeKeys[3] = { "musicVolume", "soundFxVolume", "speechVolume" };
 
-#ifdef __SWITCH__
-// The whole-map terrain pass causes a GPU page fault on deko3d; use the game's own terrain by default.
-std::atomic<bool> g_legacy_terrain{true};
-#else
+// The game's own terrain or RT64's whole-map pass ("legacyTerrain", default off; ROGUESQ_F5_STATIC_TERRAIN overrides).
 std::atomic<bool> g_legacy_terrain{false};
-#endif
 
-#if defined(__ANDROID__)
+#if defined(__SWITCH__)
+// Switch default: one quad per height sample (LOW), the setting that measured best with the whole-map pass (run 154).
+std::atomic<int> g_terrain_tessellation{1};
+#elif defined(__ANDROID__)
 std::atomic<int> g_terrain_tessellation{2};
 #else
 std::atomic<int> g_terrain_tessellation{4};

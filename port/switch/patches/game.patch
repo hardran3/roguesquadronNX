@@ -212,7 +212,7 @@ index c5860ec..f4a0760 100644
          s_frames = 0;
          s_pres_sum = s_pres_max = 0;
 diff --git a/src/video/rt64_render_context.cpp b/src/video/rt64_render_context.cpp
-index 4a8ed05..5700eed 100644
+index 4a8ed05..96b610f 100644
 --- a/src/video/rt64_render_context.cpp
 +++ b/src/video/rt64_render_context.cpp
 @@ -50,6 +50,12 @@ extern SDL_Window* g_sdl_window;
@@ -279,7 +279,7 @@ index 4a8ed05..5700eed 100644
 +        app->userConfig.idleWorkActive = false;
 +        app->userConfig.vsync = true;
 +        rs64::video::set_framebuffer_writeback(false);
-+        rs64::video::set_legacy_terrain(true);
++        rs64::video::set_legacy_terrain(false);
 +#endif
 +
          // roguesq_video.json in the working directory overrides the baseline above (a default is written on first run); the ROGUESQ_* env vars below override the file.
@@ -297,7 +297,7 @@ index 4a8ed05..5700eed 100644
  
          if (lr.loaded) {
              fprintf(stderr, "[RT64] loaded %s%s\n", cfgPath.c_str(),
-@@ -1359,8 +1402,45 @@ public:
+@@ -1359,8 +1402,43 @@ public:
          try { saved = rs64::video::to_friendly(app->userConfig); } catch (...) {}
  
          apply_replay_display();
@@ -330,8 +330,6 @@ index 4a8ed05..5700eed 100644
 +        // Frame interpolation stays off on Switch; FRAME LIMIT offers 30 or 60 frames a second (60 by default).
 +        rs64::video::clamp_switch_frame_limit(app->userConfig);
 +        rs64::video::set_framebuffer_writeback(false);
-+        // The whole-map terrain pass causes a GPU page fault on deko3d. Keep the game's own terrain until that pass is fixed.
-+        rs64::video::set_legacy_terrain(true);
 +
 +        const double res_scale = app->userConfig.resolution == UC::Resolution::Manual ? app->userConfig.resolutionMultiplier : 1.0;
 +        fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, hud=%g, threePoint=%d\n", res_scale,
@@ -343,7 +341,7 @@ index 4a8ed05..5700eed 100644
          // Keys a replay or ROGUESQ_* var changed: a save writes the player's value back unless the player changes the key in game.
          try {
              const json live = rs64::video::to_friendly(app->userConfig);
-@@ -1999,7 +2079,12 @@ private:
+@@ -1999,7 +2077,12 @@ private:
          static const bool s_fb_copy_gpu = env_on("ROGUESQ_FB_COPY_GPU", true);
  
          app->emulatorConfig.framebuffer.copyWithGPU = s_fb_copy_gpu;
@@ -358,23 +356,25 @@ index 4a8ed05..5700eed 100644
          app->state->writeBackRDRAM = nullptr;
  
 diff --git a/src/video/video_config.cpp b/src/video/video_config.cpp
-index eb974ab..69786cf 100644
+index eb974ab..d0e8151 100644
 --- a/src/video/video_config.cpp
 +++ b/src/video/video_config.cpp
-@@ -90,7 +90,12 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
+@@ -90,9 +90,13 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
  constexpr const char* kVrScaleKeys[3] = { "vrScale", "vrScaleMenus", "vrScaleCutscenes" };
  constexpr const char* kGameVolumeKeys[3] = { "musicVolume", "soundFxVolume", "speechVolume" };
  
-+#ifdef __SWITCH__
-+// The whole-map terrain pass causes a GPU page fault on deko3d; use the game's own terrain by default.
-+std::atomic<bool> g_legacy_terrain{true};
-+#else
++// The game's own terrain or RT64's whole-map pass ("legacyTerrain", default off; ROGUESQ_F5_STATIC_TERRAIN overrides).
  std::atomic<bool> g_legacy_terrain{false};
-+#endif
  
- #if defined(__ANDROID__)
+-#if defined(__ANDROID__)
++#if defined(__SWITCH__)
++// Switch default: one quad per height sample (LOW), the setting that measured best with the whole-map pass (run 154).
++std::atomic<int> g_terrain_tessellation{1};
++#elif defined(__ANDROID__)
  std::atomic<int> g_terrain_tessellation{2};
-@@ -129,7 +134,14 @@ bool g_demo_interp = false;
+ #else
+ std::atomic<int> g_terrain_tessellation{4};
+@@ -129,7 +133,14 @@ bool g_demo_interp = false;
  void apply_demo_interp(UC& uc, bool demo, ApplyResult& r)
  {
  
@@ -389,7 +389,7 @@ index eb974ab..69786cf 100644
      const UC::RefreshRate rate = want ? interp_rate() : g_desired.refreshRate;
  
      if (want != g_demo_interp || uc.refreshRate != rate)
-@@ -309,7 +321,11 @@ int count_of(const UC& uc, Display d)
+@@ -309,7 +320,11 @@ int count_of(const UC& uc, Display d)
  {
  
      switch (d) {
@@ -401,7 +401,7 @@ index eb974ab..69786cf 100644
          case Display::AntiAliasing:  return kAaPresetCount;
          case Display::UpscaleFilter: return 3;
          case Display::GraphicsApi:   return kApiCount;
-@@ -700,17 +716,33 @@ static void single_aa(UC& uc)
+@@ -700,17 +715,33 @@ static void single_aa(UC& uc)
  int resolution_choice(const UC& uc)
  {
  
@@ -435,7 +435,7 @@ index eb974ab..69786cf 100644
      if (choice <= 0) {
          uc.resolution = UC::Resolution::WindowIntegerScale;
      } else if (choice == 1) {
-@@ -719,6 +751,7 @@ void apply_resolution_choice(UC& uc, int choice)
+@@ -719,6 +750,7 @@ void apply_resolution_choice(UC& uc, int choice)
          uc.resolution = UC::Resolution::Manual;
          uc.resolutionMultiplier = (double)std::min(choice, 4);
      }
@@ -443,7 +443,7 @@ index eb974ab..69786cf 100644
  }
  
  int upscale_choice(const UC& uc)
-@@ -767,7 +800,11 @@ std::string display_label(Display d, int choice)
+@@ -767,7 +799,11 @@ std::string display_label(Display d, int choice)
      if (choice < 0) return "CUSTOM";
  
      switch (d) {
@@ -455,7 +455,7 @@ index eb974ab..69786cf 100644
          case Display::AntiAliasing:  return kAaPresets[std::min(choice, kAaPresetCount - 1)].name;
          case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 2)];
          case Display::TextureFilter: return kTextureNames[choice ? 1 : 0];
-@@ -800,6 +837,55 @@ bool frame_interpolation_on()
+@@ -800,6 +836,55 @@ bool frame_interpolation_on()
      return g_desired.refreshRate != UC::RefreshRate::Original;
  }
  
@@ -511,7 +511,7 @@ index eb974ab..69786cf 100644
  RestartSettings restart_snapshot(const UC& uc)
  {
      return { uc.graphicsAPI, d3d10(), vr_mode() };
-@@ -1164,6 +1250,12 @@ void apply_friendly(UC& uc, const json& j)
+@@ -1164,6 +1249,12 @@ void apply_friendly(UC& uc, const json& j)
  
      single_aa(uc);
      uc.validate();
@@ -525,9 +525,18 @@ index eb974ab..69786cf 100644
  
  json to_friendly(const UC& uc)
 diff --git a/src/video/video_config.h b/src/video/video_config.h
-index 34947a2..18e8bae 100644
+index 34947a2..4c9dc0a 100644
 --- a/src/video/video_config.h
 +++ b/src/video/video_config.h
+@@ -42,7 +42,7 @@ bool legacy_terrain();
+ void set_legacy_terrain(bool on);
+ float draw_distance_max();
+ 
+-// Terrain pass quads per height sample at full detail ("terrainTessellation", default 4, 2 on Android; ROGUESQ_F5_STATIC_TERRAIN_SUB overrides). Applies live.
++// Terrain pass quads per height sample at full detail ("terrainTessellation", default 4, 2 on Android, 1 on Switch; ROGUESQ_F5_STATIC_TERRAIN_SUB overrides). Applies live.
+ constexpr int kTerrainTessellationMin = 1;
+ constexpr int kTerrainTessellationMax = 8;
+ int terrain_tessellation();
 @@ -55,6 +55,18 @@ void set_hud_placement(float placement);
  // The TARGET FPS setting in frames a second; display_hz when it is set to DISPLAY.
  int target_fps(int display_hz);

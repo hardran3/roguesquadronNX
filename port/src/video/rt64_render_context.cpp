@@ -1361,7 +1361,7 @@ public:
         app->userConfig.idleWorkActive = false;
         app->userConfig.vsync = true;
         rs64::video::set_framebuffer_writeback(false);
-        rs64::video::set_legacy_terrain(true);
+        rs64::video::set_legacy_terrain(false);
 #endif
 
         // roguesq_video.json in the working directory overrides the baseline above (a default is written on first run); the ROGUESQ_* env vars below override the file.
@@ -1431,8 +1431,6 @@ public:
         // Frame interpolation stays off on Switch; FRAME LIMIT offers 30 or 60 frames a second (60 by default).
         rs64::video::clamp_switch_frame_limit(app->userConfig);
         rs64::video::set_framebuffer_writeback(false);
-        // The whole-map terrain pass causes a GPU page fault on deko3d. Keep the game's own terrain until that pass is fixed.
-        rs64::video::set_legacy_terrain(true);
 
         const double res_scale = app->userConfig.resolution == UC::Resolution::Manual ? app->userConfig.resolutionMultiplier : 1.0;
         fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, hud=%g, threePoint=%d\n", res_scale,

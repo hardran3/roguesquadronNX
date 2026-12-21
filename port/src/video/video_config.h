@@ -42,7 +42,7 @@ bool legacy_terrain();
 void set_legacy_terrain(bool on);
 float draw_distance_max();
 
-// Terrain pass quads per height sample at full detail ("terrainTessellation", default 4, 2 on Android; ROGUESQ_F5_STATIC_TERRAIN_SUB overrides). Applies live.
+// Terrain pass quads per height sample at full detail ("terrainTessellation", default 4, 2 on Android, 1 on Switch; ROGUESQ_F5_STATIC_TERRAIN_SUB overrides). Applies live.
 constexpr int kTerrainTessellationMin = 1;
 constexpr int kTerrainTessellationMax = 8;
 int terrain_tessellation();
