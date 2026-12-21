@@ -824,6 +824,7 @@ namespace RT64 {
                 if (updateHashes) {
                     it->second.RAMHash = currentHash;
                     it->second.RAMHashValid = true;
+                    it->second.ramCopy.reset();
                 }
             }
 
@@ -844,7 +845,11 @@ namespace RT64 {
             const uint32_t bytes = it->second.RAMBytes;
             if (bytes > 0) {
                 const uint8_t *fbRAM = &RDRAM[it->first];
-                fbStorage.store(fbPairIndex, it->first, fbRAM, bytes);
+                // Run 157: the framebuffer's bytes are cached in the Framebuffer and copied again only when they changed
+                // (new framebuffer or new hash). The workload gets a handle to that shared copy instead of a fresh memcpy:
+                // an unchanged framebuffer no longer copies up to 4.67 MB per task. Old copies stay alive for workloads that still read them.
+                bool haveCopy = it->second.ramCopy && (it->second.ramCopy->size() == bytes);
+                bool refreshCopy = !haveCopy;
                 // Switch run 120: with the dirty-page map, a tracked framebuffer whose pages were not written
                 // since the last check has the same hash, so skip the XXH3 hash (and any change upload).
                 // New framebuffers and ranges outside the 8 MB game RAM are always hashed.
@@ -867,6 +872,7 @@ namespace RT64 {
                     const uint64_t currentHash = XXH3_64bits(fbRAM, bytes);
                     if (!it->second.RAMHashValid || (currentHash != it->second.RAMHash)) {
                         differentFbs.push_back(&it->second);
+                        refreshCopy = true;
 
                         if (updateHashes) {
                             it->second.RAMHash = currentHash;
@@ -883,6 +889,7 @@ namespace RT64 {
                             if (mismatchCount) (*mismatchCount)++;
                             std::fprintf(stderr, "[dirtychk] MISMATCH addr=0x%08X bytes=%u\n", it->first, bytes);
                             differentFbs.push_back(&it->second);
+                            refreshCopy = true;
                             if (updateHashes) {
                                 it->second.RAMHash = currentHash;
                                 it->second.RAMHashValid = true;
@@ -890,6 +897,11 @@ namespace RT64 {
                         }
                     }
                 }
+                if (refreshCopy) {
+                    auto copy = std::make_shared<std::vector<uint8_t>>(fbRAM, fbRAM + bytes);
+                    it->second.ramCopy = std::move(copy);
+                }
+                fbStorage.storeShared(fbPairIndex, it->first, it->second.ramCopy);
             }
 
             it++;
@@ -991,6 +1003,7 @@ namespace RT64 {
                 it->second.RAMHash = XXH3_64bits(&RDRAM[it->first], it->second.RAMBytes);
                 it->second.RAMHashValid = true;
                 it->second.trackedRAM.assign(&RDRAM[it->first], &RDRAM[it->first] + it->second.RAMBytes);
+                it->second.ramCopy.reset();
             }
 
             it++;

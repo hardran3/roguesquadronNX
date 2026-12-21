@@ -2415,10 +2415,14 @@ namespace RT64 {
             uint64_t gridCalls = 0, gridNear = 0, gridProcUs = 0, gridEmitUs = 0, setvUs = 0, triUs = 0;
             uint64_t gridSub[4] = {};
             uint64_t quadCalls = 0, quadUs = 0;
+            uint64_t mapCalls = 0, mapNs = 0, cellNs = 0, colorNs = 0;
         };
         static F5TerrainProf s_tprof;
         static inline uint64_t f5_now_us() {
             return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        }
+        static inline uint64_t f5_now_ns() {
+            return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
         }
 
         // ROGUESQ_F5_TERRAIN_SUB / _SUB_FAR (1-4) subdivide a 5x5 tile. A lower far subdivision leaves T-junction
@@ -2953,9 +2957,17 @@ namespace RT64 {
                 return false;
             }
 
+            // Run 157: split 0x05 cost (map refresh, origin + cell lookup, colour harvest). Clock reads only with F5_PROFILE on.
+            static const bool s_f5prof = rs64env::on("ROGUESQ_LOG_F5_PROFILE", false);
+
             if (state->displayListCounter != s_static_task) {
+                const uint64_t tm0 = s_f5prof ? f5_now_ns() : 0;
                 s_static_task = state->displayListCounter;
                 s_static_map = f5_refresh_terrain_map(state);
+                if (s_f5prof) {
+                    s_tprof.mapCalls++;
+                    s_tprof.mapNs += f5_now_ns() - tm0;
+                }
             }
 
             const uint32_t camPtr = rd_be_u32(state->RDRAM, 0x80138D1Cu);
@@ -2971,12 +2983,15 @@ namespace RT64 {
             int32_t ox;
             int32_t oz;
 
+            const uint64_t tc0 = s_f5prof ? f5_now_ns() : 0;
             f5_terrain_origin(state, rec, flat, *s_terrain_map, camPtr, ox, oz);
 
             // The game lights its records with every level and runtime light (lava glow, explosions); hand those colours to the pass for this cell.
             size_t cell = 0;
             const F5RecordCell recCell = f5_terrain_record_cell(state->RDRAM, rec, flat, *s_terrain_map, ox, oz, cell);
+            if (s_f5prof) s_tprof.cellNs += f5_now_ns() - tc0;
 
+            const uint64_t th0 = s_f5prof ? f5_now_ns() : 0;
             if (recCell == F5RecordOk)
             {
                 float C[25][4];
@@ -2996,6 +3011,7 @@ namespace RT64 {
                     }
                 }
             }
+            if (s_f5prof) s_tprof.colorNs += f5_now_ns() - th0;
 
             if (pass.anchorCall == UINT32_MAX)
             {
@@ -3218,7 +3234,7 @@ namespace RT64 {
                 static uint64_t s_next = 300;
                 if (s_f5profLog && (s_tprof.recCalls >= s_next)) {
                     const double n = (double)s_tprof.recCalls;
-                    fprintf(stderr, "[f5prof] recs=%llu avg=%.1fus | grid n=%llu (near=%llu sub=%llu/%llu/%llu/%llu) proc=%.1fus emit=%.1fus (setv=%.1fus tri=%.1fus) | quad n=%llu avg=%.1fus\n",
+                    fprintf(stderr, "[f5prof] recs=%llu avg=%.1fus | grid n=%llu (near=%llu sub=%llu/%llu/%llu/%llu) proc=%.1fus emit=%.1fus (setv=%.1fus tri=%.1fus) | quad n=%llu avg=%.1fus | map n=%llu avg=%.2fus cell=%.2fus col=%.2fus\n",
                         (unsigned long long)s_tprof.recCalls, s_tprof.recUs / n,
                         (unsigned long long)s_tprof.gridCalls, (unsigned long long)s_tprof.gridNear,
                         (unsigned long long)s_tprof.gridSub[0], (unsigned long long)s_tprof.gridSub[1],
@@ -3228,7 +3244,11 @@ namespace RT64 {
                         s_tprof.gridCalls ? (double)s_tprof.setvUs / s_tprof.gridCalls : 0.0,
                         s_tprof.gridCalls ? (double)s_tprof.triUs / s_tprof.gridCalls : 0.0,
                         (unsigned long long)s_tprof.quadCalls,
-                        s_tprof.quadCalls ? (double)s_tprof.quadUs / s_tprof.quadCalls : 0.0);
+                        s_tprof.quadCalls ? (double)s_tprof.quadUs / s_tprof.quadCalls : 0.0,
+                        (unsigned long long)s_tprof.mapCalls,
+                        s_tprof.mapCalls ? (double)s_tprof.mapNs / 1000.0 / s_tprof.mapCalls : 0.0,
+                        (double)s_tprof.cellNs / 1000.0 / n,
+                        (double)s_tprof.colorNs / 1000.0 / n);
                     s_tprof = F5TerrainProf{};
                     s_next = 300;
                 }

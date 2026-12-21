@@ -660,10 +660,10 @@ index 7066f3c..44be353 100644
      });
  
 diff --git a/src/gbi/rt64_gbi_f3dfactor5.cpp b/src/gbi/rt64_gbi_f3dfactor5.cpp
-index 764bcd4..8ccbc4b 100644
+index 764bcd4..131405d 100644
 --- a/src/gbi/rt64_gbi_f3dfactor5.cpp
 +++ b/src/gbi/rt64_gbi_f3dfactor5.cpp
-@@ -2393,29 +2393,51 @@ namespace RT64 {
+@@ -2393,29 +2393,55 @@ namespace RT64 {
              }
              state->rsp->setVertex(0x80000000u | (F5_VTX_SCRATCH + F5_FACE_SLOT * sizeof(RSP::Vertex)), 4, F5_FACE_SLOT);
              f5_count_auto(state, 0);
@@ -699,10 +699,14 @@ index 764bcd4..8ccbc4b 100644
 +            uint64_t gridCalls = 0, gridNear = 0, gridProcUs = 0, gridEmitUs = 0, setvUs = 0, triUs = 0;
 +            uint64_t gridSub[4] = {};
 +            uint64_t quadCalls = 0, quadUs = 0;
++            uint64_t mapCalls = 0, mapNs = 0, cellNs = 0, colorNs = 0;
 +        };
 +        static F5TerrainProf s_tprof;
 +        static inline uint64_t f5_now_us() {
 +            return (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
++        }
++        static inline uint64_t f5_now_ns() {
++            return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
 +        }
 +
 +        // ROGUESQ_F5_TERRAIN_SUB / _SUB_FAR (1-4) subdivide a 5x5 tile. A lower far subdivision leaves T-junction
@@ -728,7 +732,7 @@ index 764bcd4..8ccbc4b 100644
          static void f5_terrain_lattice(int32_t x, int32_t y, int32_t z, float step5, float uvcell, const float H[25], const float C[25][4], float hcoeff, int sub, std::vector<RSP::Vertex>& geom) {
              const int N = 4 * sub;   // cells per axis; N+1 verts per axis; 2*(N+1) <= 34 slots for S<=4
              auto emit_vertex = [&](RSP::Vertex& v, float fx, float fy) {
-@@ -2438,34 +2460,30 @@ namespace RT64 {
+@@ -2438,34 +2464,30 @@ namespace RT64 {
                      v.color.r = out[0]; v.color.g = out[1]; v.color.b = out[2]; v.color.a = out[3];
                  }
              };
@@ -782,7 +786,7 @@ index 764bcd4..8ccbc4b 100644
              s_task_faces += 2;
          }
  
-@@ -2478,6 +2496,7 @@ namespace RT64 {
+@@ -2478,6 +2500,7 @@ namespace RT64 {
              if (!f5_native_active()) return;
              static bool s_grid = rs64env::on("ROGUESQ_F5_TERRAIN", true);
              if (!s_grid) return;
@@ -790,7 +794,7 @@ index 764bcd4..8ccbc4b 100644
              const uint32_t hptr = rec[1].w0 & 0x00FFFFFFu;   // N*N s8 heights
              const uint32_t cptr = rec[1].w1 & 0x00FFFFFFu;   // N*N RGBA8888 vertex colors
              // Parser overlay 0xC: byte1 = N samples per row, byte3 = height stride shift, byte2>>4 = color
-@@ -2620,10 +2639,14 @@ namespace RT64 {
+@@ -2620,10 +2643,14 @@ namespace RT64 {
                  for (int k = 0; k < 25; ++k) y5[k] = (float)y + H[k] * hcoeff;
                  f5_terrain_crack_check(state, x, z, step5, y5, shift);
              }
@@ -807,7 +811,7 @@ index 764bcd4..8ccbc4b 100644
              // ROGUESQ_LOG_RT_LIGHTS with shadows: an unmorphed near tile must match the static caster mesh vertex for vertex.
              if (rs64lights::config().shadows && rs64lights::config().log && (shift == 0) && (gridN == 5) && (wInterior == 0) && ((wXmin | wXmax | wZmin | wZmax) == 0) && (nbXmin == shift) && (nbXmax == shift) && (nbZmin == shift) && (nbZmax == shift)) {
                  static uint32_t s_chk = 0;
-@@ -2640,7 +2663,7 @@ namespace RT64 {
+@@ -2640,7 +2667,7 @@ namespace RT64 {
                      int bad = 0;
                      for (int rr = 0; rr <= N; ++rr) {
                          for (int cc = 0; cc <= N; ++cc) {
@@ -816,7 +820,7 @@ index 764bcd4..8ccbc4b 100644
                              const float* q = &tp[((size_t)rr * (N + 1) + cc) * 3];
                              bad += ((q[0] != (float)v.x) || (q[1] != (float)(v.y - y)) || (q[2] != (float)v.z)) ? 1 : 0;
                          }
-@@ -2648,7 +2671,12 @@ namespace RT64 {
+@@ -2648,7 +2675,12 @@ namespace RT64 {
                      std::fprintf(stderr, "[rt-terrain] tile check: base_y=%d verts=%d mismatch=%d\n", y, (N + 1) * (N + 1), bad);
                  }
              }
@@ -830,7 +834,7 @@ index 764bcd4..8ccbc4b 100644
          }
  
          // The cell's 25 vertex colours: the ported static ones plus the record's brightening over them, read where the ucode reads the record's
-@@ -2896,10 +2924,11 @@ namespace RT64 {
+@@ -2896,10 +2928,11 @@ namespace RT64 {
              const int32_t s = (int16_t)(rec[3].w1 & 0xFFFF);
              const float uvcell = (float)f5_terrain_uv_span(state, s * (M - 1)) / 4.0f;
              const int sub = f5_terrain_sub(flat || (shift != 0));
@@ -844,7 +848,41 @@ index 764bcd4..8ccbc4b 100644
              if (lit) {
                  ++s_counts[Lit];
              }
-@@ -2957,9 +2986,13 @@ namespace RT64 {
+@@ -2924,9 +2957,17 @@ namespace RT64 {
+                 return false;
+             }
+ 
++            // Run 157: split 0x05 cost (map refresh, origin + cell lookup, colour harvest). Clock reads only with F5_PROFILE on.
++            static const bool s_f5prof = rs64env::on("ROGUESQ_LOG_F5_PROFILE", false);
++
+             if (state->displayListCounter != s_static_task) {
++                const uint64_t tm0 = s_f5prof ? f5_now_ns() : 0;
+                 s_static_task = state->displayListCounter;
+                 s_static_map = f5_refresh_terrain_map(state);
++                if (s_f5prof) {
++                    s_tprof.mapCalls++;
++                    s_tprof.mapNs += f5_now_ns() - tm0;
++                }
+             }
+ 
+             const uint32_t camPtr = rd_be_u32(state->RDRAM, 0x80138D1Cu);
+@@ -2942,12 +2983,15 @@ namespace RT64 {
+             int32_t ox;
+             int32_t oz;
+ 
++            const uint64_t tc0 = s_f5prof ? f5_now_ns() : 0;
+             f5_terrain_origin(state, rec, flat, *s_terrain_map, camPtr, ox, oz);
+ 
+             // The game lights its records with every level and runtime light (lava glow, explosions); hand those colours to the pass for this cell.
+             size_t cell = 0;
+             const F5RecordCell recCell = f5_terrain_record_cell(state->RDRAM, rec, flat, *s_terrain_map, ox, oz, cell);
++            if (s_f5prof) s_tprof.cellNs += f5_now_ns() - tc0;
+ 
++            const uint64_t th0 = s_f5prof ? f5_now_ns() : 0;
+             if (recCell == F5RecordOk)
+             {
+                 float C[25][4];
+@@ -2957,12 +3001,17 @@ namespace RT64 {
                  rs64lights::TerrainCellColors& hc = pass.harvest.emplace_back();
                  hc.cell = uint32_t(cell);
  
@@ -858,7 +896,11 @@ index 764bcd4..8ccbc4b 100644
                      }
                  }
              }
-@@ -3156,11 +3189,15 @@ namespace RT64 {
++            if (s_f5prof) s_tprof.colorNs += f5_now_ns() - th0;
+ 
+             if (pass.anchorCall == UINT32_MAX)
+             {
+@@ -3156,11 +3205,15 @@ namespace RT64 {
  
              // 05 05 02 = flat tile, 05 05 00 = heightfield grid.
              const bool flatTile = ((w0 >> 8) & 0x2u) != 0;
@@ -874,7 +916,7 @@ index 764bcd4..8ccbc4b 100644
                  }
                  else {
                      f5_tile_grid(state, *dl);
-@@ -3174,6 +3211,28 @@ namespace RT64 {
+@@ -3174,6 +3227,32 @@ namespace RT64 {
              }
  
              (*dl) += 4;
@@ -885,7 +927,7 @@ index 764bcd4..8ccbc4b 100644
 +                static uint64_t s_next = 300;
 +                if (s_f5profLog && (s_tprof.recCalls >= s_next)) {
 +                    const double n = (double)s_tprof.recCalls;
-+                    fprintf(stderr, "[f5prof] recs=%llu avg=%.1fus | grid n=%llu (near=%llu sub=%llu/%llu/%llu/%llu) proc=%.1fus emit=%.1fus (setv=%.1fus tri=%.1fus) | quad n=%llu avg=%.1fus\n",
++                    fprintf(stderr, "[f5prof] recs=%llu avg=%.1fus | grid n=%llu (near=%llu sub=%llu/%llu/%llu/%llu) proc=%.1fus emit=%.1fus (setv=%.1fus tri=%.1fus) | quad n=%llu avg=%.1fus | map n=%llu avg=%.2fus cell=%.2fus col=%.2fus\n",
 +                        (unsigned long long)s_tprof.recCalls, s_tprof.recUs / n,
 +                        (unsigned long long)s_tprof.gridCalls, (unsigned long long)s_tprof.gridNear,
 +                        (unsigned long long)s_tprof.gridSub[0], (unsigned long long)s_tprof.gridSub[1],
@@ -895,7 +937,11 @@ index 764bcd4..8ccbc4b 100644
 +                        s_tprof.gridCalls ? (double)s_tprof.setvUs / s_tprof.gridCalls : 0.0,
 +                        s_tprof.gridCalls ? (double)s_tprof.triUs / s_tprof.gridCalls : 0.0,
 +                        (unsigned long long)s_tprof.quadCalls,
-+                        s_tprof.quadCalls ? (double)s_tprof.quadUs / s_tprof.quadCalls : 0.0);
++                        s_tprof.quadCalls ? (double)s_tprof.quadUs / s_tprof.quadCalls : 0.0,
++                        (unsigned long long)s_tprof.mapCalls,
++                        s_tprof.mapCalls ? (double)s_tprof.mapNs / 1000.0 / s_tprof.mapCalls : 0.0,
++                        (double)s_tprof.cellNs / 1000.0 / n,
++                        (double)s_tprof.colorNs / 1000.0 / n);
 +                    s_tprof = F5TerrainProf{};
 +                    s_next = 300;
 +                }
@@ -903,7 +949,7 @@ index 764bcd4..8ccbc4b 100644
          }
  
          // 0x03: 24 bytes: byte 1 selects a DMEM slot, the next 16 bytes are stored there inline.
-@@ -4472,6 +4531,9 @@ namespace RT64 {
+@@ -4472,6 +4551,9 @@ namespace RT64 {
          // re-emitted into temp slots with their UVs scaled by the current 03 82 texcoord scale.
          static void f5_emit_face(State* state, const uint32_t* idx, int n, const uint32_t* st, uint32_t colorWord) {
              if (!f5_native_active()) return;
@@ -913,7 +959,7 @@ index 764bcd4..8ccbc4b 100644
  
              // The game's drop shadows (a craft silhouette on an intensity texture, combiner FC1217FF FFFFFE38, black translucent prim colour) give way to
              // the ray-traced sun shadows when those are on. The opening crawl's text uses the same material with an opaque prim.
-@@ -4580,12 +4642,15 @@ namespace RT64 {
+@@ -4580,12 +4662,15 @@ namespace RT64 {
                      state->rsp->fog.offset = 0.0f;
                      state->rsp->fogChanged = true;
                  }
@@ -929,7 +975,7 @@ index 764bcd4..8ccbc4b 100644
                  float flatDepth = -1.0f;
                  if ((state->rdp->otherMode.L & 0x04u) && !s_prim_depth_from_game) {
                      static const bool s_mpd = rs64env::on("ROGUESQ_F5_MESH_PRIMDEPTH", true);
-@@ -4648,6 +4713,7 @@ namespace RT64 {
+@@ -4648,6 +4733,7 @@ namespace RT64 {
                      { static const bool s_lg = rs64env::on("ROGUESQ_LOG_INTERP_PAIR", false); static int s_nr = 0;
                        if (s_lg && ((++s_nr % 50) == 1)) std::fprintf(stderr, "[flatten-refused] n=%d depth=%.5f count=%d\n", n, flatDepth, s_nr); }
                  }
@@ -937,7 +983,7 @@ index 764bcd4..8ccbc4b 100644
                  f5_count_auto(state, 3);
                  if (f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) > 1 || f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) < 0) {
                      f5_hud_probe_slot(state, (f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) < 0) ? "face-fixedmtx" : "face-ring2", F5_FACE_SLOT, n);
-@@ -4662,8 +4728,12 @@ namespace RT64 {
+@@ -4662,8 +4748,12 @@ namespace RT64 {
                      state->rdp->setTile(rtile, savedTile.fmt, savedTile.siz, savedTile.line, savedTile.tmem, savedTile.palette, savedTile.cmt | G_TX_CLAMP, savedTile.cms | G_TX_CLAMP, savedTile.maskt, savedTile.masks, savedTile.shiftt, savedTile.shifts);
                  }
                  f5_flipbook_mark(state, flipId);
@@ -952,7 +998,7 @@ index 764bcd4..8ccbc4b 100644
                  f5_flipbook_mark(state, 0);
                  if (backdropTile) {
                      state->rdp->setTile(rtile, savedTile.fmt, savedTile.siz, savedTile.line, savedTile.tmem, savedTile.palette, savedTile.cmt, savedTile.cms, savedTile.maskt, savedTile.masks, savedTile.shiftt, savedTile.shifts);
-@@ -4688,6 +4758,26 @@ namespace RT64 {
+@@ -4688,6 +4778,26 @@ namespace RT64 {
                      state->rsp->fog = savedFog;
                      state->rsp->fogChanged = true;
                  }
@@ -1332,22 +1378,34 @@ index 398c7e8..b18b915 100644
          lastWriteType = Type::None;
          lastWriteFmt = 0;
 diff --git a/src/hle/rt64_framebuffer.h b/src/hle/rt64_framebuffer.h
-index 9f7b7e8..f6af06a 100644
+index 9f7b7e8..f1a3de8 100644
 --- a/src/hle/rt64_framebuffer.h
 +++ b/src/hle/rt64_framebuffer.h
-@@ -52,6 +52,7 @@ namespace RT64 {
+@@ -5,6 +5,7 @@
+ #pragma once
+ 
+ #include <array>
++#include <memory>
+ #include <stdint.h>
+ 
+ #include "render/rt64_native_target.h"
+@@ -52,8 +53,11 @@ namespace RT64 {
          uint32_t modifiedBytes;
          uint32_t RAMBytes;
          uint64_t RAMHash;
 +        bool RAMHashValid;
          // RDRAM as of the last render, so CPU changes can be counted without a GPU readback.
          std::vector<uint8_t> trackedRAM;
++        // Run 157: last copied framebuffer bytes, shared with the workloads that read them.
++        std::shared_ptr<const std::vector<uint8_t>> ramCopy;
          std::array<uint32_t, 4> ditherPatterns;
+         TileCopyCache tileCopyCache;
+         bool widthChanged;
 diff --git a/src/hle/rt64_framebuffer_manager.cpp b/src/hle/rt64_framebuffer_manager.cpp
-index b4aefbe..dd6e9ed 100644
+index b4aefbe..bb7b21b 100644
 --- a/src/hle/rt64_framebuffer_manager.cpp
 +++ b/src/hle/rt64_framebuffer_manager.cpp
-@@ -818,11 +818,12 @@ namespace RT64 {
+@@ -818,11 +818,13 @@ namespace RT64 {
          while (it != framebuffers.end()) {
              const uint8_t *fbRAM = &RDRAM[it->first];
              uint64_t currentHash = XXH3_64bits(fbRAM, it->second.RAMBytes);
@@ -1358,10 +1416,11 @@ index b4aefbe..dd6e9ed 100644
                  if (updateHashes) {
                      it->second.RAMHash = currentHash;
 +                    it->second.RAMHashValid = true;
++                    it->second.ramCopy.reset();
                  }
              }
  
-@@ -830,6 +831,104 @@ namespace RT64 {
+@@ -830,6 +832,115 @@ namespace RT64 {
          }
      }
  
@@ -1378,7 +1437,11 @@ index b4aefbe..dd6e9ed 100644
 +            const uint32_t bytes = it->second.RAMBytes;
 +            if (bytes > 0) {
 +                const uint8_t *fbRAM = &RDRAM[it->first];
-+                fbStorage.store(fbPairIndex, it->first, fbRAM, bytes);
++                // Run 157: the framebuffer's bytes are cached in the Framebuffer and copied again only when they changed
++                // (new framebuffer or new hash). The workload gets a handle to that shared copy instead of a fresh memcpy:
++                // an unchanged framebuffer no longer copies up to 4.67 MB per task. Old copies stay alive for workloads that still read them.
++                bool haveCopy = it->second.ramCopy && (it->second.ramCopy->size() == bytes);
++                bool refreshCopy = !haveCopy;
 +                // Switch run 120: with the dirty-page map, a tracked framebuffer whose pages were not written
 +                // since the last check has the same hash, so skip the XXH3 hash (and any change upload).
 +                // New framebuffers and ranges outside the 8 MB game RAM are always hashed.
@@ -1401,6 +1464,7 @@ index b4aefbe..dd6e9ed 100644
 +                    const uint64_t currentHash = XXH3_64bits(fbRAM, bytes);
 +                    if (!it->second.RAMHashValid || (currentHash != it->second.RAMHash)) {
 +                        differentFbs.push_back(&it->second);
++                        refreshCopy = true;
 +
 +                        if (updateHashes) {
 +                            it->second.RAMHash = currentHash;
@@ -1417,6 +1481,7 @@ index b4aefbe..dd6e9ed 100644
 +                            if (mismatchCount) (*mismatchCount)++;
 +                            std::fprintf(stderr, "[dirtychk] MISMATCH addr=0x%08X bytes=%u\n", it->first, bytes);
 +                            differentFbs.push_back(&it->second);
++                            refreshCopy = true;
 +                            if (updateHashes) {
 +                                it->second.RAMHash = currentHash;
 +                                it->second.RAMHashValid = true;
@@ -1424,6 +1489,11 @@ index b4aefbe..dd6e9ed 100644
 +                        }
 +                    }
 +                }
++                if (refreshCopy) {
++                    auto copy = std::make_shared<std::vector<uint8_t>>(fbRAM, fbRAM + bytes);
++                    it->second.ramCopy = std::move(copy);
++                }
++                fbStorage.storeShared(fbPairIndex, it->first, it->second.ramCopy);
 +            }
 +
 +            it++;
@@ -1466,7 +1536,7 @@ index b4aefbe..dd6e9ed 100644
      void FramebufferManager::uploadRAM(RenderWorker *renderWorker, Framebuffer **differentFbs, size_t differentFbsCount, FramebufferChangePool &fbChangePool,
          const uint8_t *RDRAM, bool canDiscard, std::vector<FramebufferOperation> &fbOps, std::vector<uint32_t> &fbDiscards, const ShaderLibrary *shaderLibrary)
      {
-@@ -849,6 +948,9 @@ namespace RT64 {
+@@ -849,6 +960,9 @@ namespace RT64 {
              // A GPU readback of the count waits behind the previous frame's whole render, so it's only used before the first tracked copy of this RAM exists.
              const bool tracked = (fb->trackedRAM.size() == fb->RAMBytes) && (fb->siz > 0);
              uint32_t differentPixels = fb->copyRAMToNativeAndChanges(renderWorker, fbChange, fbRAM, 0, fb->height, fb->lastWriteFmt, false, shaderLibrary, !tracked);
@@ -1476,14 +1546,16 @@ index b4aefbe..dd6e9ed 100644
              if (tracked) {
                  differentPixels = rs64lights::changedPixels(fbRAM, fb->trackedRAM.data(), fb->RAMBytes, (1u << fb->siz) >> 1);
              }
-@@ -887,6 +989,7 @@ namespace RT64 {
+@@ -887,7 +1001,9 @@ namespace RT64 {
          while (it != framebuffers.end()) {
              if ((it->second.maxHeight > 0) && (it->second.RAMBytes > 0)) {
                  it->second.RAMHash = XXH3_64bits(&RDRAM[it->first], it->second.RAMBytes);
 +                it->second.RAMHashValid = true;
                  it->second.trackedRAM.assign(&RDRAM[it->first], &RDRAM[it->first] + it->second.RAMBytes);
++                it->second.ramCopy.reset();
              }
  
+             it++;
 diff --git a/src/hle/rt64_framebuffer_manager.h b/src/hle/rt64_framebuffer_manager.h
 index 3a23f80..9ce8f1c 100644
 --- a/src/hle/rt64_framebuffer_manager.h
@@ -1501,6 +1573,70 @@ index 3a23f80..9ce8f1c 100644
          void uploadRAM(RenderWorker *renderWorker, Framebuffer **differentFbs, size_t differentFbsCount, FramebufferChangePool &fbChangePool, const uint8_t *RDRAM, bool canDiscard, std::vector<FramebufferOperation> &fbOps,
              std::vector<uint32_t> &fbDiscards, const ShaderLibrary *shaderLibrary);
  
+diff --git a/src/hle/rt64_framebuffer_storage.cpp b/src/hle/rt64_framebuffer_storage.cpp
+index 1abb94b..8714a3f 100644
+--- a/src/hle/rt64_framebuffer_storage.cpp
++++ b/src/hle/rt64_framebuffer_storage.cpp
+@@ -46,7 +46,18 @@ namespace RT64 {
+         handle.address = address;
+         handle.rdramIndex = dstIndex;
+         handle.size = size;
+-        handleVector.emplace_back(handle);
++        handle.shared = nullptr;
++        handleVector.emplace_back(std::move(handle));
++    }
++
++    void FramebufferStorage::storeShared(uint32_t fbPairIndex, uint32_t address, const std::shared_ptr<const std::vector<uint8_t>> &data) {
++        Handle handle;
++        handle.fbPairIndex = fbPairIndex;
++        handle.address = address;
++        handle.rdramIndex = 0;
++        handle.size = uint32_t(data ? data->size() : 0);
++        handle.shared = data;
++        handleVector.emplace_back(std::move(handle));
+     }
+ 
+     const FramebufferStorage::Handle *FramebufferStorage::get(uint32_t maxFbPairIndex, uint32_t address) const {
+@@ -67,6 +78,10 @@ namespace RT64 {
+     }
+ 
+     const uint8_t *FramebufferStorage::getRDRAM(const Handle &handle) const {
++        if (handle.shared != nullptr) {
++            assert(handle.size <= handle.shared->size());
++            return handle.shared->data();
++        }
+         assert((handle.rdramIndex + handle.size) <= rdramData.size());
+         return rdramData.data() + handle.rdramIndex;
+     }
+diff --git a/src/hle/rt64_framebuffer_storage.h b/src/hle/rt64_framebuffer_storage.h
+index 3805f78..0d02d97 100644
+--- a/src/hle/rt64_framebuffer_storage.h
++++ b/src/hle/rt64_framebuffer_storage.h
+@@ -12,6 +12,7 @@
+ #include "common/rt64_common.h"
+ 
+ #include <map>
++#include <memory>
+ 
+ namespace RT64 {
+     struct FramebufferStorage {
+@@ -20,6 +21,8 @@ namespace RT64 {
+             uint32_t address;
+             uint32_t rdramIndex;
+             uint32_t size;
++            // Run 157: a copy that lives in the framebuffer's cached RDRAM copy; no per-workload memcpy.
++            std::shared_ptr<const std::vector<uint8_t>> shared;
+         };
+ 
+         uint32_t rdramUsed;
+@@ -31,6 +34,7 @@ namespace RT64 {
+         FramebufferStorage();
+         void reset();
+         void store(uint32_t fbPairIndex, uint32_t address, const uint8_t *data, uint32_t size);
++        void storeShared(uint32_t fbPairIndex, uint32_t address, const std::shared_ptr<const std::vector<uint8_t>> &data);
+         const Handle *get(uint32_t maxFbPairIndex, uint32_t address) const;
+         const uint8_t *getRDRAM(const Handle &handle) const;
+     };
 diff --git a/src/hle/rt64_interpreter.cpp b/src/hle/rt64_interpreter.cpp
 index 55d4fc9..891ddbe 100644
 --- a/src/hle/rt64_interpreter.cpp
@@ -3195,7 +3331,7 @@ index f1bdbb2..b71bd1c 100644
  
  #   if RT_ENABLED
 diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
-index f3e044d..b470f53 100644
+index f3e044d..5eb12cc 100644
 --- a/src/hle/rt64_state.cpp
 +++ b/src/hle/rt64_state.cpp
 @@ -14,6 +14,14 @@
@@ -3773,6 +3909,14 @@ index f3e044d..b470f53 100644
      }
      
      void State::updateScreen(const VI &newVI, bool fromEarlyPresent) {
+@@ -2534,6 +2829,7 @@ namespace RT64 {
+                         // Only update the hash if it's not a discard.
+                         if (present.fbOperations.front().type == FramebufferOperation::Type::WriteChanges) {
+                             screenFb->RAMHash = currentHash;
++                            screenFb->ramCopy.reset();
+                             fbChangesMade = true;
+                         }
+                         else {
 diff --git a/src/hle/rt64_state.h b/src/hle/rt64_state.h
 index 1b154c0..815dd91 100644
 --- a/src/hle/rt64_state.h

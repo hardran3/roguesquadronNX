@@ -46,7 +46,18 @@ namespace RT64 {
         handle.address = address;
         handle.rdramIndex = dstIndex;
         handle.size = size;
-        handleVector.emplace_back(handle);
+        handle.shared = nullptr;
+        handleVector.emplace_back(std::move(handle));
+    }
+
+    void FramebufferStorage::storeShared(uint32_t fbPairIndex, uint32_t address, const std::shared_ptr<const std::vector<uint8_t>> &data) {
+        Handle handle;
+        handle.fbPairIndex = fbPairIndex;
+        handle.address = address;
+        handle.rdramIndex = 0;
+        handle.size = uint32_t(data ? data->size() : 0);
+        handle.shared = data;
+        handleVector.emplace_back(std::move(handle));
     }
 
     const FramebufferStorage::Handle *FramebufferStorage::get(uint32_t maxFbPairIndex, uint32_t address) const {
@@ -67,6 +78,10 @@ namespace RT64 {
     }
 
     const uint8_t *FramebufferStorage::getRDRAM(const Handle &handle) const {
+        if (handle.shared != nullptr) {
+            assert(handle.size <= handle.shared->size());
+            return handle.shared->data();
+        }
         assert((handle.rdramIndex + handle.size) <= rdramData.size());
         return rdramData.data() + handle.rdramIndex;
     }

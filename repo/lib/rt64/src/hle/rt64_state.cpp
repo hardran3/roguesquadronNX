@@ -2829,6 +2829,7 @@ extern "C" {
                         // Only update the hash if it's not a discard.
                         if (present.fbOperations.front().type == FramebufferOperation::Type::WriteChanges) {
                             screenFb->RAMHash = currentHash;
+                            screenFb->ramCopy.reset();
                             fbChangesMade = true;
                         }
                         else {

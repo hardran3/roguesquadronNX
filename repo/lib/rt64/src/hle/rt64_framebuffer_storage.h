@@ -12,6 +12,7 @@
 #include "common/rt64_common.h"
 
 #include <map>
+#include <memory>
 
 namespace RT64 {
     struct FramebufferStorage {
@@ -20,6 +21,8 @@ namespace RT64 {
             uint32_t address;
             uint32_t rdramIndex;
             uint32_t size;
+            // Run 157: a copy that lives in the framebuffer's cached RDRAM copy; no per-workload memcpy.
+            std::shared_ptr<const std::vector<uint8_t>> shared;
         };
 
         uint32_t rdramUsed;
@@ -31,6 +34,7 @@ namespace RT64 {
         FramebufferStorage();
         void reset();
         void store(uint32_t fbPairIndex, uint32_t address, const uint8_t *data, uint32_t size);
+        void storeShared(uint32_t fbPairIndex, uint32_t address, const std::shared_ptr<const std::vector<uint8_t>> &data);
         const Handle *get(uint32_t maxFbPairIndex, uint32_t address) const;
         const uint8_t *getRDRAM(const Handle &handle) const;
     };

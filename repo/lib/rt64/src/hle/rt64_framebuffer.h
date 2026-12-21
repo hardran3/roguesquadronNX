@@ -5,6 +5,7 @@
 #pragma once
 
 #include <array>
+#include <memory>
 #include <stdint.h>
 
 #include "render/rt64_native_target.h"
@@ -55,6 +56,8 @@ namespace RT64 {
         bool RAMHashValid;
         // RDRAM as of the last render, so CPU changes can be counted without a GPU readback.
         std::vector<uint8_t> trackedRAM;
+        // Run 157: last copied framebuffer bytes, shared with the workloads that read them.
+        std::shared_ptr<const std::vector<uint8_t>> ramCopy;
         std::array<uint32_t, 4> ditherPatterns;
         TileCopyCache tileCopyCache;
         bool widthChanged;
