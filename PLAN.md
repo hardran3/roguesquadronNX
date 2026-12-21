@@ -123,6 +123,8 @@ Do these steps first. The goal is to make the next upstream update easy.
      - First reproduce with the current build and env `ROGUESQ_F5_STATIC_TERRAIN=1` (no rebuild). Record the fault address, deko3d log lines, and what the picture shows. Check the terrain texture assets log line (`no terrain textures for the whole-map pass`).
      - Find and fix the deko3d fault in the pass (terrain setup buffers/descriptors/shader in `recordRS64TerrainSetup`, `rs64TerrainGpu`, `RS64TerrainPS`). Time-box: if not fixed in about 3 hardware runs, keep legacy terrain and move to Stage C; return later.
      - Measure: 0x05 drops from the walk; GPU screen time grows from 5.6 ms but must stay well under 16.7 ms. Picture check: terrain look, water, fog, distance, 4:3/16:9. Then remove the extra draw distance / legacy restrictions only if they are no longer needed.
+     - Run 152 fix (done, local commits `2d80709` and `6b5593a`): the holes were non-constant integer divide/modulo in `RS64TerrainVS.hlsl` (uam emulates it in floating point; run 151 was solid black with shifts/masks). Replaced by `udiv`/`umod` and `chunkFine >> lod` in land, water, chunkLod and the map border. Run 152 normal view: intro and gameplay render correctly. `debug == 2` hooks kept. History in `TERRAIN_FIX.md` (runs 141-152).
+     - Run 153 plan: whole-map terrain perf run. RAM log on and writes to SD only after 120 s (commit `6b5593a`), so no card writes in the measured window. Env: `ROGUESQ_RDRAM_DIRTY=1 ROGUESQ_DIRTY_VERIFY=16 ROGUESQ_LOG_FRAME_PROFILE=1 ROGUESQ_LOG_FULLSYNC_PROFILE=1 ROGUESQ_LOG_WALK_PROFILE=1 ROGUESQ_F5_STATIC_TERRAIN=1 ROGUESQ_F5_STATIC_TERRAIN_CHECK=1`. Build 145 (heavy diag PGO+LTO, RAM log on, sha256 `d391b221b9dd2eac6deea4c3bf40ad5f062b42e4212a5c26f68bc8595a3d594f`, 30,952,181 bytes). Compare with run 121: `0x05` walk 4.6 ms (legacy), GPU screen 5.6 ms (legacy), display 37.3 FPS, period 26.5 ms. Run a 2+ min mission.
    - **Stage C: geometry and tile reuse (about 2-3 ms target).**
      - Tiles in fullSync (3.4 ms): cache the TMEM/tile hash by source address and dirty pages/version instead of copying and hashing TMEM again (hash is 0.6 ms, memo hits 0-24%).
      - Faces 0xB4 (2.7 ms) and 0x04 (0.65 ms): cache the expanded draw data/vertex buffer per face keyed by vertex bytes and matrix version. Measure the hit rate before keeping it. If misses are too high, consider moving the common unclipped vertex transform to the GPU (GPU has about 11 ms free).
@@ -132,7 +134,7 @@ Do these steps first. The goal is to make the next upstream update easy.
 
 ## Known issues
 
-- The whole-map terrain pass causes graphical corruption and a GPU page fault on deko3d. Switch uses legacy terrain (`legacyTerrain=true`) until the pass is fixed.
+- Whole-map terrain is fixed on Switch (run 152: intro and gameplay correct). Switch still defaults to legacy terrain (`legacyTerrain=true`) until the Stage B perf run (run 153) passes and the default is switched.
 - Attract demo transition could hit a deko3d GPU page fault. Switch now disables automatic demo interpolation; this needs a hardware check. Details are under Later item 5.
 - FRAME LIMIT (30 or 60 FPS) needs a hardware check and a frame-time comparison at both settings.
 - Quit shows an error screen and crashes in Sphaira's forwarder loader (`hbl`) instead of returning to Sphaira. Details and next steps are under Later item 4.

@@ -55,6 +55,9 @@ if [ "${RS64_HEAVY_DIAG:-0}" = 1 ]; then
 fi
 if [ "${RS64_NO_RAM_LOG:-0}" = 1 ]; then
     EXTRA_ARGS="$EXTRA_ARGS -DRS64_NO_RAM_LOG=ON"
+else
+    # Pass OFF explicitly: the CMake cache keeps an earlier ON otherwise.
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_NO_RAM_LOG=OFF"
 fi
 
 # Uses the devkitPro install in $DEVKITPRO (default /opt/devkitpro) with switch-sdl2 and deko3d
