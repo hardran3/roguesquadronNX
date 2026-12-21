@@ -2,6 +2,7 @@
 // and moves it in the load order.
 #include "game/menus/menu_config.h"
 #include "game/menus/menu_config_internal.h"
+#include "util/rdram_words.h"
 
 #include <algorithm>
 #include <atomic>
@@ -315,6 +316,7 @@ void mods_draw_desc(uint8_t* rdram, recomp_context* ctx, const std::string& text
     const size_t n = std::min<size_t>(text.size(), kDescBuf - 1);
 
     for (size_t i = 0; i <= n; ++i) rdram[(s_str - 0x80000000u + (uint32_t)i) ^ 3] = i < n ? (uint8_t)text[i] : 0;
+    rs64::mips::mark(s_str, (uint32_t)n + 1);
 
     rs64::mips::mips_call(rdram, ctx, 0x80063CFCu, {kModsDescFont, s_str, kModsDescFontSlot, (uint32_t)-0x100}, {(uint32_t)y});
 

@@ -37,7 +37,7 @@ namespace RT64 {
 #endif
 
     // Hash texel words written before this tile's own load as zero: a partial load leaves stale bytes from earlier textures in the sampled area, and they differ run to run. ROGUESQ_TEX_HASH_ALL_TMEM=1 restores upstream hashing.
-    static void copyTMEMForHash(const RDP &rdp, const LoadTile &loadTile, uint32_t tlut, uint64_t (&hashTMEM)[RDP_TMEM_WORDS]) {
+    static void copyTMEMForHash(const RDP &rdp, const LoadTile &loadTile, uint32_t tlut, uint64_t (&hashTMEM)[RDP_TMEM_WORDS], bool paletteOnly = false) {
         static const bool hashAllTMEM = rs64env::on("ROGUESQ_TEX_HASH_ALL_TMEM");
         if (hashAllTMEM) {
             memcpy(hashTMEM, rdp.TMEM, sizeof(hashTMEM));
@@ -47,13 +47,129 @@ namespace RT64 {
         const bool RGBA32 = (loadTile.siz == G_IM_SIZ_32b) && (loadTile.fmt == G_IM_FMT_RGBA);
         const uint32_t texelWords = ((tlut > 0) && !RGBA32) ? (RDP_TMEM_WORDS >> 1) : RDP_TMEM_WORDS;
         const uint32_t baseTag = rdp.tmemWordTags[loadTile.tmem & RDP_TMEM_MASK64];
+        uint32_t i = 0;
+#if defined(__ARM_NEON)
+        // Four 32-bit tags cover four 64-bit TMEM words. Duplicate each mask lane to make 64-bit masks.
+        const uint32x4_t baseVec = vdupq_n_u32(baseTag);
+        const int32x4_t zeroVec = vdupq_n_s32(0);
+        for (; i + 4 <= texelWords; i += 4) {
+            const uint32x4_t tags = vld1q_u32(&rdp.tmemWordTags[i]);
+            const uint32x4_t keep = vcgeq_s32(vreinterpretq_s32_u32(vsubq_u32(tags, baseVec)), zeroVec);
+            const uint64x2_t m0 = vreinterpretq_u64_u32(vzip1q_u32(keep, keep));
+            const uint64x2_t m1 = vreinterpretq_u64_u32(vzip2q_u32(keep, keep));
+            const uint64x2_t w0 = vld1q_u64(&rdp.TMEM[i]);
+            const uint64x2_t w1 = vld1q_u64(&rdp.TMEM[i + 2]);
+            vst1q_u64(&hashTMEM[i], vandq_u64(w0, m0));
+            vst1q_u64(&hashTMEM[i + 2], vandq_u64(w1, m1));
+        }
+#endif
         // Copy and mask in one branchless pass: words written before the tile's own load are zeroed.
-        for (uint32_t i = 0; i < texelWords; i++) {
+        for (; i < texelWords; i++) {
             const uint64_t keep = 0ULL - uint64_t(static_cast<int32_t>(rdp.tmemWordTags[i] - baseTag) >= 0);
             hashTMEM[i] = rdp.TMEM[i] & keep;
         }
         if (texelWords < RDP_TMEM_WORDS) {
-            memcpy(&hashTMEM[texelWords], &rdp.TMEM[texelWords], (RDP_TMEM_WORDS - texelWords) * sizeof(uint64_t));
+            if (paletteOnly && (loadTile.siz == G_IM_SIZ_4b)) {
+                // CI4 hashes only one 128-byte palette slot. Skip copying the rest of the upper half.
+                const uint32_t palWord = texelWords + (uint32_t(loadTile.palette) << 4);
+                if (palWord + 16 <= RDP_TMEM_WORDS) {
+                    memcpy(&hashTMEM[palWord], &rdp.TMEM[palWord], 16 * sizeof(uint64_t));
+                }
+                else {
+                    memcpy(&hashTMEM[texelWords], &rdp.TMEM[texelWords], (RDP_TMEM_WORDS - texelWords) * sizeof(uint64_t));
+                }
+            }
+            else {
+                memcpy(&hashTMEM[texelWords], &rdp.TMEM[texelWords], (RDP_TMEM_WORDS - texelWords) * sizeof(uint64_t));
+            }
+        }
+    }
+
+    // Mask-copies only the TMEM words that TMEMHasher::hash reads for this tile. The hash reads the tile's
+    // byte span (rows are inside it), the upper half for RGBA32, and the palette when TLUT is on. Other words are not read.
+    // ROGUESQ_TEX_HASH_CHECK=1 validates this against the full copy on every 64th new hash.
+    static void copyTMEMForHashRange(const RDP &rdp, const LoadTile &loadTile, uint16_t width, uint16_t height, uint32_t tlut,
+                                     uint64_t (&hashTMEM)[RDP_TMEM_WORDS], bool paletteOnly) {
+        static const bool hashAllTMEM = rs64env::on("ROGUESQ_TEX_HASH_ALL_TMEM");
+        if (hashAllTMEM) {
+            memcpy(hashTMEM, rdp.TMEM, sizeof(hashTMEM));
+            return;
+        }
+        if ((width == 0) || (height == 0)) {
+            copyTMEMForHash(rdp, loadTile, tlut, hashTMEM, paletteOnly);
+            return;
+        }
+
+        const bool RGBA32 = (loadTile.siz == G_IM_SIZ_32b) && (loadTile.fmt == G_IM_FMT_RGBA);
+        const bool usesTLUT = tlut > 0;
+        const bool halfTMEM = RGBA32 || usesTLUT;
+        const uint32_t tmemSize = halfTMEM ? (RDP_TMEM_BYTES >> 1) : RDP_TMEM_BYTES;
+        const uint32_t tmemMask = tmemSize - 1;
+        const uint32_t baseTag = rdp.tmemWordTags[loadTile.tmem & RDP_TMEM_MASK64];
+        const uint32_t drawBytesPerRow = std::max(uint32_t(width) << (RGBA32 ? G_IM_SIZ_16b : loadTile.siz) >> 1U, 1U);
+        const uint32_t drawBytesTotal = (uint32_t(loadTile.line) << 3) * uint32_t(height - 1) + drawBytesPerRow;
+        const uint32_t tmemAddress = (uint32_t(loadTile.tmem) << 3) & tmemMask;
+
+        auto fillBytes = [&](uint32_t byteStart, uint32_t byteCount, bool masked) {
+            if (byteCount == 0) {
+                return;
+            }
+
+            uint32_t w0 = byteStart >> 3;
+            uint32_t w1 = (byteStart + byteCount + 7) >> 3;
+            if (w1 > RDP_TMEM_WORDS) {
+                w1 = RDP_TMEM_WORDS;
+            }
+
+            if (masked) {
+                for (uint32_t w = w0; w < w1; w++) {
+                    const uint64_t keep = 0ULL - uint64_t(static_cast<int32_t>(rdp.tmemWordTags[w] - baseTag) >= 0);
+                    hashTMEM[w] = rdp.TMEM[w] & keep;
+                }
+            }
+            else {
+                for (uint32_t w = w0; w < w1; w++) {
+                    hashTMEM[w] = rdp.TMEM[w];
+                }
+            }
+        };
+        auto fillSpan = [&](uint32_t orAddr, bool masked) {
+            uint32_t first = drawBytesTotal;
+            if ((tmemAddress + drawBytesTotal) > tmemSize) {
+                first = tmemSize - tmemAddress;
+            }
+
+            fillBytes(orAddr + tmemAddress, first, masked);
+            if (first < drawBytesTotal) {
+                uint32_t rest = drawBytesTotal - first;
+                if (rest > tmemAddress) {
+                    rest = tmemAddress;
+                }
+
+                fillBytes(orAddr, rest, masked);
+            }
+        };
+
+        if (paletteOnly) {
+            // TLUT on, not RGBA32: tmemSize is 2048 and the texels are in the lower half.
+            fillSpan(0, true);
+            if ((loadTile.siz == G_IM_SIZ_4b) && (((RDP_TMEM_WORDS >> 1) + (uint32_t(loadTile.palette) << 4) + 16) <= RDP_TMEM_WORDS)) {
+                const uint32_t palWord = (RDP_TMEM_WORDS >> 1) + (uint32_t(loadTile.palette) << 4);
+                memcpy(&hashTMEM[palWord], &rdp.TMEM[palWord], 16 * sizeof(uint64_t));
+            }
+            else {
+                memcpy(&hashTMEM[RDP_TMEM_WORDS >> 1], &rdp.TMEM[RDP_TMEM_WORDS >> 1], (RDP_TMEM_WORDS >> 1) * sizeof(uint64_t));
+            }
+        }
+        else {
+            fillSpan(0, true);
+            if (RGBA32) {
+                fillSpan(RDP_TMEM_BYTES >> 1, true);
+                if (usesTLUT) {
+                    // Palette entries are read from the upper half at arbitrary positions.
+                    fillBytes(RDP_TMEM_BYTES >> 1, RDP_TMEM_BYTES >> 1, true);
+                }
+            }
         }
     }
 
@@ -151,7 +267,8 @@ namespace RT64 {
             t_dbgCopy0 = tex_dbg_ns();
 #endif
             uint64_t hashTMEM[RDP_TMEM_WORDS];
-            copyTMEMForHash(*state->rdp, loadTile, tlut, hashTMEM);
+            const bool paletteOnly = (tlut > 0) && !((loadTile.siz == G_IM_SIZ_32b) && (loadTile.fmt == G_IM_FMT_RGBA));
+            copyTMEMForHashRange(*state->rdp, loadTile, width, height, tlut, hashTMEM, paletteOnly);
 #if defined(__SWITCH__)
             t_dbgCopy1 = tex_dbg_ns();
 #endif
@@ -161,6 +278,25 @@ namespace RT64 {
             t_dbgHash1 = tex_dbg_ns();
             g_tex_copy_ns += t_dbgCopy1 - t_dbgCopy0;
             g_tex_hasher_ns += t_dbgHash1 - t_dbgCopy1;
+            // Validate the range copy against the old full copy on every 64th new hash (ROGUESQ_TEX_HASH_CHECK=1).
+            static const bool s_hashCheck = rs64env::on("ROGUESQ_TEX_HASH_CHECK");
+            static uint64_t s_hashCheckN = 0, s_hashCheckBad = 0;
+            if (s_hashCheck && ((++s_hashCheckN & 63) == 0)) {
+                uint64_t refTMEM[RDP_TMEM_WORDS];
+                copyTMEMForHash(*state->rdp, loadTile, tlut, refTMEM, paletteOnly);
+                const uint64_t refHash = TMEMHasher::hash(reinterpret_cast<const uint8_t *>(refTMEM), loadTile, width, height, tlut, TMEMHasher::CurrentHashVersion);
+                if (refHash != hash) {
+                    s_hashCheckBad++;
+                    if (s_hashCheckBad <= 8) {
+                        std::fprintf(stderr, "[hashcheck] MISMATCH fmt=%u siz=%u tmem=%u line=%u w=%u h=%u tlut=%u got=%016llX ref=%016llX\n",
+                            unsigned(loadTile.fmt), unsigned(loadTile.siz), unsigned(loadTile.tmem), unsigned(loadTile.line),
+                            unsigned(width), unsigned(height), unsigned(tlut), (unsigned long long)hash, (unsigned long long)refHash);
+                    }
+                }
+                if ((s_hashCheckN % 4096) == 0) {
+                    std::fprintf(stderr, "[hashcheck] checks=%llu mismatches=%llu\n", (unsigned long long)s_hashCheckN, (unsigned long long)s_hashCheckBad);
+                }
+            }
 #endif
             if (s_memo.size() < 16) {
                 s_memo.push_back({ loadTile, width, height, tlut, hash });

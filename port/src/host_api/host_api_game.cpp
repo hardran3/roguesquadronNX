@@ -566,9 +566,9 @@ void put_guest_str(uint8_t* rdram, uint32_t addr, uint32_t size, const char* s)
 
     uint32_t i = 0;
 
-    for (; s[i] && i + 1 < size; ++i) MEM_B(i, (gpr)(int32_t)addr) = (int8_t)s[i];
+    for (; s[i] && i + 1 < size; ++i) MEM_B_STORE(i, (gpr)(int32_t)addr, (int8_t)s[i]);
 
-    MEM_B(i, (gpr)(int32_t)addr) = 0;
+    MEM_B_STORE(i, (gpr)(int32_t)addr, 0);
 }
 
 std::string arg_str(uint8_t* rdram, recomp_context* ctx, int reg)
@@ -658,10 +658,10 @@ void ex_terrain_get_cell(uint8_t* rdram, recomp_context* ctx)
 
     if (r == 0 && guest_ptr(out))
     {
-        for (int i = 0; i < 25; ++i) MEM_B(i, (gpr)(int32_t)out) = h[i];
+        for (int i = 0; i < 25; ++i) MEM_B_STORE(i, (gpr)(int32_t)out, h[i]);
     }
 
-    if (r == 0 && guest_ptr(tex_out)) MEM_H(0, (gpr)(int32_t)tex_out) = (int16_t)tex;
+    if (r == 0 && guest_ptr(tex_out)) MEM_H_STORE(0, (gpr)(int32_t)tex_out, (int16_t)tex);
 
     ctx->r2 = r;
 }

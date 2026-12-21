@@ -107,32 +107,37 @@ namespace RT64 {
                             a = vorr_u8(a, vext_u8(a, a, 1));
                             return vget_lane_u8(a, 0);
                         };
-                        // Run 67: keep the OR results in vectors and reduce every 4 steps (128 bytes).
                         uint8x16_t accLo = vdupq_n_u8(0), accHi = vdupq_n_u8(0);
-                        uint32_t steps = 0;
-                        for (; i + 32 <= byteCount; i += 32) {
-                            const uint8x16_t v0 = vld1q_u8(tmemBytes + i);
-                            const uint8x16_t v1 = vld1q_u8(tmemBytes + i + 16);
+                        auto add32 = [&](const uint8_t *bytes) {
+                            const uint8x16_t v0 = vld1q_u8(bytes);
+                            const uint8x16_t v1 = vld1q_u8(bytes + 16);
                             const uint8x16_t lo0 = vandq_u8(v0, nibbleMask), hi0 = vshrq_n_u8(v0, 4);
                             const uint8x16_t lo1 = vandq_u8(v1, nibbleMask), hi1 = vshrq_n_u8(v1, 4);
-                            accLo = vorrq_u8(accLo, vorrq_u8(vqtbl1q_u8(tabLo, lo0), vqtbl1q_u8(tabLo, hi0)));
-                            accLo = vorrq_u8(accLo, vorrq_u8(vqtbl1q_u8(tabLo, lo1), vqtbl1q_u8(tabLo, hi1)));
-                            accHi = vorrq_u8(accHi, vorrq_u8(vqtbl1q_u8(tabHi, lo0), vqtbl1q_u8(tabHi, hi0)));
-                            accHi = vorrq_u8(accHi, vorrq_u8(vqtbl1q_u8(tabHi, lo1), vqtbl1q_u8(tabHi, hi1)));
-                            if (++steps == 4) {
-                                steps = 0;
-                                mask |= orReduce(accLo) | (orReduce(accHi) << 8);
-                                accLo = vdupq_n_u8(0);
-                                accHi = vdupq_n_u8(0);
-                                if (mask == 0xFFFF) {
-                                    tlutBitset[0] = UINT16_MAX;
-                                    return;
-                                }
+                            const uint8x16_t loA = vorrq_u8(vqtbl1q_u8(tabLo, lo0), vqtbl1q_u8(tabLo, hi0));
+                            const uint8x16_t loB = vorrq_u8(vqtbl1q_u8(tabLo, lo1), vqtbl1q_u8(tabLo, hi1));
+                            accLo = vorrq_u8(accLo, vorrq_u8(loA, loB));
+                            const uint8x16_t hiA = vorrq_u8(vqtbl1q_u8(tabHi, lo0), vqtbl1q_u8(tabHi, hi0));
+                            const uint8x16_t hiB = vorrq_u8(vqtbl1q_u8(tabHi, lo1), vqtbl1q_u8(tabHi, hi1));
+                            accHi = vorrq_u8(accHi, vorrq_u8(hiA, hiB));
+                        };
+                        // Unroll four steps (128 bytes) per fullness check and reduce.
+                        for (; i + 128 <= byteCount; i += 128) {
+                            add32(tmemBytes + i);
+                            add32(tmemBytes + i + 32);
+                            add32(tmemBytes + i + 64);
+                            add32(tmemBytes + i + 96);
+                            mask |= orReduce(accLo) | (orReduce(accHi) << 8);
+                            accLo = vdupq_n_u8(0);
+                            accHi = vdupq_n_u8(0);
+                            if (mask == 0xFFFF) {
+                                tlutBitset[0] = UINT16_MAX;
+                                return;
                             }
                         }
-                        if (steps != 0) {
-                            mask |= orReduce(accLo) | (orReduce(accHi) << 8);
+                        for (; i + 32 <= byteCount; i += 32) {
+                            add32(tmemBytes + i);
                         }
+                        mask |= orReduce(accLo) | (orReduce(accHi) << 8);
                         for (; i < byteCount; i++) {
                             mask |= uint32_t(nibbleTable.v[tmemBytes[i]]);
                         }

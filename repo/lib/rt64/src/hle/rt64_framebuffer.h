@@ -52,6 +52,7 @@ namespace RT64 {
         uint32_t modifiedBytes;
         uint32_t RAMBytes;
         uint64_t RAMHash;
+        bool RAMHashValid;
         // RDRAM as of the last render, so CPU changes can be counted without a GPU readback.
         std::vector<uint8_t> trackedRAM;
         std::array<uint32_t, 4> ditherPatterns;

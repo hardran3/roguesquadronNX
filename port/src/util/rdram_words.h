@@ -3,8 +3,22 @@
 #include <cstdint>
 #include <cstring>
 #include <string>
+#ifdef __SWITCH__
+#include "rdram_dirty.h"
+#endif
 
 namespace rs64::mips {
+
+// Marks a game RAM write for the Switch dirty-page map (no-op on other builds).
+inline void mark(uint32_t guest_addr, uint32_t len) {
+#ifdef __SWITCH__
+    rs64_rdram_dirty_mark_range(guest_addr, len);
+#else
+    (void)guest_addr;
+    (void)len;
+#endif
+}
+
 
 inline uint32_t rw(const uint8_t* rdram, uint32_t a) {
     uint32_t v = 0;
@@ -18,6 +32,7 @@ inline void ww(uint8_t* rdram, uint32_t a, uint32_t v) {
     for (uint32_t i = 0; i < 4; ++i) {
         rdram[(a + i - 0x80000000u) ^ 3] = (uint8_t)(v >> (24 - 8 * i));
     }
+    mark(a, 4);
 }
 
 inline float rf(const uint8_t* rdram, uint32_t a) {
@@ -37,6 +52,7 @@ inline uint8_t rb(const uint8_t* rdram, uint32_t a) {
 
 inline void wb(uint8_t* rdram, uint32_t a, uint8_t v) {
     rdram[(a - 0x80000000u) ^ 3] = v;
+    mark(a, 1);
 }
 
 inline void wh(uint8_t* rdram, uint32_t a, uint16_t v)

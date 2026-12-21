@@ -18,14 +18,17 @@ Trinalord777.
 ## Status
 
 Version 1.0.5. On a V1 Switch with Atmosphère the game boots and plays with music, sound effects and voices.
-The first mission holds the game's full 30 fps in handheld at the stock 1020 MHz CPU clock; later missions have been
-played with the CPU overclocked and not yet measured at stock.
+At 720p the first mission averages about 28 fps with the CPU overclocked to 1.7 GHz while targeting 60 fps; menus
+hold 60 fps. The 60 fps frame budget is 16.7 ms and the run took 36.0 ms per frame. At N64 resolution the first
+mission averages about 31 fps. Later missions have been played with the CPU overclocked and not yet measured at
+stock.
 
 Known issues:
 - The old NX Options menu (ImGui/OpenGL) is not built on the deko3d path. The game's GAME SETTINGS menu now has
-  DISPLAY SETTINGS, EXTRA and FLIGHT SETTINGS pages. Display settings save to `roguesq_video.json`; button
-  mapping, right stick, clock profile and texture filter still come from `nx_options.txt`.
-- 16:9 at 2X resolution with HUD to edges (FULL) is the default. Widescreen shows glitches at the edges of the
+  DISPLAY SETTINGS, EXTRA and FLIGHT SETTINGS pages. DISPLAY SETTINGS includes FRAME LIMIT (30 or 60 FPS, default
+  60). Display settings save to `roguesq_video.json`; button mapping, right stick, clock profile and texture filter
+  still come from `nx_options.txt`.
+- 16:9 at 720p resolution with HUD to edges (FULL) is the default. RESOLUTION offers N64 (native 512×448) and 720p (720 lines), with no PC 1X-4X choices. Widescreen shows glitches at the edges of the
   terrain, because the game only draws the terrain a 4:3 view can see. You can choose 4:3 in DISPLAY SETTINGS.
 - Title takeover only: launch through a game, not the Album applet.
 
@@ -43,7 +46,7 @@ included and is needed to play.
 
 The old NX Options menu is not available in this build. Change Display, Extra and Flight options from GAME SETTINGS
 in the game. The first run of this build clears old display values from `roguesq_video.json` once and starts at
-16:9, 2X and HUD to edges.
+16:9, 720p and HUD to edges.
 
 ## Reporting problems
 

@@ -1,5 +1,4 @@
 diff --git a/librecomp/include/librecomp/addresses.hpp b/librecomp/include/librecomp/addresses.hpp
-index 84fb44c..3fb539c 100644
 --- a/librecomp/include/librecomp/addresses.hpp
 +++ b/librecomp/include/librecomp/addresses.hpp
 @@ -6,6 +6,12 @@
@@ -15,7 +14,7 @@ index 84fb44c..3fb539c 100644
      // 512MB (kseg0 size); 64MB in the browser, matching RDRAM_OFFSET's mask there.
  #if defined(__EMSCRIPTEN__)
      constexpr size_t mem_size = 64ULL * 1024ULL * 1024ULL;
-@@ -14,6 +20,7 @@ namespace recomp {
+@@ -14,6 +20,7 @@
  #endif
      // 4GB (the full address space) plus a guard for an access straddling its last byte; 32-bit hosts reserve only mem_size and mask guest addresses instead (RDRAM_OFFSET).
      constexpr size_t allocation_size = sizeof(void*) == 4 ? mem_size : (size_t)(4096ULL * 1024ULL * 1024ULL + 64ULL * 1024ULL);
@@ -24,7 +23,6 @@ index 84fb44c..3fb539c 100644
      constexpr int32_t cart_handle = 0x80800000;
      constexpr int32_t drive_handle = (int32_t)(cart_handle + sizeof(OSPiHandle));
 diff --git a/librecomp/src/fault_guard.cpp b/librecomp/src/fault_guard.cpp
-index d017b12..9f60403 100644
 --- a/librecomp/src/fault_guard.cpp
 +++ b/librecomp/src/fault_guard.cpp
 @@ -1,6 +1,12 @@
@@ -42,10 +40,9 @@ index d017b12..9f60403 100644
  #include <csetjmp>
  #include <csignal>
 diff --git a/librecomp/src/files.cpp b/librecomp/src/files.cpp
-index af6f18d..d2fe729 100644
 --- a/librecomp/src/files.cpp
 +++ b/librecomp/src/files.cpp
-@@ -36,6 +36,19 @@ bool recomp::finalize_output_file_with_backup(const std::filesystem::path& filep
+@@ -36,6 +36,19 @@
      temp_path += temp_suffix;
  
      std::error_code ec;
@@ -66,10 +63,24 @@ index af6f18d..d2fe729 100644
          std::filesystem::copy_file(filepath, backup_path, std::filesystem::copy_options::overwrite_existing, ec);
          if (ec) {
 diff --git a/librecomp/src/mods.cpp b/librecomp/src/mods.cpp
-index a22dd4d..47896d3 100644
 --- a/librecomp/src/mods.cpp
 +++ b/librecomp/src/mods.cpp
-@@ -696,6 +696,12 @@ recomp::mods::GenericFunction recomp::mods::LiveRecompilerCodeHandle::get_functi
+@@ -1,3 +1,4 @@
++#include <atomic>
+ #include <cstdlib>
+ #include <span>
+ #include <fstream>
+@@ -19,6 +20,9 @@
+ 
+ // A regen-list entry that only forces a function to be regenerated (for a mod instruction patch), with no hook slot.
+ static constexpr size_t no_hook_slot = static_cast<size_t>(-1);
++
++// set_mods_off_for_run: this run enables no mod at the scan and never writes mods.json.
++static std::atomic<bool> s_mods_off_for_run{ false };
+ 
+ // An unmet dependency's shim packs the import index over the mod index, each half the pointer width (16 bits on 32-bit hosts).
+ static constexpr unsigned kShimHalfBits = sizeof(uintptr_t) * 4;
+@@ -692,6 +696,12 @@
  }
  #endif
  
@@ -82,7 +93,7 @@ index a22dd4d..47896d3 100644
  void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replacement_func) {
  #if defined(IS_WASM)
      (void)target_func;
-@@ -706,6 +712,13 @@ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replac
+@@ -702,6 +712,13 @@
      uint8_t* target_func_u8 = reinterpret_cast<uint8_t*>(target_func);
      size_t offset = 0;
  
@@ -96,7 +107,7 @@ index a22dd4d..47896d3 100644
      auto write_bytes = [&](const void* bytes, size_t count) {
          memcpy(target_func_u8 + offset, bytes, count);
          offset += count;
-@@ -713,6 +726,7 @@ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replac
+@@ -709,6 +726,7 @@
  
      uint64_t old_flags;
      unprotect(target_func_u8, &old_flags);
@@ -104,7 +115,7 @@ index a22dd4d..47896d3 100644
  
  #if defined(IS_X86_64)
      static const uint8_t movabs_rax[] = {0x48, 0xB8};
-@@ -756,14 +770,22 @@ void patch_func(recomp_func_t* target_func, recomp::mods::GenericFunction replac
+@@ -752,14 +770,22 @@
  #   error "Unsupported architecture"
  #endif
  
@@ -127,11 +138,48 @@ index a22dd4d..47896d3 100644
  }
  
  void recomp::mods::ModContext::add_opened_mod(ModManifest&& manifest, ConfigStorage&& config_storage, std::vector<size_t>&& game_indices, std::vector<ModContentTypeId>&& detected_content_types, std::vector<char>&& thumbnail) {
+@@ -964,7 +990,10 @@
+                 }
+             }
+ 
+-            save_mods_config(mods_config_path, config_enabled_mods, config_mod_order);
++            if (!s_mods_off_for_run) {
++                save_mods_config(mods_config_path, config_enabled_mods, config_mod_order);
++            }
++
+             pending_config_save = false;
+         }
+     }
+@@ -1020,6 +1049,14 @@
+     return ret;
+ }
+ 
++void recomp::mods::set_mods_off_for_run(bool off) {
++    s_mods_off_for_run = off;
++}
++
++bool recomp::mods::mods_off_for_run() {
++    return s_mods_off_for_run;
++}
++
+ void recomp::mods::ModContext::load_mods_config() {
+     std::unordered_set<std::string> config_enabled_mods;
+     std::vector<std::string> config_mod_order;
+@@ -1047,8 +1084,8 @@
+ 
+     rebuild_mod_order_lookup();
+ 
+-    // Enable mods that are specified in the configuration or mods that are considered new.
+-    for (size_t i = 0; i < opened_mods.size(); i++) {
++    // Enable mods that are specified in the configuration or mods that are considered new, unless this run has them all off.
++    for (size_t i = 0; i < opened_mods.size() && !s_mods_off_for_run; i++) {
+         const ModHandle& mod = opened_mods[i];
+         const std::string &mod_id = mod.manifest.mod_id;
+         bool is_default_enabled = !opened_mod_is_known[i] && mod.manifest.enabled_by_default;
 diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
-index c013afd..4378446 100644
 --- a/librecomp/src/recomp.cpp
 +++ b/librecomp/src/recomp.cpp
-@@ -655,8 +655,13 @@ void run_thread_function(uint8_t* rdram, uint64_t addr, uint64_t sp, uint64_t ar
+@@ -655,8 +655,13 @@
      if (!completed) {
          s_faults_caught.fetch_add(1, std::memory_order_relaxed);
          // pc_off is the offset into the faulting library, for addr2line on its unstripped build.
@@ -145,7 +193,55 @@ index c013afd..4378446 100644
          fprintf(stderr, "[recomp] fault caught: thread_entry=0x%08X sig=%d addr=0x%p pc=0x%p pc_off=0x%llX lib=%s sym=%s\n", (uint32_t)addr, fault.signo, (void*)fault.addr, (void*)fault.pc,
                  have_dl ? (unsigned long long)(fault.pc - (uintptr_t)dl.dli_fbase) : 0ull, (have_dl && dl.dli_fname) ? dl.dli_fname : "?", (have_dl && dl.dli_sname) ? dl.dli_sname : "?");
          fflush(stderr);
-@@ -1083,6 +1088,11 @@ void recomp::start(const recomp::Configuration& cfg) {
+@@ -853,9 +858,44 @@
+                 uint32_t mod_ram_used = 0;
+                 if (!game_entry.mod_game_id.empty()) {
+                     std::vector<recomp::mods::ModLoadErrorDetails> mod_load_errors;
+-                    {
+-                        std::lock_guard lock { mod_context_mutex };
+-                        mod_load_errors = mod_context->load_mods(game_entry, rdram, recomp::mod_rdram_start, mod_ram_used);
++                    std::vector<recomp::mods::ModLoadErrorDetails> disabled_errors;
++
++                    // A mod that fails to load is turned off and saved that way, so one bad mod never locks the player out of the game.
++                    while (true) {
++                        {
++                            std::lock_guard lock { mod_context_mutex };
++                            mod_load_errors = mod_context->load_mods(game_entry, rdram, recomp::mod_rdram_start, mod_ram_used);
++                        }
++
++                        bool disabled_any = false;
++
++                        for (const auto& cur_error : mod_load_errors) {
++                            if (recomp::mods::is_mod_enabled(cur_error.mod_id)) {
++                                recomp::mods::enable_mod(cur_error.mod_id, false);
++                                disabled_errors.push_back(cur_error);
++                                disabled_any = true;
++                            }
++                        }
++
++                        if (mod_load_errors.empty() || !disabled_any) {
++                            break;
++                        }
++                    }
++
++                    if (mod_load_errors.empty() && !disabled_errors.empty()) {
++                        std::ostringstream mod_error_stream;
++                        mod_error_stream << "Error loading mods:\n\n";
++                        for (const auto& cur_error : disabled_errors) {
++                            auto mod_details = recomp::mods::get_details_for_mod(cur_error.mod_id);
++                            mod_error_stream << (mod_details ? mod_details->display_name : cur_error.mod_id);
++                            mod_error_stream << ": " << recomp::mods::error_to_string(cur_error.error);
++                            if (!cur_error.error_param.empty()) {
++                                mod_error_stream << " (" << cur_error.error_param << ")";
++                            }
++                            mod_error_stream << "\n";
++                        }
++                        mod_error_stream << "\nThese mods were turned off.";
++                        ultramodern::error_handling::message_box(mod_error_stream.str().c_str());
+                     }
+ 
+                     if (!mod_load_errors.empty()) {
+@@ -1048,6 +1088,11 @@
      ultramodern::join_event_threads();
      ultramodern::join_thread_cleaner_thread();
      ultramodern::join_saving_thread();
@@ -158,10 +254,9 @@ index c013afd..4378446 100644
      // Free rdram.
      bool free_failed;
 diff --git a/thirdparty/concurrentqueue/lightweightsemaphore.h b/thirdparty/concurrentqueue/lightweightsemaphore.h
-index 41ba094..ef90c2b 100644
 --- a/thirdparty/concurrentqueue/lightweightsemaphore.h
 +++ b/thirdparty/concurrentqueue/lightweightsemaphore.h
-@@ -24,6 +24,13 @@ extern "C" {
+@@ -24,6 +24,13 @@
  }
  #elif defined(__MACH__)
  #include <mach/mach.h>
@@ -175,7 +270,7 @@ index 41ba094..ef90c2b 100644
  #elif defined(__unix__)
  #include <semaphore.h>
  
-@@ -165,6 +172,77 @@ public:
+@@ -165,6 +172,77 @@
  		}
  	}
  };
@@ -254,10 +349,9 @@ index 41ba094..ef90c2b 100644
  //---------------------------------------------------------
  // Semaphore (POSIX, Linux)
 diff --git a/ultramodern/include/ultramodern/renderer_context.hpp b/ultramodern/include/ultramodern/renderer_context.hpp
-index b93c612..278dbf1 100644
 --- a/ultramodern/include/ultramodern/renderer_context.hpp
 +++ b/ultramodern/include/ultramodern/renderer_context.hpp
-@@ -54,7 +54,7 @@ namespace ultramodern {
+@@ -54,7 +54,7 @@
              auto operator<=>(const WindowHandle&) const = default;
          };
  // TODO add a native window handle option here (Display/Window for x11 and ANativeWindow for Android) as a compile-time option.
@@ -267,10 +361,9 @@ index b93c612..278dbf1 100644
  #elif defined(__APPLE__)
          struct WindowHandle {
 diff --git a/ultramodern/include/ultramodern/ultramodern.hpp b/ultramodern/include/ultramodern/ultramodern.hpp
-index 639f5e9..a4e8f41 100644
 --- a/ultramodern/include/ultramodern/ultramodern.hpp
 +++ b/ultramodern/include/ultramodern/ultramodern.hpp
-@@ -173,6 +173,14 @@ void quit();
+@@ -173,6 +173,14 @@
  void join_event_threads();
  void join_thread_cleaner_thread();
  void join_saving_thread();
@@ -286,10 +379,9 @@ index 639f5e9..a4e8f41 100644
  void set_audio_callbacks(const audio_callbacks_t& callbacks);
  
 diff --git a/ultramodern/src/error_handling.cpp b/ultramodern/src/error_handling.cpp
-index 8ca779e..f415d72 100644
 --- a/ultramodern/src/error_handling.cpp
 +++ b/ultramodern/src/error_handling.cpp
-@@ -21,7 +21,7 @@ void ultramodern::error_handling::message_box(const char* msg) {
+@@ -21,7 +21,7 @@
  void ultramodern::error_handling::quick_exit(const char* filename, int line, const char *func, int exit_status) {
      fprintf(stderr, "Exiting with exit status '%i'. Function %s, at file %s:%i\n", exit_status, func, filename, line);
  
@@ -298,17 +390,18 @@ index 8ca779e..f415d72 100644
      std::_Exit(exit_status);
  #else
      std::quick_exit(exit_status);
-diff --git a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
-index 6ae8d46..9f79179 100644
+a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
 --- a/ultramodern/src/events.cpp
 +++ b/ultramodern/src/events.cpp
-@@ -61,9 +61,22 @@ extern "C" int rs64_gfx_parse_inflight_wait(int ms) {
+@@ -61,9 +61,24 @@ extern "C" int rs64_gfx_parse_inflight_wait(int ms) {
  
  #include "ultramodern/rsp.hpp"
  #include "ultramodern/renderer_context.hpp"
 +#ifdef __SWITCH__
 +#include <switch/types.h>
 +#include <switch/arm/counter.h>
++#include <arm_neon.h>
++#include "rdram_dirty.h"
 +#endif
  
  static ultramodern::events::callbacks_t events_callbacks{};
@@ -325,8 +418,180 @@ index 6ae8d46..9f79179 100644
  void ultramodern::events::set_callbacks(const ultramodern::events::callbacks_t& callbacks) {
      events_callbacks = callbacks;
  }
-@@ -304,6 +317,9 @@ static struct {
-     std::thread ai_thread;
+@@ -71,6 +86,10 @@ void ultramodern::events::set_callbacks(const ultramodern::events::callbacks_t&
+ struct SpTaskAction {
+     OSTask task;
+     uint8_t* snapshot = nullptr;   // RogueSquadron64Recomp: RDRAM copy taken at task start (parse input)
++#ifdef __SWITCH__
++    uint64_t dirty[RS64_RDRAM_DIRTY_WORDS] = {};   // pages written since the previous snapshot
++    bool hasDirty = false;
++#endif
+ };
+ // RogueSquadron64Recomp (2026-09-08): the RSP consumes a display list within a few ms of task start, before
+ // the game recycles its chunks; RT64's parse takes 7-100 ms (GPU sync per task) and was reading chunks the
+@@ -98,7 +117,7 @@ extern "C" void rs64_snapshot_add_range(uint32_t lo, uint32_t hi) {
+ void* rs64_alloc_write_watched(size_t size);
+ bool rs64_written_pages(const void* base, size_t size, std::vector<uint32_t>& offsets);
+ 
+-static uint8_t* take_rdram_snapshot(const uint8_t* rdram) {
++static uint8_t* take_rdram_snapshot(const uint8_t* rdram, uint64_t* dirtyOut, bool* hasDirtyOut) {
+     const auto snap0 = std::chrono::high_resolution_clock::now();
+     // RT64's F5 GBI writes scratch (vertices @0xA00000, viewport @0xA01000) ABOVE the 8 MB game RAM, and
+     // reads/writes it through state->RDRAM (= this buffer during the parse). An 8 MB buffer sends those
+@@ -119,6 +138,98 @@ static uint8_t* take_rdram_snapshot(const uint8_t* rdram) {
+     }
+     if (b) {
+         std::lock_guard lock(g_snap_ranges_mutex);
++#ifndef __SWITCH__
++        (void)dirtyOut;
++        (void)hasDirtyOut;
++#endif
++#ifdef __SWITCH__
++        // Switch: no OS write-watch. Written pages come from the store-mark map (rdram_dirty.h).
++        const auto copy = [&](uint32_t lo, uint32_t hi) {
++            if (lo >= hi) return;
++            uint8_t *dst = b + lo;
++            const uint8_t *src = rdram + lo;
++            size_t n = size_t(hi - lo);
++            size_t i = 0;
++            for (; i + 64 <= n; i += 64) {
++                const uint8x16_t a = vld1q_u8(src + i), c = vld1q_u8(src + i + 16), d = vld1q_u8(src + i + 32), e = vld1q_u8(src + i + 48);
++                vst1q_u8(dst + i, a);
++                vst1q_u8(dst + i + 16, c);
++                vst1q_u8(dst + i + 32, d);
++                vst1q_u8(dst + i + 48, e);
++            }
++            for (; i + 16 <= n; i += 16) vst1q_u8(dst + i, vld1q_u8(src + i));
++            for (; i < n; i++) dst[i] = src[i];
++        };
++        static const bool snapDirtyOn = [](){ const char* e = std::getenv("ROGUESQ_SNAP_DIRTY"); return !(e && *e && *e == '0'); }();
++        static const int verifyInterval = [](){ const char* e = std::getenv("ROGUESQ_DIRTY_VERIFY"); return (e && *e) ? std::atoi(e) : 16; }();
++        if (rs64_rdram_dirty_active()) {
++            uint64_t snapDirty[RS64_RDRAM_DIRTY_WORDS];
++            rs64_rdram_dirty_take(snapDirty);
++            if (dirtyOut) std::memcpy(dirtyOut, snapDirty, sizeof(snapDirty));
++            if (hasDirtyOut) *hasDirtyOut = true;
++            if (snapDirtyOn) {
++                // A page written since a buffer's last copy is copied again into that buffer.
++                for (uint32_t w = 0; w < RS64_RDRAM_DIRTY_WORDS; ++w) {
++                    uint64_t bits = snapDirty[w];
++                    while (bits) {
++                        const uint32_t p = (w << 6) + (uint32_t)__builtin_ctzll(bits);
++                        for (auto& s : stale) if (!s.empty()) s[p] = 1;
++                        bits &= bits - 1;
++                    }
++                }
++                for (uint32_t p = 0; p < RS64_RDRAM_DIRTY_PAGES; ++p) {
++                    if (!stale[slot][p]) continue;
++                    stale[slot][p] = 0;
++                    copy(p * kPage, (p + 1) * kPage);
++                }
++            } else {
++                copy(0, kGameRam);
++                for (auto& s : stale) if (!s.empty()) std::fill(s.begin(), s.begin() + RS64_RDRAM_DIRTY_PAGES, 0);
++            }
++            // Registered host ranges are not written through the game's stores: copy them each task.
++            for (const auto& r : g_snap_ranges) if (r.first < r.second && r.second <= kSnapSize) copy(r.first, r.second);
++            if (verifyInterval > 0) {
++                // Compare the PREVIOUS snapshot against RDRAM, but only pages that this task's dirty map
++                // does not include. Other threads (audio DMA) can write RDRAM after a snapshot is taken;
++                // those pages are in the next task's dirty map, so this check does not count them as misses.
++                static unsigned verifyCount = 0;
++                static size_t totalBadPages = 0;
++                verifyCount++;
++                const unsigned prevSlot = (slot + 2) % 3;
++                if (((verifyCount % (unsigned)verifyInterval) == 0) && bufs[prevSlot] && !stale[prevSlot].empty()) {
++                    const uint8_t* prev = bufs[prevSlot];
++                    size_t badPages = 0;
++                    uint32_t firstPage = 0;
++                    // Pages written after this take by other threads are in the live map; the next
++                    // snapshot copies them, so they are not misses.
++                    uint64_t liveDirty[RS64_RDRAM_DIRTY_WORDS];
++                    std::memset(liveDirty, 0, sizeof(liveDirty));
++                    rs64_rdram_dirty_live_or(liveDirty);
++                    for (uint32_t p = 0; p < RS64_RDRAM_DIRTY_PAGES; ++p) {
++                        if ((snapDirty[p >> 6] | liveDirty[p >> 6]) & (1ull << (p & 63))) continue;
++                        const uint32_t lo = p * kPage, hi = lo + kPage;
++                        bool registered = false;
++                        for (const auto& r : g_snap_ranges) {
++                            if (lo < r.second && hi > r.first) { registered = true; break; }
++                        }
++                        if (registered) continue;
++                        if (std::memcmp(prev + lo, rdram + lo, kPage) != 0) {
++                            if (badPages == 0) firstPage = lo;
++                            badPages++;
++                        }
++                    }
++                    totalBadPages += badPages;
++                    if (badPages != 0 || (verifyCount % (unsigned)(verifyInterval * 64)) == 0) {
++                        fprintf(stderr, "[snapdirty] check=%u bad_pages=%zu first=0x%X total_bad=%zu\n",
++                            verifyCount, badPages, firstPage, totalBadPages);
++                    }
++                }
++            }
++        } else {
++            copy(0, kGameRam);
++            for (const auto& r : g_snap_ranges) if (r.first < r.second && r.second <= kSnapSize) copy(r.first, r.second);
++        }
++#else
+ 
+         // Each buffer recopies only the pages the game wrote since that buffer's last copy, and the pages the parse wrote into it.
+         // Only the copied spans are watched (the game RAM and the registered ranges): the query walks every page it is given.
+@@ -145,7 +256,26 @@ static uint8_t* take_rdram_snapshot(const uint8_t* rdram) {
+         for (uint32_t off : written) stale[slot][off / kPage] = 1;
+ 
+         const auto copy = [&](uint32_t lo, uint32_t hi) {
+-            if (lo < hi) std::memcpy(b + lo, rdram + lo, hi - lo);
++            if (lo >= hi) return;
++#ifdef __SWITCH__
++            // The Switch does not track written pages, so each task copies the full 8 MB game RAM.
++            // A 64-byte NEON loop is faster than a plain memcpy here.
++            uint8_t *dst = b + lo;
++            const uint8_t *src = rdram + lo;
++            size_t n = size_t(hi - lo);
++            size_t i = 0;
++            for (; i + 64 <= n; i += 64) {
++                const uint8x16_t a = vld1q_u8(src + i), c = vld1q_u8(src + i + 16), d = vld1q_u8(src + i + 32), e = vld1q_u8(src + i + 48);
++                vst1q_u8(dst + i, a);
++                vst1q_u8(dst + i + 16, c);
++                vst1q_u8(dst + i + 32, d);
++                vst1q_u8(dst + i + 48, e);
++            }
++            for (; i + 16 <= n; i += 16) vst1q_u8(dst + i, vld1q_u8(src + i));
++            for (; i < n; i++) dst[i] = src[i];
++#else
++            std::memcpy(b + lo, rdram + lo, hi - lo);
++#endif
+         };
+         if (!delta) {
+             copy(0, kGameRam);
+@@ -166,6 +296,7 @@ static uint8_t* take_rdram_snapshot(const uint8_t* rdram) {
+             bool reset = true;
+             watch(b, reset);
+         }
++#endif
+     }
+     g_rs64_snap_us = (long long)std::chrono::duration_cast<std::chrono::microseconds>(
+         std::chrono::high_resolution_clock::now() - snap0).count();
+@@ -173,6 +304,13 @@ static uint8_t* take_rdram_snapshot(const uint8_t* rdram) {
+ }
+ // Read by send_dl: parse input when non-null.
+ extern "C" { uint8_t* g_rs64_parse_rdram = nullptr; }
++#ifdef __SWITCH__
++// Dirty-page bitmap of the parse input (read by RT64's framebuffer RAM check during send_dl).
++extern "C" {
++    const uint64_t* g_rs64_parse_dirty = nullptr;
++    uint64_t g_rs64_parse_dirty_seq = 0;
++}
++#endif
+ extern "C" unsigned long long rs64_cine_iter_get(void);   // host cinematic-loop iteration (matches ROGUESQ_DUMP_RDRAM_ON_CINE_ITER / PJ64 cine_frame<n> goldens)
+ extern "C" volatile int g_active_overlay;                 // 0=mission/gameplay, 1=menu, 2=cinematic, -1=none (rs64_load_overlay)
+ 
+@@ -301,8 +439,12 @@ static struct {
+     } si;
+     // The same message queue may be used for multiple events, so share a mutex for all of them
+     std::mutex message_mutex;
++    std::thread ai_thread;
      uint8_t* rdram;
      moodycamel::BlockingConcurrentQueue<Action> action_queue{};
 +    // Graphics tasks, taken before action_queue: with presents slower than a VI (GLideN64 waiting on vsync), moodycamel
@@ -335,7 +600,7 @@ index 6ae8d46..9f79179 100644
      moodycamel::BlockingConcurrentQueue<OSTask*> sp_task_queue{};
      moodycamel::ConcurrentQueue<OSThread*> deleted_threads{};
  } events_context{};
-@@ -485,11 +501,18 @@ void vi_thread_func() {
+@@ -484,11 +626,18 @@ void vi_thread_func() {
              if (std::chrono::floor<std::chrono::seconds>(next - std::chrono::high_resolution_clock::now()) > 1s) {
                  next = std::chrono::high_resolution_clock::now();
              }
@@ -354,7 +619,7 @@ index 6ae8d46..9f79179 100644
  
          // If the game hasn't started yet, set a dummy VI mode and origin.
          if (!ultramodern::is_game_started()) {
-@@ -497,13 +520,30 @@ void vi_thread_func() {
+@@ -496,13 +645,30 @@ void vi_thread_func() {
              set_dummy_vi(odd);
              odd = !odd;
          }
@@ -385,7 +650,7 @@ index 6ae8d46..9f79179 100644
  
          // DIAG-3: read first 4 bytes at VI ORIGIN to distinguish black/white/content
          // framebuffers. If fb_first == 0x00010001, the VI is pointing at a
-@@ -669,7 +709,9 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
+@@ -668,7 +834,9 @@ void task_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_r
              sp_complete();
          }
  
@@ -396,7 +661,7 @@ index 6ae8d46..9f79179 100644
              fprintf(stderr, "Failed to execute task type: %" PRIu32 "\n", task->t.type);
              ULTRAMODERN_QUICK_EXIT();
          }
-@@ -754,7 +796,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -753,7 +921,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
      while (!exited) {
          // Try to pull an action from the queue
          Action action;
@@ -405,7 +670,24 @@ index 6ae8d46..9f79179 100644
              // Determine the action type and act on it
              if (const auto* task_action = std::get_if<SpTaskAction>(&action)) {
                  // Turn on instant present if the game has been started and it hasn't been turned on yet.
-@@ -819,6 +861,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -778,9 +946,16 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+                 static const bool s_log_task = [](){ const char* e = std::getenv("ROGUESQ_LOG_GFX_TASK"); return e && *e && *e != '0'; }();
+                 static unsigned s_task_n = 0; ++s_task_n;
+                 if (s_log_task) { fprintf(stderr, "[gfx-task #%u] parse dl=0x%08X\n", s_task_n, (uint32_t)displaylist); fflush(stderr); }
++#ifdef __SWITCH__
++                g_rs64_parse_dirty = task_action->hasDirty ? task_action->dirty : nullptr;
++                if (g_rs64_parse_dirty != nullptr) g_rs64_parse_dirty_seq++;
++#endif
+                 g_rs64_parse_rdram = task_action->snapshot;
+                 renderer_context->send_dl(&task_action->task);
+                 g_rs64_parse_rdram = nullptr;
++#ifdef __SWITCH__
++                g_rs64_parse_dirty = nullptr;
++#endif
+                 // RogueSquadron64Recomp (2026-09-09): dump the EXACT snapshot the parser just walked, so
+                 // tools/validate/f5_dl_walk.py sees the parser-visible DL, not live RDRAM (which races with
+                 // post-parse chunk recycling). Anchored to the cinematic frame counter (RDRAM 0x13889C);
+@@ -818,6 +993,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                      dp_complete();
                  }
                  t_gfx_completed_early = false;
@@ -413,7 +695,7 @@ index 6ae8d46..9f79179 100644
                  { std::lock_guard<std::mutex> plock{ g_gfx_parse_mutex }; if (g_gfx_parse_inflight.load(std::memory_order_acquire) > 0) g_gfx_parse_inflight.fetch_sub(1, std::memory_order_acq_rel); }
                  g_gfx_parse_cv.notify_all();
                  if (s_log_task) { fprintf(stderr, "[gfx-task #%u] done sp+dp signaled parse=%lld us pdl=%lld us hops=%u faces=%u req=%u inflight=%d\n", s_task_n, (long long)std::chrono::duration_cast<std::chrono::microseconds>(renderer_end - renderer_start).count(), g_rs64_pdl_us, g_f5_task_hops, g_f5_task_faces, g_rs64_gfx_requests, g_gfx_parse_inflight.load(std::memory_order_acquire)); fflush(stderr); }
-@@ -831,6 +874,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
+@@ -830,6 +1006,7 @@ void gfx_thread_func(uint8_t* rdram, moodycamel::LightweightSemaphore* thread_re
                  events_context.vi.update_screen_regs = screen_update_action->regs;
                  g_screen_vsync.store(screen_update_action->vsync, std::memory_order_relaxed);
                  renderer_context->update_screen();
@@ -421,17 +703,26 @@ index 6ae8d46..9f79179 100644
                  display_refresh_rate = renderer_context->get_display_framerate();
                  resolution_scale = renderer_context->get_resolution_scale();
              }
-@@ -1046,7 +1090,8 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+@@ -1045,7 +1222,17 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
      // processDisplayLists(isHLE=true). Non-GFX tasks (audio, etc.) still go
      // to sp_task_queue → task_thread_func → rsp::run_task (LLE).
      if (task->t.type == M_GFXTASK) {
 -        events_context.action_queue.enqueue(SpTaskAction{ *task, parse_snapshot_enabled() ? take_rdram_snapshot(rdram) : nullptr });
 +        cvnx_hb_gfx_submit.fetch_add(1);
-+        events_context.gfx_task_queue.enqueue(SpTaskAction{ *task, parse_snapshot_enabled() ? take_rdram_snapshot(rdram) : nullptr });
++        SpTaskAction task_action{};
++        task_action.task = *task;
++        if (parse_snapshot_enabled()) {
++#ifdef __SWITCH__
++            task_action.snapshot = take_rdram_snapshot(rdram, task_action.dirty, &task_action.hasDirty);
++#else
++            task_action.snapshot = take_rdram_snapshot(rdram, nullptr, nullptr);
++#endif
++        }
++        events_context.gfx_task_queue.enqueue(task_action);
      }
      else {
          // Track in-flight async audio synth tasks so osAiSetNextBuffer can wait
-@@ -1054,6 +1099,7 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
+@@ -1053,6 +1240,7 @@ void ultramodern::submit_rsp_task(RDRAM_ARG PTR(OSTask) task_) {
          if (audio_async_enabled() && task->t.type == M_AUDTASK) {
              g_pending_audio_synth.fetch_add(1, std::memory_order_acq_rel);
          }
@@ -439,11 +730,52 @@ index 6ae8d46..9f79179 100644
          events_context.sp_task_queue.enqueue(task);
      }
  }
+@@ -1127,12 +1315,23 @@ void ultramodern::init_events(RDRAM_ARG ultramodern::renderer::WindowHandle wind
+     events_context.vi.states[1].mode = &dummy_mode;
+ 
+     events_context.vi.thread = std::thread{ vi_thread_func };
+-    if (ai_consumption_paced()) { static std::thread s_ai_thread{ ai_thread_func }; s_ai_thread.detach(); }
++    if (ai_consumption_paced()) {
++        events_context.ai_thread = std::thread{ ai_thread_func };
++#if !defined(__SWITCH__)
++        events_context.ai_thread.detach();
++#endif
++    }
+ }
+ 
+ void ultramodern::join_event_threads() {
+     events_context.sp.gfx_thread.join();
+     events_context.vi.thread.join();
++#if defined(__SWITCH__)
++    // Kept joinable on Switch: libnx never frees a detached thread's stack, and the homebrew loader reuses this process.
++    if (events_context.ai_thread.joinable()) {
++        events_context.ai_thread.join();
++    }
++#endif
+ 
+     // Send a null RSP task to indicate that the RSP task thread should exit.
+     events_context.sp_task_queue.enqueue(nullptr);
 diff --git a/ultramodern/src/mesgqueue.cpp b/ultramodern/src/mesgqueue.cpp
-index ff27cd1..bfd0eb9 100644
 --- a/ultramodern/src/mesgqueue.cpp
 +++ b/ultramodern/src/mesgqueue.cpp
-@@ -135,6 +135,7 @@ void dequeue_external_messages(RDRAM_ARG1) {
+@@ -9,6 +9,16 @@
+ 
+ #include "ultramodern/ultra64.h"
+ #include "ultramodern/ultramodern.hpp"
++#ifdef __SWITCH__
++#include "rdram_dirty.h"
++// Marks the queue struct and one message slot written by the runtime (Switch dirty-page map).
++#define RS64_MQ_MARK(q, slot) do { \
++    rs64_rdram_dirty_mark_range((uint32_t)(q), (uint32_t)sizeof(OSMesgQueue)); \
++    rs64_rdram_dirty_mark_range((uint32_t)(slot), 4); \
++} while (0)
++#else
++#define RS64_MQ_MARK(q, slot) ((void)0)
++#endif
+ 
+ namespace mqdiag {
+     // Per-source indices: 0=Timer,1=Sp,2=Si,3=Ai,4=Vi,5=Pi,6=Dp,7=Untagged
+@@ -135,6 +145,7 @@
  void ultramodern::wait_for_external_message(RDRAM_ARG1) {
      QueuedMessage to_send;
      external_messages.wait_dequeue(to_send);
@@ -451,7 +783,7 @@ index ff27cd1..bfd0eb9 100644
      if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
          external_messages.enqueue(to_send);
      }
-@@ -143,6 +144,7 @@ void ultramodern::wait_for_external_message(RDRAM_ARG1) {
+@@ -143,6 +154,7 @@
  void ultramodern::wait_for_external_message_timed(RDRAM_ARG u32 millis) {
      QueuedMessage to_send;
      if (external_messages.wait_dequeue_timed(to_send, std::chrono::milliseconds{millis})) {
@@ -459,8 +791,30 @@ index ff27cd1..bfd0eb9 100644
          if (!do_send(PASS_RDRAM to_send.mq, to_send.mesg, to_send.jam, false) && to_send.requeue_if_blocked) {
              external_messages.enqueue(to_send);
          }
+@@ -221,12 +233,14 @@
+         mq->first = (mq->first + mq->msgCount - 1) % mq->msgCount;
+         TO_PTR(OSMesg, mq->msg)[mq->first] = msg;
+         mq->validCount++;
++        RS64_MQ_MARK((uint32_t)mq_, (uint32_t)mq->msg + (uint32_t)mq->first * 4);
+     }
+     else {
+         // Sends insert at the tail of the message queue's buffer.
+         s32 last = (mq->first + mq->validCount) % mq->msgCount;
+         TO_PTR(OSMesg, mq->msg)[last] = msg;
+         mq->validCount++;
++        RS64_MQ_MARK((uint32_t)mq_, (uint32_t)mq->msg + (uint32_t)last * 4);
+     }
+ 
+     // If any threads were blocked on receiving from this message queue, pop the first one and schedule it.
+@@ -264,6 +278,7 @@
+     
+     mq->first = (mq->first + 1) % mq->msgCount;
+     mq->validCount--;
++    RS64_MQ_MARK((uint32_t)mq_, (uint32_t)msg_);
+ 
+     // If any threads were blocked on sending to this message queue, pop the first one and schedule it.
+     PTR(PTR(OSThread)) blocked_queue = GET_MEMBER(OSMesgQueue, mq_, blocked_on_send);
 diff --git a/ultramodern/src/threads.cpp b/ultramodern/src/threads.cpp
-index c9c5589..eaa030b 100644
 --- a/ultramodern/src/threads.cpp
 +++ b/ultramodern/src/threads.cpp
 @@ -1,7 +1,10 @@
@@ -474,7 +828,7 @@ index c9c5589..eaa030b 100644
  #if defined(__GLIBC__)
  #include <cxxabi.h>
  #endif
-@@ -173,6 +176,18 @@ void ultramodern::set_native_thread_name(const std::string& name) {
+@@ -173,11 +176,83 @@
  }
  
  void ultramodern::set_native_thread_priority(ThreadPriority pri) {}
@@ -493,10 +847,10 @@ index c9c5589..eaa030b 100644
  #elif defined(__EMSCRIPTEN__)
  // Browser workers have no settable name or priority.
  void ultramodern::set_native_thread_name(const std::string&) {}
-@@ -180,6 +195,66 @@ void ultramodern::set_native_thread_name(const std::string&) {}
- void ultramodern::set_native_thread_priority(ThreadPriority) {}
- #endif
  
+ void ultramodern::set_native_thread_priority(ThreadPriority) {}
++#endif
++
 +#if defined(__SWITCH__)
 +#include <pthread.h>
 +
@@ -555,12 +909,10 @@ index c9c5589..eaa030b 100644
 +static void track_context(UltraThreadContext*) {}
 +static void untrack_context(UltraThreadContext*) {}
 +void ultramodern::exit_thread_if_stopping() {}
-+#endif
-+
- [[noreturn]] static void end_deleted_thread(UltraThreadContext* cur_context);
+ #endif
  
- void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
-@@ -188,6 +263,7 @@ void wait_for_resumed(RDRAM_ARG UltraThreadContext* thread_context) {
+ [[noreturn]] static void end_deleted_thread(UltraThreadContext* cur_context);
+@@ -188,6 +263,7 @@
          std::abort();
      }
      thread_context->running.wait();
@@ -568,7 +920,7 @@ index c9c5589..eaa030b 100644
      // If this thread's context was replaced/deleted by another thread destroying
      // us, terminate this host thread directly. The old path called
      // osDestroyThread(NULL), which throws thread_terminated to unwind out to
-@@ -423,6 +499,7 @@ extern "C" void osCreateThread(RDRAM_ARG PTR(OSThread) t_, OSId id, PTR(thread_f
+@@ -423,6 +499,7 @@
      UltraThreadContext* context = new UltraThreadContext{};
      t->context = context;
      context->host_thread = std::thread{_thread_func, PASS_RDRAM t_, entrypoint, arg, t->context};
@@ -576,7 +928,7 @@ index c9c5589..eaa030b 100644
  
      // Wait until the thread is initialized to indicate that it's ready to be started.
      context->initialized.wait();
-@@ -527,6 +604,7 @@ void thread_cleaner_func() {
+@@ -527,6 +604,7 @@
              debug_printf("[Cleanup] Deleting thread context %p\n", to_delete);
  
              to_delete->host_thread.join();
@@ -585,10 +937,9 @@ index c9c5589..eaa030b 100644
          }
      }
 diff --git a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
-index bd7e2ca..a1520d6 100644
 --- a/ultramodern/src/timer.cpp
 +++ b/ultramodern/src/timer.cpp
-@@ -111,6 +111,7 @@ void timer_thread(RDRAM_ARG1) {
+@@ -111,6 +111,7 @@
      
      // Lambda to process a timer action to handle adding and removing timers
      auto process_timer_action = [&](const Action& action) {
@@ -596,7 +947,7 @@ index bd7e2ca..a1520d6 100644
          // Determine the action type and act on it
          if (const auto* add_action = std::get_if<AddTimerAction>(&action)) {
              active_timers.insert(add_action->timer);
-@@ -164,9 +165,21 @@ void timer_thread(RDRAM_ARG1) {
+@@ -164,8 +165,20 @@
  
  void ultramodern::init_timers(RDRAM_ARG1) {
      timer_context.thread = std::thread{ timer_thread, PASS_RDRAM1 };
@@ -604,9 +955,10 @@ index bd7e2ca..a1520d6 100644
 +    // Kept joinable: libnx never frees the stack of a detached thread (stop_timer_thread joins it).
 +#else
      timer_context.thread.detach();
+-}
 +#endif
- }
- 
++}
++
 +#if defined(__SWITCH__)
 +bool ultramodern::stop_timer_thread() {
 +    // Any action wakes the thread, which then ends in process_timer_action.
@@ -614,7 +966,6 @@ index bd7e2ca..a1520d6 100644
 +    return ultramodern::stop_thread(timer_context.thread);
 +}
 +#endif
-+
+ 
  double ultramodern::get_speed() {
      std::lock_guard<std::mutex> lock(game_clock_mutex);
-     return game_clock.rate;

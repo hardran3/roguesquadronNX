@@ -664,7 +664,7 @@ namespace RT64 {
 #ifdef __SWITCH__
         static const bool s_dbg_bind = rs64env::on("ROGUESQ_DBG_DRAWS");
 #endif
-        uint32_t bDraws = 0, bPipeSw = 0, bScisSw = 0, bRuns = 0;
+        uint32_t bDraws = 0, bPipeSw = 0, bScisSw = 0, bRuns = 0, bDepthSw = 0;
         std::unordered_set<const void*> bDistinctPipe;
         std::vector<RenderRect> bDistinctScis;
 
@@ -789,12 +789,14 @@ namespace RT64 {
         auto switchToDepthRead = [&]() {
             if (submitDepthAccess(worker, fbStorage, true, depthState)) {
                 worker->commandList->setGraphicsDescriptorSet(descRealFbSet, 3);
+                ++bDepthSw;
             }
         };
 
         auto switchToDepthWrite = [&]() {
             if (submitDepthAccess(worker, fbStorage, false, depthState)) {
                 worker->commandList->setGraphicsDescriptorSet(descDummyFbSet, 3);
+                ++bDepthSw;
             }
         };
 
@@ -812,18 +814,21 @@ namespace RT64 {
         }
         
         ElapsedTimer batchTimer; // ROGUESQ_LOG_BATCH: submitRasterScene recording time
+        const int testMode = rs64TestMode; // ROGUESQ_TEST_AB: -1 off, else mode 0..5
+        uint32_t testTriCount = 0;
 #ifdef __SWITCH__
         static const bool s_dbg_draws = rs64env::on("ROGUESQ_DBG_DRAWS");
         if (s_dbg_draws) {
             static std::atomic<uint32_t> dbgSceneCount{0};
             const uint32_t scn = dbgSceneCount.fetch_add(1, std::memory_order_relaxed);
-            if (scn < 600) {
+            if ((scn < 10) || ((scn % 120) == 0)) {
                 const RenderTarget *dbgColor = fbStorage->colorTarget;
                 const RenderTarget *dbgDepth = fbStorage->depthTarget;
-                std::fprintf(stderr, "[draw-dbg] scene #%u draws=%zu color=%p %ux%u fmt=%d depth=%p vp=%.0f,%.0f %.0fx%.0f\n",
+                std::fprintf(stderr, "[draw-dbg] scene #%u draws=%zu color=%p %ux%u fmt=%d depth=%p %ux%u vp=%.0f,%.0f %.0fx%.0f\n",
                     scn, rasterScene.instanceIndices.size(), (const void *)dbgColor,
                     dbgColor ? dbgColor->width : 0u, dbgColor ? dbgColor->height : 0u,
                     dbgColor ? int(dbgColor->format) : -1, (const void *)dbgDepth,
+                    dbgDepth ? dbgDepth->width : 0u, dbgDepth ? dbgDepth->height : 0u,
                     framebuffer.viewport.x, framebuffer.viewport.y, framebuffer.viewport.width, framebuffer.viewport.height);
                 std::fflush(stderr);
             }
@@ -904,6 +909,19 @@ namespace RT64 {
                     break;
                 }
 
+                // ROGUESQ_TEST_AB: Switch A/B modes for the 3D triangle pass (see rs64TimingBegin in the RS64 file).
+                const bool testTri = (drawCall.type == InstanceDrawCall::Type::IndexedTriangles) || (drawCall.type == InstanceDrawCall::Type::RawTriangles);
+                if (testTri && (testMode == 2)) {
+                    break;
+                }
+                if (testTri && ((testMode == 4) || (testMode == 5))) {
+                    const uint32_t testLimit = (testMode == 4) ? 16u : 64u;
+                    if (testTriCount >= testLimit) {
+                        break;
+                    }
+                    ++testTriCount;
+                }
+
                 const bool typeDifferent = (drawCall.type != previousCallType);
                 const bool testZDifferent = (drawCall.type == InstanceDrawCall::Type::IndexedTriangles) && (drawCall.triangles.vertexTestZ != previousVertexTestZ);
                 if (typeDifferent || testZDifferent) {
@@ -972,9 +990,13 @@ namespace RT64 {
                     switchToDepthWrite();
                 }
 
-                if (previousScissor != triangles.scissor) {
-                    worker->commandList->setScissors(triangles.scissor);
-                    previousScissor = triangles.scissor;
+                RenderRect drawScissor = triangles.scissor;
+                if ((testMode == 3) && testTri) {
+                    drawScissor = RenderRect(0, 0, 8, 8);
+                }
+                if (previousScissor != drawScissor) {
+                    worker->commandList->setScissors(drawScissor);
+                    previousScissor = drawScissor;
                     if (s_log_batch) ++bScisSw;
                 }
 
@@ -1011,7 +1033,7 @@ namespace RT64 {
                     drawCall.type == InstanceDrawCall::Type::RegularRect;
                 size_t runEnd = sceneIdx;
                 uint32_t runFaces = triangles.faceCount;
-                if (!s_no_coalesce && !textureSlots && coalescable && !triangles.postBlendDitherNoise) {
+                if (!s_no_coalesce && !textureSlots && coalescable && !triangles.postBlendDitherNoise && ((testMode != 3) || !testTri)) {
                     uint32_t nextIndex = triangles.indexStart + triangles.faceCount * 3;
                     uint32_t block = (sceneIdx + 1 >= rasterScene.instanceIndices.size()) ? 0u : 0xFFu;
                     for (size_t j = sceneIdx + 1; j < rasterScene.instanceIndices.size(); ++j) {
@@ -1195,9 +1217,9 @@ namespace RT64 {
                 const int dPipe = (int)bDistinctPipe.size();
                 const int dScis = (int)bDistinctScis.size();
                 std::fprintf(stderr,
-                    "[batch] draws=%u runsEmitted=%u recUs=%lld pipeSw=%u distinctPipe=%d savablePipe=%d scisSw=%u distinctScis=%d savableScis=%d riCollisions=%llu\n",
+                    "[batch] draws=%u runsEmitted=%u recUs=%lld pipeSw=%u distinctPipe=%d savablePipe=%d scisSw=%u distinctScis=%d savableScis=%d depthSw=%u riCollisions=%llu\n",
                     bDraws, bRuns, (long long)batchTimer.elapsedMicroseconds(), bPipeSw, dPipe, (int)bPipeSw - dPipe,
-                    bScisSw, dScis, (int)bScisSw - dScis,
+                    bScisSw, dScis, (int)bScisSw - dScis, bDepthSw,
                     (unsigned long long)s_ri_collisions.load(std::memory_order_relaxed));
             }
         }
@@ -2095,7 +2117,9 @@ namespace RT64 {
                 submitRasterScene(worker, framebuffer, targetDrawCall.fbStorage, rasterScene, depthState);
                 if (targetDrawCall.rs64LightsAfterScene == static_cast<int32_t>(pair.first)) {
                     if (framebuffer.rs64.msaa && (framebuffer.rs64.shadowsOn || framebuffer.rs64.fogOn || framebuffer.rs64.lightsOn)) {
+                        rs64TimingMark(worker, RS64TimeMSAA);
                         recordRS64MSAAResolve(worker, framebuffer, framebuffer.rs64.shadowsOn && framebuffer.rs64.shadowsSoft, depthState);
+                        rs64TimingMark(worker, RS64TimeMSAA);
                     }
 
                     if (framebuffer.rs64.shadowsOn && rs64Shadow.ready) {
@@ -2120,7 +2144,9 @@ namespace RT64 {
                 }
 
                 if (framebuffer.rs64.mirrorOn && framebuffer.rs64.shadowsOn && rs64Shadow.ready && (targetDrawCall.rs64MirrorAfterScene == static_cast<int32_t>(pair.first))) {
+                    rs64TimingMark(worker, RS64TimeMirror);
                     recordRS64Mirror(worker, framebuffer, depthState);
+                    rs64TimingMark(worker, RS64TimeMirror);
                 }
             }
         }

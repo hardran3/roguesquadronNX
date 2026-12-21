@@ -134,7 +134,14 @@ bool g_demo_interp = false;
 void apply_demo_interp(UC& uc, bool demo, ApplyResult& r)
 {
 
+#ifdef __SWITCH__
+    // Auto interpolation changes RT64's target rate at the menu-to-demo handoff and faults the deko3d GPU queue (run 80).
+    // Keep attract demos at the game's own rate on Switch.
+    (void)demo;
+    const bool want = false;
+#else
     const bool want = demo && g_desired.refreshRate == UC::RefreshRate::Original;
+#endif
     const UC::RefreshRate rate = want ? interp_rate() : g_desired.refreshRate;
 
     if (want != g_demo_interp || uc.refreshRate != rate)
@@ -314,7 +321,11 @@ int count_of(const UC& uc, Display d)
 {
 
     switch (d) {
+#ifdef __SWITCH__
+        case Display::Resolution:    return 2;
+#else
         case Display::Resolution:    return 5;
+#endif
         case Display::AntiAliasing:  return kAaPresetCount;
         case Display::UpscaleFilter: return 3;
         case Display::GraphicsApi:   return kApiCount;
@@ -705,17 +716,33 @@ static void single_aa(UC& uc)
 int resolution_choice(const UC& uc)
 {
 
+#ifdef __SWITCH__
+    // N64 = native 1X; 720p = 720 / 448 lines. Switch shows no PC choices.
+    if (uc.resolution == UC::Resolution::Original) return 0;
+    if (uc.resolution == UC::Resolution::Manual && std::fabs(uc.resolutionMultiplier - kSwitch720pMultiplier) < 0.001) return 1;
+
+    return -1;
+#else
     if (uc.resolution == UC::Resolution::WindowIntegerScale) return 0;
     if (uc.resolution == UC::Resolution::Original) return 1;
 
     const double m = uc.resolutionMultiplier;
 
     return (m == 2.0 || m == 3.0 || m == 4.0) ? (int)m : -1;
+#endif
 }
 
 void apply_resolution_choice(UC& uc, int choice)
 {
 
+#ifdef __SWITCH__
+    if (choice <= 0) {
+        uc.resolution = UC::Resolution::Original;
+    } else {
+        uc.resolution = UC::Resolution::Manual;
+        uc.resolutionMultiplier = kSwitch720pMultiplier;
+    }
+#else
     if (choice <= 0) {
         uc.resolution = UC::Resolution::WindowIntegerScale;
     } else if (choice == 1) {
@@ -724,6 +751,7 @@ void apply_resolution_choice(UC& uc, int choice)
         uc.resolution = UC::Resolution::Manual;
         uc.resolutionMultiplier = (double)std::min(choice, 4);
     }
+#endif
 }
 
 int upscale_choice(const UC& uc)
@@ -772,7 +800,11 @@ std::string display_label(Display d, int choice)
     if (choice < 0) return "CUSTOM";
 
     switch (d) {
+#ifdef __SWITCH__
+        case Display::Resolution:    return choice == 1 ? "720p" : "N64";
+#else
         case Display::Resolution:    return kResolutionNames[std::min(choice, 4)];
+#endif
         case Display::AntiAliasing:  return kAaPresets[std::min(choice, kAaPresetCount - 1)].name;
         case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 2)];
         case Display::TextureFilter: return kTextureNames[choice ? 1 : 0];
@@ -804,6 +836,55 @@ bool frame_interpolation_on()
 
     return g_desired.refreshRate != UC::RefreshRate::Original;
 }
+
+#ifdef __SWITCH__
+// Switch FRAME LIMIT: 30 or 60 frames a second, 60 by default and never higher.
+int frame_limit()
+{
+
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+
+    return g_desired.refreshRateTarget <= 30 ? 30 : 60;
+}
+
+void step_frame_limit()
+{
+
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+
+    g_desired.refreshRateTarget = g_desired.refreshRateTarget <= 30 ? 60 : 30;
+    g_desired.refreshRate = UC::RefreshRate::Original;
+    g_target_display.store(false, std::memory_order_relaxed);
+    g_pending = true;
+}
+
+void clamp_switch_frame_limit(UC& uc)
+{
+
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+
+    g_target_display.store(false, std::memory_order_relaxed);
+    uc.refreshRate = UC::RefreshRate::Original;
+    uc.refreshRateTarget = uc.refreshRateTarget <= 30 ? 30 : 60;
+}
+
+void normalize_switch_resolution(UC& uc)
+{
+
+    if (uc.resolution == UC::Resolution::Manual) {
+        // Old 1X becomes N64; old 2X/3X/4X (and other high multipliers) become 720p.
+        if (uc.resolutionMultiplier < 1.3) {
+            uc.resolution = UC::Resolution::Original;
+        } else {
+            uc.resolutionMultiplier = kSwitch720pMultiplier;
+        }
+    } else if (uc.resolution != UC::Resolution::Original) {
+        // AUTO and unknown modes become 720p, the Switch high option.
+        uc.resolution = UC::Resolution::Manual;
+        uc.resolutionMultiplier = kSwitch720pMultiplier;
+    }
+}
+#endif
 
 RestartSettings restart_snapshot(const UC& uc)
 {
@@ -1169,6 +1250,12 @@ void apply_friendly(UC& uc, const json& j)
 
     single_aa(uc);
     uc.validate();
+#ifdef __SWITCH__
+    // Switch offers 30 or 60 frames a second only: saved higher values and "display" become 60.
+    clamp_switch_frame_limit(uc);
+    // Switch RESOLUTION offers N64 and 720p only: old 1X-4X values become one of them.
+    normalize_switch_resolution(uc);
+#endif
 }
 
 json to_friendly(const UC& uc)

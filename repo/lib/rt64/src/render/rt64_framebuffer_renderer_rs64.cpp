@@ -39,11 +39,16 @@
 
 #include "rt64_descriptor_sets.h"
 #include "rt64_render_worker.h"
+#ifdef __SWITCH__
+#include "contrib/plume/plume_deko3d.h"
+#endif
 
 static_assert(sizeof(interop::RS64CutoutDraw) == sizeof(rs64lights::CutoutEntry), "cutout table layout");
 
 // RS64 whole-map terrain pass: cells per chunk edge (one instance, one LOD and one frustum test per chunk).
 static constexpr uint32_t RS64TerrainChunkCells = 8;
+// The skirt draw's per-block cell words sit at this index in gChunks (RS64TerrainVS kCellWordsBase), after the worst-case chunk lists.
+static constexpr uint32_t RS64TerrainCellWordsBase = 8192;
 
 namespace RT64 {
     static rs64lights::Mat4 rs64ToMat4(const interop::float4x4 &m) {
@@ -567,6 +572,9 @@ namespace RT64 {
         const uint32_t v = drawData.faceIndices[call.meshDesc.faceIndicesStart];
         rs64TerrainMap = tp.map;
         rs64TerrainFrame = tp;
+        rs64TerrainWorldCount = drawData.worldTransforms.size();
+        rs64TerrainViewProjCount = drawData.modViewProjTransforms.size() == drawData.viewProjTransforms.size() ? drawData.modViewProjTransforms.size() : drawData.viewProjTransforms.size();
+        rs64TerrainFogCount = drawData.rspFog.size();
         rs64TerrainCB.worldIndex = drawData.worldIndices[v];
         rs64TerrainCB.viewProjIndex = drawData.viewProjIndices[v];
 
@@ -2044,6 +2052,30 @@ namespace RT64 {
 
         rs64lights::terrainWaterLayers(cellLayers, m.waterKind, int32_t(m.width), int32_t(m.height));
 
+        // Skirt draw cell words: each block of the water grid (map plus margin), each of its chunkCells x chunkCells cells' cellLayers word in the
+        // shader's quad order (quadInBlock: x = quad % chunkCells, y = quad / chunkCells), clamped onto the map like the shader's cell. The water
+        // branch's own cellLayers read faulted the GPU on Switch (runs 126-130), so the shader reads the word from gChunks instead.
+        {
+            const uint32_t wordsX = (m.width + 2 * rs64lights::TerrainWaterMargin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells;
+            const uint32_t wordsZ = (m.height + 2 * rs64lights::TerrainWaterMargin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells;
+            const uint32_t perBlock = RS64TerrainChunkCells * RS64TerrainChunkCells;
+            rs64TerrainGpu.cellWords.assign(size_t(wordsX) * wordsZ * perBlock, 0);
+            for (uint32_t bz = 0; bz < wordsZ; ++bz) {
+                for (uint32_t bx = 0; bx < wordsX; ++bx) {
+                    uint32_t *words = &rs64TerrainGpu.cellWords[(size_t(bz) * wordsX + bx) * perBlock];
+                    for (uint32_t q = 0; q < perBlock; ++q) {
+                        const int32_t col = int32_t(bx * RS64TerrainChunkCells + q % RS64TerrainChunkCells) - int32_t(rs64lights::TerrainWaterMargin);
+                        const int32_t row = int32_t(bz * RS64TerrainChunkCells + q / RS64TerrainChunkCells) - int32_t(rs64lights::TerrainWaterMargin);
+                        const uint32_t cx = uint32_t(std::clamp(col, 0, int32_t(m.width) - 1));
+                        const uint32_t cy = uint32_t(std::clamp(row, 0, int32_t(m.height) - 1));
+                        words[q] = cellLayers[size_t(cy) * m.width + cx];
+                    }
+                }
+            }
+
+            rs64TerrainGpu.chunksWordsPending = true;
+        }
+
         if (texels.empty()) {
             texels.assign(4096, 0xFFFFFFFFu);
         }
@@ -2093,9 +2125,15 @@ namespace RT64 {
         g.set->setBuffer(g.set->gCellLayers, g.cellLayers.get(), g.cellLayersBytes, RenderBufferStructuredView(sizeof(uint32_t)));
         g.set->setBuffer(g.set->gTexels, g.texels.get(), g.texelsBytes, RenderBufferStructuredView(sizeof(uint32_t)));
         g.version = m.version;
+        std::fprintf(stderr, "[static-terrain] gpu buffers: staging=0x%llx heights=0x%llx colors=0x%llx cellLayers=0x%llx texels=0x%llx\n",
+            (unsigned long long)g.staging->getDeviceAddress(), (unsigned long long)g.heights->getDeviceAddress(),
+            (unsigned long long)g.colors->getDeviceAddress(), (unsigned long long)g.cellLayers->getDeviceAddress(),
+            (unsigned long long)g.texels->getDeviceAddress());
         const size_t waterCells = std::count(m.waterKind.begin(), m.waterKind.end(), uint8_t(1)), shoreCells = std::count(m.waterKind.begin(), m.waterKind.end(), uint8_t(2));
         std::fprintf(stderr, "[static-terrain] gpu map %ux%u level %u version %llu: %u texture layers (%zu animated), %zu water and %zu shore cells\n", m.width, m.height,
             m.level, (unsigned long long)m.version, g.layers, g.anims.size(), waterCells, shoreCells);
+        std::fprintf(stderr, "[static-terrain] buffers: heights=%llu colors=%llu cellLayers=%llu texels=%llu chunksCapacity=%u chunksWorstCase=%u\n",
+            (unsigned long long)g.heightsBytes, (unsigned long long)g.colorsBytes, (unsigned long long)g.cellLayersBytes, (unsigned long long)g.texelsBytes, g.chunksCapacity, chunksX * chunksZ * 2 + ((m.width + 2 * rs64lights::TerrainWaterMargin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells) * ((m.height + 2 * rs64lights::TerrainWaterMargin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells));
     }
 
     // Per frame: the map's lighting inputs and this frame's water surface (wave tiles, water level), as float4s for RS64TerrainVS gFrame.
@@ -2273,16 +2311,48 @@ namespace RT64 {
 
         g.waterCount = uint32_t(packed.size()) - g.waterBase;
 
-        // Sized for the most any frame can list, so the buffer is not replaced while earlier frames still read it.
+        // Sized for the most any frame can list, so the buffer is not replaced while earlier frames still read it. The skirt draw's block cell
+        // words live after the lists at RS64TerrainCellWordsBase and are written only when the map or the buffer changes.
         const uint32_t chunksWorstCase = chunkCount * 2 + blocksX * blocksZ;
-        if ((g.chunks == nullptr) || (g.chunksCapacity < chunksWorstCase)) {
-            g.chunksCapacity = chunksWorstCase;
-            g.chunks = worker->device->createBuffer(RenderBufferDesc::UploadBuffer(g.chunksCapacity * sizeof(uint32_t), RenderBufferFlag::STORAGE));
+        static bool s_wordsWarned = false;
+        if ((chunksWorstCase > RS64TerrainCellWordsBase) && !s_wordsWarned) {
+            s_wordsWarned = true;
+            std::fprintf(stderr, "[terrain-words] chunk lists (%u) reach the skirt cell words base (%u)\n", chunksWorstCase, RS64TerrainCellWordsBase);
         }
 
-        memcpy(g.chunks->map(), packed.data(), packed.size() * sizeof(uint32_t));
+        const uint32_t chunksCapacity = std::max(chunksWorstCase, RS64TerrainCellWordsBase + uint32_t(g.cellWords.size()));
+        if ((g.chunks == nullptr) || (g.chunksCapacity < chunksCapacity)) {
+            g.chunksCapacity = chunksCapacity;
+            g.chunks = worker->device->createBuffer(RenderBufferDesc::UploadBuffer(g.chunksCapacity * sizeof(uint32_t), RenderBufferFlag::STORAGE));
+            g.chunksWordsPending = true;
+        }
+
+        uint32_t *chunksDst = reinterpret_cast<uint32_t *>(g.chunks->map());
+        memcpy(chunksDst, packed.data(), packed.size() * sizeof(uint32_t));
+        if (g.chunksWordsPending && !g.cellWords.empty()) {
+            g.chunksWordsPending = false;
+            memcpy(chunksDst + RS64TerrainCellWordsBase, g.cellWords.data(), g.cellWords.size() * sizeof(uint32_t));
+        }
+
         g.chunks->unmap();
         g.set->setBuffer(g.set->gChunks, g.chunks.get(), g.chunksCapacity * sizeof(uint32_t), RenderBufferStructuredView(sizeof(uint32_t)));
+
+        // ROGUESQ_TERRAIN_LOG: the per-frame buffer addresses and the first entries of the packed chunk list (first frames only).
+        static const bool s_flog = rs64env::on("ROGUESQ_TERRAIN_LOG");
+        static uint32_t s_frameLogs = 0;
+        if (s_flog && (s_frameLogs < 8)) {
+            const uint32_t n = s_frameLogs++;
+            std::fprintf(stderr, "[terrain-frame] #%u frame=0x%llx(%u float4s) chunks=0x%llx(%u uints, %zu used) lodBase=%u,%u,%u,%u lodCount=%u,%u,%u,%u,%u,%u waterBase=%u waterCount=%u chunksX=%u chunkCells=%u waterMargin=%d sub=%u\n",
+                n, (unsigned long long)g.frame->getDeviceAddress(), uint32_t(g.frameFloat4s),
+                (unsigned long long)g.chunks->getDeviceAddress(), g.chunksCapacity, packed.size(),
+                g.lodBase[0], g.lodBase[1], g.lodBase[2], g.lodBase[3], g.lodCount[0], g.lodCount[1], g.lodCount[2], g.lodCount[3], g.lodCount[4], g.lodCount[5],
+                g.waterBase, g.waterCount, chunksX, RS64TerrainChunkCells, margin, sub);
+            std::fprintf(stderr, "[terrain-chunks] #%u:", n);
+            for (size_t k = 0; (k < packed.size()) && (k < 32); ++k) {
+                std::fprintf(stderr, " %u", packed[k]);
+            }
+            std::fprintf(stderr, "\n");
+        }
     }
 
     // The visible chunks, one instanced draw per LOD (chunkCells * 4 * sub >> lod quads per chunk edge), at the anchor call's place in the scene
@@ -2307,6 +2377,47 @@ namespace RT64 {
         if (!rs64TerrainMap || (g.version != rs64TerrainMap->version) || (g.set == nullptr) || (g.chunks == nullptr) || anchor.triangles.scissor.isEmpty()) {
             return;
         }
+
+        // ROGUESQ_TERRAIN_LOG: one line per terrain draw (for crash runs with normal logging).
+        static const bool s_log = rs64env::on("ROGUESQ_TERRAIN_LOG");
+        static uint32_t s_logCount = 0;
+        if (s_log) {
+            std::fprintf(stderr, "[terrain-draw] #%u anchorWorld=%u anchorViewProj=%u anchorFog=%u origin=%d,%d offset=%.0f,%.0f worldBuf=%zu viewProjBuf=%zu fogBuf=%zu layers=%u frameFloat4s=%u sub=%u lod=%u,%u,%u,%u,%u,%u waterBase=%u waterCount=%u\n",
+                s_logCount++, rs64TerrainCB.worldIndex, rs64TerrainCB.viewProjIndex, rs64TerrainCB.fogIndex, rs64TerrainCB.originX, rs64TerrainCB.originZ,
+                rs64TerrainCB.offsetX, rs64TerrainCB.offsetZ, rs64TerrainWorldCount, rs64TerrainViewProjCount, rs64TerrainFogCount, g.layers, uint32_t(g.frameFloat4s),
+                rs64TerrainCB.sub, g.lodCount[0], g.lodCount[1], g.lodCount[2], g.lodCount[3], g.lodCount[4], g.lodCount[5], g.waterBase, g.waterCount);
+            std::fprintf(stderr, "[terrain-draw2] #%u map=%ux%u heightScale=%.3f chunkCells=%u chunksX=%u water=%u waterMargin=%u fogClip=%u chunksGpu=0x%llx frameGpu=0x%llx chunksCapacity=%u\n",
+                s_logCount - 1, rs64TerrainCB.mapWidth, rs64TerrainCB.mapHeight, rs64TerrainCB.heightScale, rs64TerrainCB.chunkCells, rs64TerrainCB.chunksX,
+                rs64TerrainCB.water, rs64TerrainCB.waterMargin, rs64TerrainCB.fogClip,
+                (unsigned long long)(g.chunks ? g.chunks->getDeviceAddress() : 0ull), (unsigned long long)(g.frame ? g.frame->getDeviceAddress() : 0ull), g.chunksCapacity);
+        }
+
+        // ROGUESQ_TERRAIN_SKIP / _SKIP_LAND / _SKIP_WATER: crash isolation for the terrain pass.
+        static const bool s_skip = rs64env::on("ROGUESQ_TERRAIN_SKIP");
+        static const bool s_skipLand = rs64env::on("ROGUESQ_TERRAIN_SKIP_LAND");
+        static const bool s_skipWater = rs64env::on("ROGUESQ_TERRAIN_SKIP_WATER");
+        if (s_skip) {
+            static bool s_skipLogged = false;
+            if (!s_skipLogged) {
+                s_skipLogged = true;
+                std::fprintf(stderr, "[terrain-skip] ROGUESQ_TERRAIN_SKIP=1: no terrain draw\n");
+            }
+            return;
+        }
+#ifdef __SWITCH__
+        // ROGUESQ_TERRAIN_LOG: the descriptor set's buffers as the GPU sees them (0 worldTransforms, 1 viewProj, 2 viewports, 3 fog,
+        // 4 heights, 5 colors, 6 cellLayers, 7 texels, 8 frame, 9 chunks).
+        static uint32_t s_setDumps = 0;
+        if (s_log && (s_setDumps < 12)) {
+            const uint32_t n = s_setDumps++;
+            const plume::Deko3DDescriptorSet *ds = static_cast<const plume::Deko3DDescriptorSet *>(g.set->get());
+            std::fprintf(stderr, "[terrain-set] #%u:", n);
+            for (size_t k = 0; (k < ds->buffers.size()) && (k < 12); ++k) {
+                std::fprintf(stderr, " %zu=0x%llx+%u", k, (unsigned long long)ds->buffers[k].addr, ds->buffers[k].size);
+            }
+            std::fprintf(stderr, "\n");
+        }
+#endif
 
         interop::RS64TerrainCB cb = rs64TerrainCB;
         cb.screenScale = anchor.triangles.screenScale;
@@ -2340,6 +2451,13 @@ namespace RT64 {
 
             cb.lod = l;
             cb.chunkListBase = g.lodBase[l];
+            if (s_log) {
+                std::fprintf(stderr, "[terrain-sub] #%u land lod=%u chunkListBase=%u instances=%u verts=%u quads=%u\n",
+                    s_logCount - 1, l, cb.chunkListBase, g.lodCount[l], quads * quads * 6, quads);
+            }
+            if (s_skipLand) {
+                continue;
+            }
             worker->commandList->setGraphicsPushConstants(0, &cb);
             worker->commandList->drawInstanced(quads * quads * 6, g.lodCount[l], 0, 0);
         }
@@ -2348,6 +2466,13 @@ namespace RT64 {
         cb.water = 1;
         cb.waterMargin = uint32_t(rs64lights::TerrainWaterMargin);
         cb.chunkListBase = g.waterBase;
+        if (s_log) {
+            std::fprintf(stderr, "[terrain-sub] #%u water chunkListBase=%u instances=%u verts=%u waterMargin=%u\n",
+                s_logCount - 1, cb.chunkListBase, g.waterCount, RS64TerrainChunkCells * RS64TerrainChunkCells * 6, uint32_t(rs64lights::TerrainWaterMargin));
+        }
+        if (s_skipWater) {
+            return;
+        }
         worker->commandList->setPipeline((packs ? shaderLibrary->rs64TerrainWaterPacks : shaderLibrary->rs64TerrainWater).pipeline.get());
         worker->commandList->setGraphicsPushConstants(0, &cb);
         worker->commandList->drawInstanced(RS64TerrainChunkCells * RS64TerrainChunkCells * 6, g.waterCount, 0, 0);
@@ -2687,6 +2812,20 @@ namespace RT64 {
         rs64TimingMarks = 0;
         rs64TimingOpenCount = 0;
         rs64TimingPairs = 0;
+        rs64TestMode = -1;
+#ifdef __SWITCH__
+        // ROGUESQ_TEST_AB=1: cycle six 120-workload modes (~4 s each) in one mission run.
+        // 0 normal, 1 normal with tiled cache off, 2 skip 3D triangles, 3 tiny 8x8 scissor, 4 draw limit 16, 5 draw limit 64.
+        static const bool s_testAb = rs64env::on("ROGUESQ_TEST_AB");
+        if (s_testAb) {
+            static uint32_t s_abFrames = 0;
+            const uint32_t abFrame = s_abFrames++;
+            rs64TestMode = int((abFrame / 120u) % 6u);
+            // The command list begin() already read tiledCache for this frame, so set it for the next frame.
+            const int nextMode = int(((abFrame + 1u) / 120u) % 6u);
+            plume::g_deko3dOptions.tiledCache = (nextMode != 1);
+        }
+#endif
         for (uint32_t &c : rs64FrameCounts) {
             c = 0;
         }
@@ -2764,6 +2903,9 @@ namespace RT64 {
                 rs64TimingSum[RS64TimeScene] / n, rs64TimingSum[RS64TimeTris] / n, rs64TimingSum[RS64TimeRects] / n,
                 rs64TimingSum[RS64TimeOther] / n, rs64TimingSum[RS64TimeEmissive] / n, rs64TimingSum[RS64TimeTerrain] / n,
                 shadows / n, rs64TimingSum[RS64TimeFog] / n, rs64TimingSum[RS64TimeLights] / n);
+            std::fprintf(stderr, "[rt-fine] avg ms/workload over %u: shadowTrace=%.2f shadowTemporal=%.2f shadowBlur=%.2f mirror=%.2f msaa=%.2f\n", rs64TimingFrames,
+                rs64TimingSum[RS64TimeTrace] / n, rs64TimingSum[RS64TimeTemporal] / n, rs64TimingSum[RS64TimeBlur] / n,
+                rs64TimingSum[RS64TimeMirror] / n, rs64TimingSum[RS64TimeMSAA] / n);
             std::fprintf(stderr, "[rt-counts] avg per workload over %u: tris=%.1f rects=%.1f other=%.1f emissive=%.1f trisFaces=%.0f rectFaces=%.0f trisVerts=%.0f rectVerts=%.0f\n", rs64TimingFrames,
                 rs64TimingCountSum[0] / n, rs64TimingCountSum[1] / n, rs64TimingCountSum[2] / n, rs64TimingCountSum[3] / n,
                 rs64TimingCountSum[4] / n, rs64TimingCountSum[5] / n, rs64TimingCountSum[8] / n, rs64TimingCountSum[9] / n);

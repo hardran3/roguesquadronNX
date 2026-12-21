@@ -10,6 +10,30 @@ set(BUILD_SHARED_LIBS OFF)
 
 set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 
+# Optional LTO and PGO. PGO builds use the instrumented NRO's runtime (pgo_switch.cpp) and the
+# stream merge tools in tools/; keep the default build untouched.
+option(RS64_LTO "Enable LTO for the hot game, renderer and plume targets" OFF)
+option(RS64_HEAVY_DIAG "Heavy diagnostic build: detailed profiling switches and RAM-buffered app logs until 120 s" OFF)
+option(RS64_NO_RAM_LOG "Write app logs to the SD card at once (use for crash runs, not for performance runs)" OFF)
+set(RS64_PGO "" CACHE STRING "PGO mode: empty, generate or use")
+set_property(CACHE RS64_PGO PROPERTY STRINGS "" generate use)
+set(RS64_PGO_DIR "${ROOT}/pgo" CACHE PATH "Directory for PGO profile data")
+get_filename_component(RS64_PGO_DIR_ABS "${RS64_PGO_DIR}" ABSOLUTE)
+if(RS64_PGO AND NOT RS64_PGO MATCHES "^(generate|use)$")
+    message(FATAL_ERROR "RS64_PGO must be empty, generate or use (got: ${RS64_PGO})")
+endif()
+if(RS64_LTO)
+    # -fno-fat-lto-objects archives need the LTO plugin-aware archiver.
+    find_program(RS64_GCC_AR NAMES aarch64-none-elf-gcc-ar)
+    find_program(RS64_GCC_RANLIB NAMES aarch64-none-elf-gcc-ranlib)
+    if(RS64_GCC_AR AND RS64_GCC_RANLIB)
+        set(CMAKE_AR "${RS64_GCC_AR}" CACHE FILEPATH "" FORCE)
+        set(CMAKE_RANLIB "${RS64_GCC_RANLIB}" CACHE FILEPATH "" FORCE)
+    else()
+        message(FATAL_ERROR "RS64_LTO needs aarch64-none-elf-gcc-ar and aarch64-none-elf-gcc-ranlib in PATH")
+    endif()
+endif()
+
 # RT64 as a static library on Switch, with the generated deko3d shader blobs.
 set(RT64_STATIC ON CACHE BOOL "" FORCE)
 set(RT64_SDL_WINDOW_VULKAN OFF CACHE BOOL "" FORCE)
@@ -20,6 +44,8 @@ set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
 # Shim headers (sys/mman.h, dlfcn.h, recompui/, recompinput/) take precedence everywhere,
 # including inside N64ModernRuntime.
 include_directories(BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/shim)
+# Shared Switch headers such as rdram_dirty.h are included by N64ModernRuntime and RT64.
+include_directories(${CMAKE_CURRENT_SOURCE_DIR})
 # Same switches as Thorhax/libultraship's switch.cmake: newlib hides POSIX (posix_memalign,
 # fileno) under strict -std=c++20, and has no putc_unlocked.
 add_compile_definitions(_GNU_SOURCE=1 FMT_USE_FALLBACK_FILE=1)
@@ -136,6 +162,9 @@ add_executable(rs64recomp
     frontend_switch.cpp
     input_switch.cpp
     main_switch.cpp
+    pgo_switch.cpp
+    ram_log_switch.cpp
+    rdram_dirty.cpp
     mman_switch.c
     threads_switch.c
     crash_switch.c
@@ -166,6 +195,70 @@ target_include_directories(rs64recomp PRIVATE
     $ENV{DEVKITPRO}/portlibs/switch/include/SDL2
 )
 target_compile_definitions(rs64recomp PRIVATE RS64_VERSION_STRING="1.0.5-switch" HLSL_CPU FFX_GCC)
+if(RS64_HEAVY_DIAG)
+    target_compile_definitions(rs64recomp PRIVATE RS64_HEAVY_DIAG=1)
+    if(NOT RS64_NO_RAM_LOG)
+        target_compile_definitions(rs64recomp PRIVATE RS64_RAM_LOG=1)
+        target_link_options(rs64recomp PRIVATE -Wl,--wrap=_write_r)
+    endif()
+endif()
+
+# LTO/PGO: the same targets are instrumented and optimized so the profile and the optimized
+# build have matching function names. Wrapper files define --wrap targets and stay non-LTO.
+set(RS64_LTO_COMPILE -flto -fno-fat-lto-objects)
+set(RS64_LTO_LINK -flto=4 -flto-partition=balanced -ffp-contract=off -fno-strict-aliasing)
+set(RS64_PGO_FLAGS "")
+if(RS64_PGO STREQUAL "generate")
+    set(RS64_PGO_FLAGS
+        -fprofile-generate=${RS64_PGO_DIR_ABS}
+        -fprofile-prefix-path=${CMAKE_BINARY_DIR}
+        -fno-profile-values
+        -fprofile-update=single
+        -fprofile-info-section=gcov_info
+    )
+    target_compile_definitions(rs64recomp PRIVATE RS64_PGO_GENERATE=1)
+elseif(RS64_PGO STREQUAL "use")
+    file(GLOB_RECURSE RS64_PGO_GCDA "${RS64_PGO_DIR_ABS}/*.gcda")
+    if(NOT RS64_PGO_GCDA)
+        message(FATAL_ERROR "RS64_PGO=use needs merged .gcda files in ${RS64_PGO_DIR_ABS}")
+    endif()
+    set(RS64_PGO_FLAGS
+        -fprofile-use=${RS64_PGO_DIR_ABS}
+        -fprofile-prefix-path=${CMAKE_BINARY_DIR}
+        -fprofile-correction
+        -fno-profile-values
+        -fprofile-partial-training
+        -Wno-missing-profile
+        -Wno-coverage-mismatch
+    )
+endif()
+foreach(_rs64_opt_target rs64recomp rt64 plume RecompiledFuncs PatchesLib)
+    if(TARGET ${_rs64_opt_target})
+        if(RS64_LTO)
+            target_compile_options(${_rs64_opt_target} PRIVATE ${RS64_LTO_COMPILE})
+            # xxHash's default forced unaligned access breaks strict aliasing once LTO inlines it
+            # into cache-key code (Renut's nfsmw-nx finding).
+            target_compile_definitions(${_rs64_opt_target} PRIVATE XXH_FORCE_MEMORY_ACCESS=0)
+        endif()
+        if(RS64_PGO_FLAGS)
+            target_compile_options(${_rs64_opt_target} PRIVATE ${RS64_PGO_FLAGS})
+        endif()
+    endif()
+endforeach()
+if(RS64_LTO)
+    target_link_options(rs64recomp PRIVATE ${RS64_LTO_LINK})
+    set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/threads_switch.c
+        ${CMAKE_CURRENT_SOURCE_DIR}/ram_log_switch.cpp
+        TARGET_DIRECTORY rs64recomp PROPERTIES COMPILE_OPTIONS "-fno-lto")
+    set_source_files_properties(
+        ${ROOT}/lib/rt64/src/contrib/plume/plume_deko3d.cpp
+        ${ROOT}/lib/rt64/src/contrib/plume/plume_deko3d_commands.cpp
+        TARGET_DIRECTORY plume PROPERTIES COMPILE_OPTIONS "-fno-lto")
+endif()
+if(RS64_PGO_FLAGS)
+    # The driver must also link the PGO runtime/use flags into the executable.
+    target_link_options(rs64recomp PRIVATE ${RS64_PGO_FLAGS})
+endif()
 # OBJECT objects link like the game's own sources, so the func_map binds to the patch bodies (as on PC).
 target_sources(rs64recomp PRIVATE $<TARGET_OBJECTS:PatchesLib>)
 target_compile_options(rs64recomp PRIVATE -fno-strict-aliasing -fms-extensions)

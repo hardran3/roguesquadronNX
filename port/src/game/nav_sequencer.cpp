@@ -8,6 +8,7 @@
 #include "rs64_toml_hooks.h"
 #include "game/menus/menu_config.h"
 #include "game/menus/menu_layout.h"
+#include "util/rdram_words.h"
 #include <cstdlib>
 #include "main/main.h"               // rs64_menu_request_quit
 #include <algorithm>
@@ -307,7 +308,10 @@ extern "C" uint32_t rs64_nav_hangar_frame_count(void) {
     return s_hangar_total.load(std::memory_order_relaxed);
 }
 
-static void nav_write_u8(uint8_t* rdram, uint32_t phys, uint8_t val) { rdram[phys ^ 3] = val; }
+static void nav_write_u8(uint8_t* rdram, uint32_t phys, uint8_t val) {
+    rdram[phys ^ 3] = val;
+    rs64::mips::mark(phys + 0x80000000u, 1);
+}
 
 static void nav_write_u32(uint8_t* rdram, uint32_t phys, uint32_t val) {
 
@@ -315,6 +319,7 @@ static void nav_write_u32(uint8_t* rdram, uint32_t phys, uint32_t val) {
     rdram[(phys + 1) ^ 3] = (uint8_t)(val >> 16);
     rdram[(phys + 2) ^ 3] = (uint8_t)(val >> 8);
     rdram[(phys + 3) ^ 3] = (uint8_t)(val);
+    rs64::mips::mark(phys + 0x80000000u, 4);
 }
 
 // Craft byte gGameSettings+1 plus the secondary weapon gGameSettings+3 that menuOverlayInit derives from it; the craft byte alone keeps the old craft's secondary.
@@ -335,6 +340,7 @@ static void nav_write_craft(uint8_t* rdram, int level, int craft)
 
     rdram[0x130B41 ^ 3] = (uint8_t)craft;
     rdram[0x130B43 ^ 3] = w;
+    rs64::mips::mark(0x80130B41u, 4);
 
     // The Naboo Starfighter's textures decrypt with the key its passcode stores at 0x80130B68 (CRC32 of "!YNGWIE!"); without it load_hmt_and_hob reads garbage offsets and faults.
     if (craft == 8) nav_write_u32(rdram, 0x130B68, 0x050FE09Cu);

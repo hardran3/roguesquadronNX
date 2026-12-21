@@ -28,4 +28,4 @@
 
 - Do not push commits unless asked.
 - Do not delete Atmosphere logs. Only remove app logs from the FTP folder after fetching and stripping them into `logs/switch-runNN/`.
-- Keep 16:9 at 2X as the Switch default and keep the 1.0.1 fallback available.
+- Keep 16:9 at 720p as the Switch default (RESOLUTION offers N64 and 720p only) and keep the 1.0.1 fallback available.

@@ -24,7 +24,7 @@
 #define RSP_MAX_LIGHTS              7
 #define RSP_MATRIX_STACK_SIZE       32
 #define RSP_EXTENDED_STACK_SIZE     16
-#define RSP_MAX_VERTICES            256
+#define RSP_MAX_VERTICES            512
 #define RSP_MAX_SEGMENTS            16
 #define RSP_MATRIX_ID_STACK_SIZE    256
 
@@ -262,6 +262,7 @@ namespace RT64 {
         void specialComputeModelViewProj();
         void setModelViewProjChanged(bool changed);
         void setVertex(uint32_t address, uint32_t vtxCount, uint32_t dstIndex);
+        void setVertexData(const Vertex *dlVerts, uint32_t vtxCount, uint32_t dstIndex);
         void setVertexPD(uint32_t address, uint32_t vtxCount, uint32_t dstIndex);
         void setVertexEXV1(uint32_t address, uint32_t vtxCount, uint32_t dstIndex);
         void setVertexColorPD(uint32_t address);
@@ -309,6 +310,37 @@ namespace RT64 {
         void setTextureImage(uint8_t fmt, uint8_t siz, uint16_t width, uint32_t segAddress);
         void drawIndexedTri(uint32_t a, uint32_t b, uint32_t c, bool rawGlobalIndices);
         void drawIndexedTri(uint32_t a, uint32_t b, uint32_t c);
+        // Draws one or two triangles (a1 < 0 for one) that share a draw state, with one draw-state check and shared vertex clip flags.
+        void drawIndexedTriPair(uint32_t a0, uint32_t b0, uint32_t c0, int32_t a1, int32_t b1, int32_t c1);
+        // Draws a regular grid of cells: vertex slots baseSlot + r*cols + c, cols = cellsPerSide + 1.
+        // Shares draw-state checks and vertex clip flags across all cells; same output as drawIndexedTri per cell.
+        void drawIndexedTriGrid(uint32_t baseSlot, uint32_t cellsPerSide);
+        struct TriBatch {
+            Workload *workload = nullptr;
+            FramebufferPair *fbPair = nullptr;
+            uint32_t geometryMode = 0;
+            uint32_t cullTestMask = 0;
+            bool doubleSided = false;
+            bool swapIndices = false;
+            bool usesCulling = false;
+            bool zUpd = false;
+            bool clipFast = false;
+            bool farClip = false;
+            bool perspective = false;
+            float guardX = 0.0f;
+            float nearW = 0.0f;
+            float farDepth = 0.0f;
+            const uint8_t *clipFlags = nullptr;
+            uint32_t clipBase = 0;
+            uint32_t clipCount = 0;
+        };
+        struct TriProfile {
+            uint64_t t0 = 0, t1 = 0, t2 = 0, t3 = 0;
+        };
+        TriBatch beginTriBatch();
+        bool drawPreparedTri(TriBatch &batch, uint32_t a, uint32_t b, uint32_t c, bool rawGlobalIndices, TriProfile *prof);
+        // Fills the per-vertex clip flags for slots [baseSlot, baseSlot + count); false leaves the batch to clip per triangle.
+        bool setupTriBatchClip(TriBatch &batch, uint32_t baseSlot, uint32_t count, uint8_t *clipFlags);
         void setViewportAlign(uint16_t ori, int16_t offx, int16_t offy);
         void vertexTestZ(uint8_t vtxIndex);
         void endVertexTestZ();

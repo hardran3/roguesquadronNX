@@ -117,7 +117,7 @@ void rs64_th_viRetraceHandlerThread_800198E8(uint8_t* rdram, recomp_context* ctx
             ++s_rescued;
 
             for (k = 0; k < cnt; ++k)
-                if ((unsigned)MEM_BU(ctx->r22, -0X4 + (int)k) == 5) MEM_B(-0X4 + (int)k, ctx->r22) = 0;
+                if ((unsigned)MEM_BU(ctx->r22, -0X4 + (int)k) == 5) MEM_B_STORE(-0X4 + (int)k, ctx->r22, 0);
 
             rs64_dbg_log4("bufstuck_rescue", s_rescued, 0, 0, 0);
         }
@@ -446,7 +446,7 @@ void rs64_th_advanceNpcOnCurvedPath_8006C018(uint8_t* rdram, recomp_context* ctx
     ctx->r6 = ADD32(ctx->r29, 0x18);
     ctx->r7 = (gpr)(int32_t)0x3F800000;
     ctx->r29 = ADD32(ctx->r29, -0x40);
-    MEM_W(0x10, ctx->r29) = 0;
+    MEM_W_STORE(0x10, ctx->r29, 0);
     s_render_view_test_next = 1;
     rs64_npc_draw_only_mark(1);
     transformVec3ToNpcLocalWithScale(rdram, ctx);
@@ -464,15 +464,15 @@ void rs64_th_advanceNpcOnCurvedPath_8006C018(uint8_t* rdram, recomp_context* ctx
     const uint32_t node = mark + 0x20u;
     const uint32_t head = (uint32_t)MEM_W(0, (gpr)(int32_t)list);
 
-    MEM_W(0x20, (gpr)(int32_t)mark) = (int32_t)head;
+    MEM_W_STORE(0x20, (gpr)(int32_t)mark, (int32_t)head);
 
     if (head)
     {
-        MEM_W(0x4, (gpr)(int32_t)head) = (int32_t)node;
+        MEM_W_STORE(0x4, (gpr)(int32_t)head, (int32_t)node);
     }
 
-    MEM_W(0, (gpr)(int32_t)list) = (int32_t)node;
-    MEM_W(0x24, (gpr)(int32_t)mark) = 0;
+    MEM_W_STORE(0, (gpr)(int32_t)list, (int32_t)node);
+    MEM_W_STORE(0x24, (gpr)(int32_t)mark, 0);
 }
 
 // transformVec3ToNpcLocalWithScale entry
@@ -538,9 +538,9 @@ static int shadow_keep(uint8_t* rdram, recomp_context* ctx, float r)
 static void shadow_keep_centre(uint8_t* rdram, recomp_context* ctx)
 {
 
-    MEM_W(0x10, ctx->r29) = 0;
-    MEM_W(0x14, ctx->r29) = 0;
-    MEM_W(0x18, ctx->r29) = MEM_W(0x24, ctx->r17);
+    MEM_W_STORE(0x10, ctx->r29, 0);
+    MEM_W_STORE(0x14, ctx->r29, 0);
+    MEM_W_STORE(0x18, ctx->r29, MEM_W(0x24, ctx->r17));
 }
 
 // transformVec3ToNpcLocalWithScale 0x8001DD70: the sphere test's behind-the-camera check ($f0 = z + r); the near clamp that follows stores near when $f4 < near.
@@ -747,7 +747,7 @@ void rs64_th_convertMat3x4ToN64Mtx_80018DEC(uint8_t* rdram, recomp_context* ctx)
     }
 
     if (!outside) {
-        if ((uint32_t)MEM_W(0, slot) == dst) MEM_W(0, slot) = 0;
+        if ((uint32_t)MEM_W(0, slot) == dst) MEM_W_STORE(0, slot, 0);
 
         return;
     }
@@ -757,10 +757,10 @@ void rs64_th_convertMat3x4ToN64Mtx_80018DEC(uint8_t* rdram, recomp_context* ctx)
         s_registered = 1;
     }
 
-    MEM_W(0, slot) = (int32_t)dst;
+    MEM_W_STORE(0, slot, (int32_t)dst);
 
     for (int i = 0; i < 3; ++i) {
-        MEM_W(4 + 4 * i, slot) = (int32_t)t[i]->u32l;
+        MEM_W_STORE(4 + 4 * i, slot, (int32_t)t[i]->u32l);
         t[i]->fl = fminf(fmaxf(t[i]->fl, -127.0f), 127.0f);
     }
 }
@@ -813,7 +813,7 @@ void rs64_th_selectMeshLodAndSubmitForRender_80058304(uint8_t* rdram, recomp_con
         v.u = (uint32_t)MEM_W(4 * i, m);
         s_inflated[s_inflated_count].rows[i] = v.u;
         v.f *= k;
-        MEM_W(4 * i, m) = (int32_t)v.u;
+        MEM_W_STORE(4 * i, m, (int32_t)v.u);
     }
 
     s_inflated_count++;
@@ -833,7 +833,7 @@ void rs64_th_setupCameraMatrices_800178E4(uint8_t* rdram, recomp_context* ctx)
 
     for (int n = 0; n < s_inflated_count; ++n) {
         for (int i = 0; i < 9; ++i) {
-            MEM_W(4 * i, (gpr)(int32_t)s_inflated[n].addr) = (int32_t)s_inflated[n].rows[i];
+            MEM_W_STORE(4 * i, (gpr)(int32_t)s_inflated[n].addr, (int32_t)s_inflated[n].rows[i]);
         }
     }
 
@@ -1264,7 +1264,7 @@ void rs64_th_projectModelBoundsToScreen_80065FE4(uint8_t* rdram, recomp_context*
 
     x.u = (uint32_t)MEM_W(0, ctx->r16);
     x.f /= rs64_cull_widen();
-    MEM_W(0, ctx->r16) = (int32_t)x.u;
+    MEM_W_STORE(0, ctx->r16, (int32_t)x.u);
 }
 
 // projectModelBoundsToScreen entry: returns 1 (visible) in VR.
@@ -1295,7 +1295,7 @@ void rs64_th_timeSnapshotFiller_8000BF40(uint8_t* rdram, recomp_context* ctx)
     period.u = (uint32_t)MEM_W(0x1C, ctx->r16);
     step.f = period.f * (float)MEM_BU(0, 0x80128EAF);
 
-    MEM_W(0x20, ctx->r16) = (int32_t)step.u;
+    MEM_W_STORE(0x20, ctx->r16, (int32_t)step.u);
 }
 
 // updateHangarBayScene 0x800AD68C: the camera's roll (a1), which banks it into each swing; VR keeps the horizon level.
@@ -1344,15 +1344,15 @@ void rs64_th_refreshEffectObjectCamerasAndState_80053090(uint8_t* rdram, recomp_
         return;
     }
 
-    MEM_W(0x40, cockpit) = MEM_W(0x24, craft);
-    MEM_W(0x44, cockpit) = MEM_W(0x28, craft);
-    MEM_W(0x48, cockpit) = MEM_W(0x2C, craft);
+    MEM_W_STORE(0x40, cockpit, MEM_W(0x24, craft));
+    MEM_W_STORE(0x44, cockpit, MEM_W(0x28, craft));
+    MEM_W_STORE(0x48, cockpit, MEM_W(0x2C, craft));
 
     if (model)
     {
-        MEM_W(0x40, model) = MEM_W(0x24, craft);
-        MEM_W(0x44, model) = MEM_W(0x28, craft);
-        MEM_W(0x48, model) = MEM_W(0x2C, craft);
+        MEM_W_STORE(0x40, model, MEM_W(0x24, craft));
+        MEM_W_STORE(0x44, model, MEM_W(0x28, craft));
+        MEM_W_STORE(0x48, model, MEM_W(0x2C, craft));
     }
 }
 
@@ -1483,7 +1483,7 @@ void rs64_th_rs_malloc_80001C74(uint8_t* rdram, recomp_context* ctx)
 
     if ((addr32 & 0xE0000000u) == 0x80000000u && addr32 < 0x80800000u && size32 > 0 && size32 < 0x100000u && addr32 + size32 <= 0x80800000u)
     {
-        for (uint32_t i = 0; i < size32; ++i) MEM_B(i, addr) = 0;
+        for (uint32_t i = 0; i < size32; ++i) MEM_B_STORE(i, addr, 0);
     }
 }
 
@@ -1794,7 +1794,7 @@ void rs64_th_loadTxtFile_entry(uint8_t* rdram, recomp_context* ctx)
 
     const int lang = rs64_language();
 
-    if (lang >= 0) MEM_B(0x6, (gpr)(int32_t)0x80130B40u) = (int8_t)lang;
+    if (lang >= 0) MEM_B_STORE(0x6, (gpr)(int32_t)0x80130B40u, (int8_t)lang);
 
     rs64_menu_text_language((int)MEM_BU(0x6, (gpr)(int32_t)0x80130B40u));
 
@@ -1941,20 +1941,20 @@ void rs64_th_playerTieInterceptorMainUpdate_800BCE00(uint8_t* rdram, recomp_cont
             float x = v.f;
             x += (x == lo) ? -Push : ((x == hi) ? Push : 0.0f);
             x = (x < -half) ? -half : ((x > half) ? half : x);
-            MEM_H(stj, 0) = (int16_t)lrintf((x - colStart - SOffsetTexels / 64.0f) * SRawPerTile);
+            MEM_H_STORE(stj, 0, (int16_t)lrintf((x - colStart - SOffsetTexels / 64.0f) * SRawPerTile));
 
             if (MEM_HU(stj, 2) == 0)
             {
-                MEM_H(stj, 2) = (int16_t)lrintf(-TRawFull * TOffsetTexels / 32.0f);
+                MEM_H_STORE(stj, 2, (int16_t)lrintf(-TRawFull * TOffsetTexels / 32.0f));
             } else if (MEM_HU(stj, 2) == 0x1000) {
-                MEM_H(stj, 2) = (int16_t)lrintf(TRawFull - TRawFull * TOffsetTexels / 32.0f);
+                MEM_H_STORE(stj, 2, (int16_t)lrintf(TRawFull - TRawFull * TOffsetTexels / 32.0f));
             }
 
             v.f = x * ScaleX + OffsetX;
-            MEM_W(strip, vx) = (int32_t)v.u;
+            MEM_W_STORE(strip, vx, (int32_t)v.u);
             v.u = (uint32_t)MEM_W(strip, vx + 4);
             v.f = v.f * ScaleY + OffsetY;
-            MEM_W(strip, vx + 4) = (int32_t)v.u;
+            MEM_W_STORE(strip, vx + 4, (int32_t)v.u);
         }
     }
 }
@@ -2017,7 +2017,7 @@ void rs64_th_runPauseMenuStateMachine_800C32E0(uint8_t* rdram, recomp_context* c
     const int half = -(int)MEM_H((MEM_HU(0x8, ctx->r17) - 2) * 4, lines) / 2;
     const float x = (float)half;
 
-    MEM_W(0x18, ctx->r17) = *(const int32_t*)&x;
+    MEM_W_STORE(0x18, ctx->r17, *(const int32_t*)&x);
 }
 
 // runPauseMenuStateMachine 0x800C3800, the alignment pass ($s7 = the row record, $a0 its flags): the STEREO row skips the toggle column and keeps its x.
@@ -3245,7 +3245,7 @@ void rs64_th_drawTextGlyphRect_entry(uint8_t* rdram, recomp_context* ctx)
     ctx->r5 = (gpr)px;
     ctx->r6 = (gpr)py;
     ctx->r7 = (gpr)(px + width);
-    MEM_W(0x10, ctx->r29) = py + height;
+    MEM_W_STORE(0x10, ctx->r29, py + height);
 }
 
 // drawTextGlyphRect 0x80015984: a moved ring's S and T (always 0 for a whole ring) carry the move, so the renderer never has to read the position from RDRAM, which the game may have overwritten.
@@ -3254,7 +3254,7 @@ void rs64_th_drawTextGlyphRect_80015984(uint8_t* rdram, recomp_context* ctx)
 
     if ((s_ring_move_x != 0) || (s_ring_move_y != 0))
     {
-        MEM_W(-8, (gpr)MEM_W(0, (gpr)(int32_t)0x8011DC58)) = (int32_t)(((uint32_t)(uint16_t)s_ring_move_x << 16) | (uint16_t)s_ring_move_y);
+        MEM_W_STORE(-8, (gpr)MEM_W(0, (gpr)(int32_t)0x8011DC58), (int32_t)(((uint32_t)(uint16_t)s_ring_move_x << 16) | (uint16_t)s_ring_move_y));
     }
 
     s_ring_move_x = 0;
@@ -3276,10 +3276,10 @@ void rs64_th_updatePlayerAtStBehavior_800D1AE0(uint8_t* rdram, recomp_context* c
 
     if (!rs64_atst_head(&yaw.f, &pitch.f)) return;
 
-    MEM_W(0x68, ctx->r17) = yaw.u;
-    MEM_W(0x48, ctx->r17) = yaw.u;
-    MEM_W(0x6C, ctx->r17) = pitch.u;
-    MEM_W(0x4C, ctx->r17) = pitch.u;
+    MEM_W_STORE(0x68, ctx->r17, yaw.u);
+    MEM_W_STORE(0x48, ctx->r17, yaw.u);
+    MEM_W_STORE(0x6C, ctx->r17, pitch.u);
+    MEM_W_STORE(0x4C, ctx->r17, pitch.u);
 }
 
 // mainGameLoop 0x8003E10C
@@ -3305,7 +3305,7 @@ void rs64_th_mainGameLoop_8003E0DC(uint8_t* rdram, recomp_context* ctx) {
 
     if (!rs64_skip_intro() || MEM_BU(0x21, 0x80130B10) != 0) return;
 
-    MEM_BU(0x21, 0x80130B10) = 1;
+    MEM_B_STORE(0x21, 0x80130B10, 1);
     s_intro_skipped = 1;
 }
 
@@ -3339,7 +3339,7 @@ int rs64_th_menuSubtype02Handler_entry(uint8_t* rdram, recomp_context* ctx) {
 
     if (!rs64_sound_test_armed()) return 0;
 
-    MEM_W(0x10, 0x80130B40) = MEM_W(0x10, 0x80130B40) | 0x400;
+    MEM_W_STORE(0x10, 0x80130B40, MEM_W(0x10, 0x80130B40) | 0x400);
 
     return 1;
 }
@@ -3355,7 +3355,7 @@ void rs64_th_mainGameLoop_8003E1A0(uint8_t* rdram, recomp_context* ctx) {
 // mainGameLoop 0x8003E1A8: once the sound test returns, flag 0x800 ends the theater loop and the front end comes back.
 void rs64_th_mainGameLoop_8003E1A8(uint8_t* rdram, recomp_context* ctx) {
 
-    if (rs64_sound_test_finish()) MEM_W(0x10, ctx->r19) = MEM_W(0x10, ctx->r19) | 0x800;
+    if (rs64_sound_test_finish()) MEM_W_STORE(0x10, ctx->r19, MEM_W(0x10, ctx->r19) | 0x800);
 }
 
 // runModelViewerLoop 0x800CA4BC: v0 is the crawl's seen bit, which lets A/START end it.
@@ -3367,7 +3367,7 @@ void rs64_th_runModelViewerLoop_800CA4BC(uint8_t* rdram, recomp_context* ctx) {
 // updateEffectObjectOrientationQuat 0x8004E1C0: reached only for the camera shot driving the view (flag 0x20), s2's +0xEC is its remaining hold. A skipped sequence runs it out every frame, so the game cuts through the chain to its own end.
 void rs64_th_updateEffectObjectOrientationQuat_8004E1C0(uint8_t* rdram, recomp_context* ctx) {
 
-    if (rs64_mission_camera_tick()) MEM_W(0xEC, ctx->r18) = 0;
+    if (rs64_mission_camera_tick()) MEM_W_STORE(0xEC, ctx->r18, 0);
 }
 
 // destroyEffectObjectAndAssets 0x80052DCC: $v0 is getLevelDatItemByName's next shot. With none, take the function's own no-next-shot exit (L_80052E98) and its epilogue.
@@ -3395,7 +3395,7 @@ void rs64_th_mainGameLoop_8003E114(uint8_t* rdram, recomp_context* ctx) {
 
     if (s_intro_skipped)
     {
-        MEM_BU(0x21, 0x80130B10) = 0;
+        MEM_B_STORE(0x21, 0x80130B10, 0);
         s_intro_skipped = 0;
     }
 
@@ -3732,7 +3732,7 @@ void rs64_th_updatePlayerVehicleByControlMode_8004D5A4(uint8_t* rdram, recomp_co
     uint32_t bits;
 
     memcpy(&bits, &step, 4);
-    MEM_W(0xA4, ctx->r18) = bits;
+    MEM_W_STORE(0xA4, ctx->r18, bits);
 }
 
 // updatePlayerVehicleByControlMode 0x8004D6EC: $f0 = distance to the follow point minus the hold distance (+0x94, nonzero for the Falcon), about to be made absolute.
@@ -3783,7 +3783,7 @@ void rs64_th_updatePlayerVehicleByControlMode_entry(uint8_t* rdram, recomp_conte
         for (int i = 0; i < 3; ++i) {
             p.u = (uint32_t)MEM_W(0x10 + 4 * i, cam);
             p.f -= s_cam_drawn_step[i];
-            MEM_W(0x10 + 4 * i, cam) = (int32_t)p.u;
+            MEM_W_STORE(0x10 + 4 * i, cam, (int32_t)p.u);
         }
     }
 
@@ -3840,7 +3840,7 @@ void rs64_th_updatePlayerVehicleByControlMode_8004DAE0(uint8_t* rdram, recomp_co
     for (int i = 0; i < 3; ++i) {
         p.u = (uint32_t)MEM_W(0x4C + 4 * i, ctx->r18);
         p.f += s_cam_step[i];
-        MEM_W(0x4C + 4 * i, ctx->r18) = (int32_t)p.u;
+        MEM_W_STORE(0x4C + 4 * i, ctx->r18, (int32_t)p.u);
         s_cam_drawn_step[i] = s_cam_step[i];
     }
 

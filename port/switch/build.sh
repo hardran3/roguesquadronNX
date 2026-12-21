@@ -30,11 +30,31 @@ Path("RecompiledPatches/patches_bin.h").write_text(
 PY
 
 # CVNX_DEV=1 builds the remote test harness into switch/build-dev, a separate tree so a release build
-# (switch/build) can never pick it up.
+# (switch/build) can never pick it up. RS64_PGO=generate/use and RS64_LTO=1 use their own build trees.
 BUILD_DIR=build
 EXTRA_ARGS=""
 if [ "${CVNX_DEV:-0}" = 1 ]; then
     BUILD_DIR=build-dev
+fi
+if [ "${RS64_PGO:-}" = generate ]; then
+    BUILD_DIR=build-pgo-gen
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_PGO=generate"
+elif [ "${RS64_PGO:-}" = use ]; then
+    BUILD_DIR=build-pgo-use
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_PGO=use"
+fi
+if [ "${RS64_LTO:-0}" = 1 ]; then
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_LTO=ON"
+fi
+if [ -n "${RS64_PGO_DIR:-}" ]; then
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_PGO_DIR=${RS64_PGO_DIR}"
+fi
+if [ "${RS64_HEAVY_DIAG:-0}" = 1 ]; then
+    BUILD_DIR="${BUILD_DIR}-heavy-diag"
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_HEAVY_DIAG=ON"
+fi
+if [ "${RS64_NO_RAM_LOG:-0}" = 1 ]; then
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_NO_RAM_LOG=ON"
 fi
 
 # Uses the devkitPro install in $DEVKITPRO (default /opt/devkitpro) with switch-sdl2 and deko3d

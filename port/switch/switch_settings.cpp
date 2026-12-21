@@ -1,7 +1,7 @@
 // Switch settings startup:
 // - HUD Placement defaults to FULL (1) until roguesq_video.json gives another value.
 // - The first run of this build clears the old display values written by earlier Switch test builds,
-//   so the new defaults (16:9, 2X, HUD FULL) take effect once. A marker keeps later player changes.
+//   so the new defaults (16:9, 720p, HUD FULL) take effect once. A marker keeps later player changes.
 
 #include <cstdio>
 #include <fstream>

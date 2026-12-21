@@ -337,6 +337,17 @@ namespace RT64 {
     bool TextureMap::evict(uint64_t submissionFrame, std::vector<uint64_t> &evictedHashes) {
         evictedHashes.clear();
 
+#ifdef __SWITCH__
+        // Switch keeps the texture RAM cache indexed by hash: entries stay resident instead of
+        // being evicted after 8-128 frames. The high entry cap only bounds growth from textures
+        // that change every frame; set ROGUESQ_TEX_CACHE_ENTRIES=0 for the old eviction policy.
+        // Later: persist these hash entries to an LZ4/Zstd-compressed file and load them at startup.
+        static const int maxEntries = std::max(rs64env::integer("ROGUESQ_TEX_CACHE_ENTRIES", 20000), 0);
+        if (hashMap.size() <= static_cast<size_t>(maxEntries)) {
+            return false;
+        }
+#endif
+
         auto it = accessList.rbegin();
         while (it != accessList.rend()) {
             assert(submissionFrame >= it->second);

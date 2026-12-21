@@ -4,6 +4,8 @@
 
 // How far (cells) the water's outer ring reaches past the margin. Mirrors rs64lights::TerrainWaterFarCells.
 static const uint kWaterFarCells = 4096;
+// The skirt draw's block cell words in gChunks. Mirrors RS64TerrainCellWordsBase in rt64_framebuffer_renderer_rs64.cpp.
+static const uint kCellWordsBase = 8192;
 
 float3 latticeColor(int2 p, uint latticeW, uint latticeH) {
     p = clamp(p, int2(0, 0), int2(latticeW - 1, latticeH - 1));
@@ -79,6 +81,7 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
     bool outside = false;
     float edgeWater = 1.0f;
     bool2 mirror = bool2(false, false);
+    uint cellWord;
     if (gTerrain.water) {
         // Past the map edge every cell is drawn, so the map never ends in a void.
         const int margin = int(gTerrain.waterMargin);
@@ -93,9 +96,13 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
             return;
         }
 
+        // The generator's cell word for this block cell (gChunks at kCellWordsBase): bits 16-17 the cell kind, bits 18+ the water layer. No
+        // cellLayers index is computed in this branch: its compiled code faulted the GPU (runs 126-130).
+        cellWord = gChunks[kCellWordsBase + (block << 6) + quadInBlock];
+
         const int2 signedCell = int2(spanCell) - margin;
         cell = uint2(clamp(signedCell, int2(0, 0), int2(gTerrain.mapWidth - 1, gTerrain.mapHeight - 1)));
-        const uint kind = (gCellLayers[cell.y * gTerrain.mapWidth + cell.x] >> 16) & 3u;
+        const uint kind = (cellWord >> 16) & 3u;
         outside = any(signedCell != int2(cell));
 
         // Every other cell out from the edge shows the edge cell's texture mirrored, so a tile that does not repeat with itself leaves no line per cell.
@@ -177,9 +184,8 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
         const float4 hc = surfacePoint(f, latticeW, latticeH);
         h = hc.x;
         c = hc.yzw;
+        cellWord = gCellLayers[cell.y * gTerrain.mapWidth + cell.x];
     }
-
-    const uint cellWord = gCellLayers[cell.y * gTerrain.mapWidth + cell.x];
 
     const float3 pos = float3((f.x * 0.25f - gTerrain.originX) * 512.0f + gTerrain.offsetX, h * gTerrain.heightScale, (f.y * 0.25f - gTerrain.originZ) * 512.0f + gTerrain.offsetZ);
     const float4x4 world = loadTerrainTransform(gWorldTransforms, gTerrain.worldIndex);

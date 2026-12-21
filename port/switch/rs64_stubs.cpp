@@ -32,7 +32,8 @@ std::string rs64_renderdoc_last_capture() { return {}; }
 std::string rs64_clock_label() { return {}; }
 
 // Throttle hook bodies call into src/input/input_host.cpp on PC; without an analog throttle they keep the game's value.
-extern "C" float rs64_throttle_hook(uint8_t* rdram, float target, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {
+extern "C" float rs64_throttle_hook(uint8_t* rdram, float target, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, float, float) {
+    (void)rdram;
     return target;
 }
 

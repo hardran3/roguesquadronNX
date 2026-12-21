@@ -97,6 +97,12 @@ namespace RT64 {
         uint64_t displayListCounter;
         bool rdramCheckPending;
         bool rdramUploadPending = false;
+#ifdef __SWITCH__
+        // Run 120: written pages since the last framebuffer RAM check (port/switch/rdram_dirty.h).
+        uint64_t rs64DirtyPending[32] = {};
+        uint64_t rs64DirtySeq = 0;
+        bool rs64DirtyValid = false;
+#endif
         uint32_t lastWorkloadIndex;
         VI lastScreenVI;
         uint64_t lastScreenHash;

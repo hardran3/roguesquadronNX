@@ -378,6 +378,18 @@ namespace RT64 {
         memcpy(&vertices[dstIndex], dlVerts, sizeof(Vertex) * vtxCount);
         setVertexCommon<true, sizeof(Vertex)>(rdramAddress, dstIndex, dstIndex + vtxCount);
     }
+
+    // Loads vertices already in host memory (native F5 terrain grid): avoids the RDRAM scratch round trip.
+    // Extended vertex segments are not used on this path, so no RDRAM address is needed.
+    void RSP::setVertexData(const Vertex *dlVerts, uint32_t vtxCount, uint32_t dstIndex) {
+        if ((dstIndex >= RSP_MAX_VERTICES) || ((dstIndex + vtxCount) > RSP_MAX_VERTICES)) {
+            assert(false && "Vertex indices are not valid. DL is possibly corrupted.");
+            return;
+        }
+
+        memcpy(&vertices[dstIndex], dlVerts, sizeof(Vertex) * vtxCount);
+        setVertexCommon<true, sizeof(Vertex)>(0, dstIndex, dstIndex + vtxCount);
+    }
     
     void RSP::setVertexPD(uint32_t address, uint32_t vtxCount, uint32_t dstIndex) {
         if ((dstIndex >= RSP_MAX_VERTICES) || ((dstIndex + vtxCount) > RSP_MAX_VERTICES)) {
@@ -678,62 +690,84 @@ namespace RT64 {
         auto &posTransformed = workload.drawData.posTransformed;
         auto &posScreen = workload.drawData.posScreen;
         const auto &mvp = modelViewProjMatrix;
+        const uint32_t n = dstMax - dstIndex;
         const uint32_t globalIndex = workload.drawData.vertexCount();
-        for (uint32_t i = dstIndex; i < dstMax; i++) {
+        const uint32_t newCount = globalIndex + n;
+        // One resize per vector for the whole batch, then indexed stores (was ~21 emplace_backs per vertex).
+        posFloats.resize(size_t(newCount) * 3);
+        normColBytes.resize(size_t(newCount) * 4);
+        viewProjIndices.resize(newCount);
+        worldIndices.resize(newCount);
+        fogIndices.resize(newCount);
+        lightIndices.resize(newCount);
+        lightCounts.resize(newCount);
+        lookAtIndices.resize(newCount);
+        posTransformed.resize(newCount);
+        posScreen.resize(newCount);
+        if constexpr (addEmptyVelocity) {
+            velFloats.resize(size_t(newCount) * 3);
+            tcVelFloats.resize(size_t(newCount) * 2);
+        }
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t i = dstIndex + k;
+            const uint32_t gi = globalIndex + k;
             auto &v = vertices[i];
-            posFloats.emplace_back(v.x);
-            posFloats.emplace_back(v.y);
-            posFloats.emplace_back(v.z);
-            normColBytes.emplace_back(v.color.r);
-            normColBytes.emplace_back(v.color.g);
-            normColBytes.emplace_back(v.color.b);
-            normColBytes.emplace_back(v.color.a);
-            viewProjIndices.emplace_back(curViewProjIndex);
-            worldIndices.emplace_back(curTransformIndex);
-            fogIndices.emplace_back(curFogIndex);
-            lightIndices.emplace_back(curLightIndex);
-            lightCounts.emplace_back(curLightCount);
-            lookAtIndices.emplace_back(curLookAtIndex);
-            indices[i] = uint32_t(globalIndex) + (i - dstIndex);
+            posFloats[gi * 3 + 0] = v.x;
+            posFloats[gi * 3 + 1] = v.y;
+            posFloats[gi * 3 + 2] = v.z;
+            normColBytes[gi * 4 + 0] = v.color.r;
+            normColBytes[gi * 4 + 1] = v.color.g;
+            normColBytes[gi * 4 + 2] = v.color.b;
+            normColBytes[gi * 4 + 3] = v.color.a;
+            viewProjIndices[gi] = curViewProjIndex;
+            worldIndices[gi] = curTransformIndex;
+            fogIndices[gi] = curFogIndex;
+            lightIndices[gi] = curLightIndex;
+            lightCounts[gi] = curLightCount;
+            lookAtIndices[gi] = curLookAtIndex;
+            indices[i] = gi;
             used[i] = false;
 
             if constexpr (addEmptyVelocity) {
-                velFloats.emplace_back(0.0f);
-                velFloats.emplace_back(0.0f);
-                velFloats.emplace_back(0.0f);
-                tcVelFloats.emplace_back(0.0f);
-                tcVelFloats.emplace_back(0.0f);
+                velFloats[gi * 3 + 0] = 0.0f;
+                velFloats[gi * 3 + 1] = 0.0f;
+                velFloats[gi * 3 + 2] = 0.0f;
+                tcVelFloats[gi * 2 + 0] = 0.0f;
+                tcVelFloats[gi * 2 + 1] = 0.0f;
             }
         }
 
         readExtendedVertexSegment<3, vertexSize>(rdramAddress, dstIndex, dstMax, globalIndex, G_EX_VERTEX_POSITION, posFloats);
         readExtendedVertexSegment<3, vertexSize>(rdramAddress, dstIndex, dstMax, globalIndex, G_EX_VERTEX_VELOCITY, velFloats);
 
-        uint32_t floatIndex = globalIndex * 3;
-        for (uint32_t i = dstIndex; i < dstMax; i++) {
-            const hlslpp::float4 tfPos = hlslpp::mul(hlslpp::float4(posFloats[floatIndex + 0], posFloats[floatIndex + 1], posFloats[floatIndex + 2], 1.0f), mvp);
-            const interop::RSPViewport &viewport = viewportStack[viewportStackSize - 1];
-            posTransformed.emplace_back(tfPos);
+        const interop::RSPViewport &viewport = viewportStack[viewportStackSize - 1];
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t gi = globalIndex + k;
+            const hlslpp::float4 tfPos = hlslpp::mul(hlslpp::float4(posFloats[gi * 3 + 0], posFloats[gi * 3 + 1], posFloats[gi * 3 + 2], 1.0f), mvp);
+            posTransformed[gi] = tfPos;
             const hlslpp::float3 ps = (tfPos.xyz / hlslpp::float3(tfPos.w, -tfPos.w, tfPos.w)) * viewport.scale + viewport.translate;
-            posScreen.emplace_back(ps);
-            floatIndex += 3;
+            posScreen[gi] = ps;
         }
 
+        tcFloats.resize(size_t(newCount) * 2);
         if (usesTextureGen) {
             const float TextureSc = static_cast<float>(textureState.sc);
             const float TextureTc = static_cast<float>(textureState.tc);
-            for (uint32_t i = dstIndex; i < dstMax; i++) {
-                tcFloats.emplace_back(TextureSc);
-                tcFloats.emplace_back(TextureTc);
+            for (uint32_t k = 0; k < n; k++) {
+                const uint32_t gi = globalIndex + k;
+                tcFloats[gi * 2 + 0] = TextureSc;
+                tcFloats[gi * 2 + 1] = TextureTc;
             }
         }
         else {
             const int32_t TextureSc = (int32_t)(textureState.sc);
             const int32_t TextureTc = (int32_t)(textureState.tc);
             const double Divisor = 65536.0f * 32.0f;
-            for (uint32_t i = dstIndex; i < dstMax; i++) {
-                tcFloats.emplace_back((float)((double)((vertices[i].s) * TextureSc) / Divisor));
-                tcFloats.emplace_back((float)((double)((vertices[i].t) * TextureTc) / Divisor));
+            for (uint32_t k = 0; k < n; k++) {
+                const uint32_t i = dstIndex + k;
+                const uint32_t gi = globalIndex + k;
+                tcFloats[gi * 2 + 0] = (float)((double)((vertices[i].s) * TextureSc) / Divisor);
+                tcFloats[gi * 2 + 1] = (float)((double)((vertices[i].t) * TextureTc) / Divisor);
             }
         }
     }
@@ -1397,26 +1431,24 @@ namespace RT64 {
         return false;
     }
 
-    void RSP::drawIndexedTri(uint32_t a, uint32_t b, uint32_t c, bool rawGlobalIndices) {
-#ifdef __SWITCH__
-        const uint64_t ri_t0 = ri_prof_on() ? ri_ticks() : 0;
-#endif
+    RSP::TriBatch RSP::beginTriBatch() {
         // Copy mode is not supported when drawing regular tris and crashes the hardware.
         const uint32_t cycleType = state->rdp->otherMode.cycleType();
         assert(cycleType != G_CYC_COPY);
 
-        const uint32_t &geometryMode = geometryModeStack[geometryModeStackSize - 1];
+        TriBatch batch;
+        batch.geometryMode = geometryModeStack[geometryModeStackSize - 1];
         // Factor 5 cull semantics: both cull bits set (G_CULL_BOTH) means DOUBLE-SIDED, not "draw
         // nothing". The skybox dome is submitted this way and viewed from the inside; both faces must
         // draw (no CPU backface test here, no GPU cull in rt64_state) so every presented region is
         // covered by real dome pixels. Dropping it via the F3DEX cull-both early-out left the sky black.
         // (Superseded when f5Cull: the ucode's cull test only honors 0x2000 and ignores 0x1000, so
         // both bits = back-face cull; the double-sided path applies to other ucodes.)
-        const bool doubleSided = !f5Cull && (geometryMode & cullBothMask) == cullBothMask;
-        const uint32_t cullTestMask = f5Cull ? (cullBothMask & ~cullFrontMask) : cullBothMask;
+        batch.doubleSided = !f5Cull && (batch.geometryMode & cullBothMask) == cullBothMask;
+        batch.cullTestMask = f5Cull ? (cullBothMask & ~cullFrontMask) : cullBothMask;
 
         state->rdp->checkFramebufferPair();
-        
+
         // We must add the current projection again if we're not in the right state.
         const int workloadCursor = state->ext.workloadQueue->writeCursor;
         Workload &workload = state->ext.workloadQueue->workloads[workloadCursor];
@@ -1439,18 +1471,30 @@ namespace RT64 {
         if (state->checkDrawState()) {
             state->loadDrawState();
         }
-#ifdef __SWITCH__
-        const uint64_t ri_t1 = ri_prof_on() ? ri_ticks() : 0;
-#endif
 
-        const bool usesShade = geometryMode & G_SHADE;
-        const bool usesLighting = geometryMode & G_LIGHTING;
-        const bool usesFog = geometryMode & G_FOG;
-        const bool computeSmoothNormals = !usesLighting;
+        batch.workload = &workload;
+        batch.fbPair = &fbPair;
+        batch.swapIndices = !f5Cull && (batch.geometryMode & cullBothMask) == cullFrontMask;
+        batch.usesCulling = !batch.doubleSided && (batch.geometryMode & batch.cullTestMask) != 0;
+        batch.zUpd = otherModeStack[otherModeStackSize - 1].zUpd();
+        return batch;
+    }
+
+    // Integer ceiling for texcoord/screen bounds: replaces the float ceilf call in the per-triangle path.
+    static inline int32_t riCeilToInt(float v) {
+        const int32_t i = int32_t(v);
+        return (float(i) < v) ? (i + 1) : i;
+    }
+
+    bool RSP::drawPreparedTri(TriBatch &batch, uint32_t a, uint32_t b, uint32_t c, bool rawGlobalIndices, TriProfile *prof) {
+        Workload &workload = *batch.workload;
+        FramebufferPair &fbPair = *batch.fbPair;
+        auto &drawCall = state->drawCall;
+        auto &geometryMode = batch.geometryMode;
 
         // Swap the indices around if and only if front face culling is enabled.
-        if (!f5Cull && (geometryMode & cullBothMask) == cullFrontMask) {
-            uint8_t swap = c;
+        if (batch.swapIndices) {
+            uint32_t swap = c;
             c = a;
             a = swap;
         }
@@ -1489,40 +1533,49 @@ namespace RT64 {
                 const float p2 = pf[globalIndices[2] * 3 + k];
                 const float span = std::max({ p0, p1, p2 }) - std::min({ p0, p1, p2 });
                 if (span > 49152.0f) {
-                    return;
+                    return true;
                 }
             }
         }
 
+        bool clippedOut;
+        const bool useClipCache = batch.clipFast && !rawGlobalIndices && (batch.clipFlags != nullptr) &&
+            (a >= batch.clipBase) && (b >= batch.clipBase) && (c >= batch.clipBase) &&
+            ((a - batch.clipBase) < batch.clipCount) && ((b - batch.clipBase) < batch.clipCount) && ((c - batch.clipBase) < batch.clipCount);
 #ifdef __SWITCH__
-        const uint64_t ri_t2 = ri_prof_on() ? ri_ticks() : 0;
+        if (prof) {
+            prof->t2 = ri_ticks();
+        }
 #endif
-        const bool clippedOut = clipTriangle(workload, fbPair, globalIndices, geometryMode, doubleSided, cullTestMask);
+        if (useClipCache) {
+            const uint8_t f0 = batch.clipFlags[a - batch.clipBase];
+            const uint8_t f1 = batch.clipFlags[b - batch.clipBase];
+            const uint8_t f2 = batch.clipFlags[c - batch.clipBase];
+            const int farCount = int((f0 & 1u) != 0) + int((f1 & 1u) != 0) + int((f2 & 1u) != 0);
+            const bool extreme = ((f0 | f1 | f2) & 6u) != 0;
+            if ((a == b) || (b == c) || (a == c)) {
+                clippedOut = clipTriangle(workload, fbPair, globalIndices, geometryMode, batch.doubleSided, batch.cullTestMask);
+            }
+            else if (farCount == 3) {
+                clippedOut = true;
+            }
+            else if ((farCount > 0) || extreme) {
+                clippedOut = clipTriangle(workload, fbPair, globalIndices, geometryMode, batch.doubleSided, batch.cullTestMask);
+            }
+            else {
+                clippedOut = false;
+            }
+        }
+        else {
+            clippedOut = clipTriangle(workload, fbPair, globalIndices, geometryMode, batch.doubleSided, batch.cullTestMask);
+        }
 #ifdef __SWITCH__
-        const uint64_t ri_t3 = ri_prof_on() ? ri_ticks() : 0;
+        if (prof) {
+            prof->t3 = ri_ticks();
+        }
 #endif
         if (clippedOut) {
-#ifdef __SWITCH__
-            if (ri_prof_on()) {
-                const uint64_t ri_t4 = ri_ticks();
-                g_ri_n++;
-                g_ri_total += ri_t4 - ri_t0;
-                g_ri_pre += ri_t1 - ri_t0;
-                g_ri_clip += ri_t3 - ri_t2;
-                g_ri_post += ri_t4 - ri_t3;
-                g_ri_drop++;
-                static uint64_t s_nextDrop = 200000;
-                if (g_ri_n >= s_nextDrop) {
-                    const double n = (double)g_ri_n, f = 1000.0;   // ns per microsecond
-                    std::fprintf(stderr, "[riprof] tris=%llu total=%.3fus pre=%.3fus clip=%.3fus post=%.3fus | extreme=%.1f%% dropped=%.1f%% clk=%.0fns\n",
-                        (unsigned long long)g_ri_n, g_ri_total / f / n, g_ri_pre / f / n, g_ri_clip / f / n, g_ri_post / f / n,
-                        100.0 * g_ri_extreme / n, 100.0 * g_ri_drop / n, ri_clock_ns());
-                    g_ri_total = g_ri_pre = g_ri_clip = g_ri_post = g_ri_n = g_ri_drop = g_ri_extreme = 0;
-                    s_nextDrop = 200000;
-                }
-            }
-#endif
-            return;
+            return true;
         }
 
         {
@@ -1537,10 +1590,10 @@ namespace RT64 {
                         const uint32_t globalIndex = globalIndices[i];
                         const float u = tcFloats[globalIndex * 2 + 0];
                         const float v = tcFloats[globalIndex * 2 + 1];
-                        callTile.minTexcoord.x = std::min(callTile.minTexcoord.x, int(u));
-                        callTile.minTexcoord.y = std::min(callTile.minTexcoord.y, int(v));
-                        callTile.maxTexcoord.x = std::max(callTile.maxTexcoord.x, int(ceilf(u)));
-                        callTile.maxTexcoord.y = std::max(callTile.maxTexcoord.y, int(ceilf(v)));
+                        callTile.minTexcoord.x = std::min(callTile.minTexcoord.x, int32_t(u));
+                        callTile.minTexcoord.y = std::min(callTile.minTexcoord.y, int32_t(v));
+                        callTile.maxTexcoord.x = std::max(callTile.maxTexcoord.x, riCeilToInt(u));
+                        callTile.maxTexcoord.y = std::max(callTile.maxTexcoord.y, riCeilToInt(v));
                     }
                 }
             }
@@ -1568,8 +1621,7 @@ namespace RT64 {
         const bool nearCrossing = (w0 <= 0.0f) || (w1 <= 0.0f) || (w2 <= 0.0f);
 
         bool visibleTri = true;
-        const bool usesCulling = !doubleSided && (geometryMode & cullTestMask);
-        if (usesCulling && !nearCrossing) {
+        if (batch.usesCulling && !nearCrossing) {
             const hlslpp::float3 &pa = posScreen[globalIndices[0]];
             const hlslpp::float3 &pb = posScreen[globalIndices[1]];
             const hlslpp::float3 &pc = posScreen[globalIndices[2]];
@@ -1595,28 +1647,46 @@ namespace RT64 {
                     const float x = float(v[0]), y = float(v[1]);
                     drawRect.ulx = std::min(drawRect.ulx, int32_t(x * 4.0f));
                     drawRect.uly = std::min(drawRect.uly, int32_t(y * 4.0f));
-                    drawRect.lrx = std::max(drawRect.lrx, int32_t(std::ceil(x) * 4.0f));
-                    drawRect.lry = std::max(drawRect.lry, int32_t(std::ceil(y) * 4.0f));
+                    drawRect.lrx = std::max(drawRect.lrx, riCeilToInt(x) * 4);
+                    drawRect.lry = std::max(drawRect.lry, riCeilToInt(y) * 4);
                 }
                 drawRect = scissorRect.intersection(drawRect);
             }
             if (!drawRect.isNull()) {
                 fbPair.drawColorRect.merge(drawRect);
-                if (otherModeStack[otherModeStackSize - 1].zUpd()) {
+                if (batch.zUpd) {
                     fbPair.drawDepthRect.merge(drawRect);
                 }
             }
         }
 
         drawCall.triangleCount++;
+        return false;
+    }
+
+    void RSP::drawIndexedTri(uint32_t a, uint32_t b, uint32_t c, bool rawGlobalIndices) {
 #ifdef __SWITCH__
-        if (ri_prof_on()) {
+        const bool profOn = ri_prof_on();
+        const uint64_t ri_t0 = profOn ? ri_ticks() : 0;
+#endif
+        TriBatch batch = beginTriBatch();
+#ifdef __SWITCH__
+        const uint64_t ri_t1 = profOn ? ri_ticks() : 0;
+        TriProfile profile;
+        profile.t0 = ri_t0;
+        profile.t1 = ri_t1;
+        const bool clippedOut = drawPreparedTri(batch, a, b, c, rawGlobalIndices, profOn ? &profile : nullptr);
+        if (profOn) {
+            const uint64_t ri_t2 = profile.t2, ri_t3 = profile.t3;
             const uint64_t ri_t4 = ri_ticks();
             g_ri_n++;
             g_ri_total += ri_t4 - ri_t0;
             g_ri_pre += ri_t1 - ri_t0;
             g_ri_clip += ri_t3 - ri_t2;
             g_ri_post += ri_t4 - ri_t3;
+            if (clippedOut) {
+                g_ri_drop++;
+            }
             static uint64_t s_next = 200000;
             if (g_ri_n >= s_next) {
                 const double n = (double)g_ri_n, f = 1000.0;   // ns per microsecond
@@ -1627,7 +1697,389 @@ namespace RT64 {
                 s_next = 200000;
             }
         }
+#else
+        drawPreparedTri(batch, a, b, c, rawGlobalIndices, nullptr);
 #endif
+    }
+
+    bool RSP::setupTriBatchClip(TriBatch &batch, uint32_t baseSlot, uint32_t count, uint8_t *clipFlags) {
+        static int s_clip = -1;
+        if (s_clip < 0) {
+            s_clip = rs64env::on("ROGUESQ_F5_NO_NEAR_CLIP") ? 0 : 1;
+        }
+        static const bool s_farClip = rs64env::on("ROGUESQ_F5_FAR_CLIP", true);
+        batch.farClip = s_farClip;
+        const bool vr = rs64_vr_active() != 0;
+        if (!s_clip || vr) {
+            return false;
+        }
+        constexpr float kNearW = 1e-4f;
+        constexpr float kGuard = 2.0f;
+        constexpr float kNearFraction = 0.25f;
+        const hlslpp::float2 resScale = state->ext.sharedQueueResources->resolutionScale;
+        const float widen = (float(resScale.y) > 0.0f) ? (float(resScale.x) / float(resScale.y)) : 1.0f;
+        batch.guardX = std::max(kGuard, 1.25f * widen);
+        batch.farDepth = ((farClipGeomMode != 0) && (batch.geometryMode == farClipGeomMode)) ? std::min(farClipDepth, farClipGeomDepth) : farClipDepth;
+        const hlslpp::float4x4 &proj = projMatrixStack[projectionMatrixStackSize - 1];
+        const float nzw = float(proj[2][2]) + float(proj[2][3]);
+        const float nearEye = (nzw != 0.0f) ? -(float(proj[3][2]) + float(proj[3][3])) / nzw : 0.0f;
+        const float gameNearW = nearEye * float(proj[2][3]) + float(proj[3][3]);
+        batch.perspective = (float(proj[3][3]) == 0.0f) && (gameNearW > kNearW);
+        batch.nearW = batch.perspective ? std::max(kNearW, kNearFraction * gameNearW) : kNearW;
+        const auto &posTransformed = batch.workload->drawData.posTransformed;
+        for (uint32_t k = 0; k < count; ++k) {
+            const uint32_t gi = indices[baseSlot + k];
+            const hlslpp::float4 &p = posTransformed[gi];
+            const float px = float(p.x), py = float(p.y), pz = float(p.z), pw = float(p.w);
+            uint8_t flags = 0;
+            if (s_farClip && (pz > batch.farDepth * pw)) {
+                flags |= 1u;
+            }
+            const bool nearOut = batch.perspective ? (pw < batch.nearW) : ((pw <= kNearW) || ((pz + pw) < 0.0f));
+            if (nearOut) {
+                flags |= 2u;
+            }
+            const float apx = (px < 0.0f) ? -px : px;
+            const float apy = (py < 0.0f) ? -py : py;
+            if ((apx > batch.guardX * pw) || (apy > kGuard * pw)) {
+                flags |= 4u;
+            }
+            clipFlags[k] = flags;
+        }
+        batch.clipFast = true;
+        batch.clipFlags = clipFlags;
+        batch.clipBase = baseSlot;
+        batch.clipCount = count;
+        return true;
+    }
+
+    void RSP::drawIndexedTriPair(uint32_t a0, uint32_t b0, uint32_t c0, int32_t a1, int32_t b1, int32_t c1) {
+        const bool two = (a1 >= 0);
+        uint32_t lo = std::min(a0, std::min(b0, c0));
+        uint32_t hi = std::max(a0, std::max(b0, c0));
+        if (two) {
+            lo = std::min(lo, uint32_t(std::min(a1, std::min(b1, c1))));
+            hi = std::max(hi, uint32_t(std::max(a1, std::max(b1, c1))));
+        }
+        if ((hi - lo) >= 8) {
+            drawIndexedTri(a0, b0, c0);
+            if (two) {
+                drawIndexedTri(uint32_t(a1), uint32_t(b1), uint32_t(c1));
+            }
+            return;
+        }
+        TriBatch batch = beginTriBatch();
+        uint8_t clipFlags[8] = {};
+        setupTriBatchClip(batch, lo, hi - lo + 1, clipFlags);
+
+        // Run 113: one or two quads whose vertices have no clip flags and share one world matrix use the same
+        // lean triangle emit as the terrain grid (no wrap/clip-cache/texcoord-tile loop per triangle).
+        const uint32_t span = hi - lo + 1;
+        Workload &workload = *batch.workload;
+        FramebufferPair &fbPair = *batch.fbPair;
+        auto &drawCall = state->drawCall;
+        auto &worldIndices = workload.drawData.worldIndices;
+        bool pairFast = batch.clipFast && (batch.clipFlags != nullptr) && (span <= 8) && (drawCall.tileCount <= 1) && (state->rdp->scissorStackSize > 0);
+        if (pairFast) {
+            for (uint32_t k = 0; k < span; ++k) {
+                if (clipFlags[k] != 0) {
+                    pairFast = false;
+                    break;
+                }
+            }
+        }
+        uint32_t pairGlobal[8];
+        uint16_t sharedWorld = 0;
+        if (pairFast) {
+            for (uint32_t k = 0; k < span; ++k) pairGlobal[k] = indices[lo + k];
+            sharedWorld = worldIndices[pairGlobal[0]];
+            for (uint32_t k = 1; k < span; ++k) {
+                if (worldIndices[pairGlobal[k]] != sharedWorld) {
+                    pairFast = false;
+                    break;
+                }
+            }
+        }
+        if (pairFast) {
+            static const bool s_wrapDrop = rs64env::on("ROGUESQ_F5_WRAP_DROP", true);
+            if (s_wrapDrop) {
+                const auto &pfw = workload.drawData.posFloats;
+                const uint32_t g0 = pairGlobal[0];
+                float mn0 = pfw[g0 * 3 + 0], mx0 = mn0;
+                float mn1 = pfw[g0 * 3 + 1], mx1 = mn1;
+                float mn2 = pfw[g0 * 3 + 2], mx2 = mn2;
+                for (uint32_t k = 1; k < span; ++k) {
+                    const uint32_t g = pairGlobal[k];
+                    const float x = pfw[g * 3 + 0], y = pfw[g * 3 + 1], z = pfw[g * 3 + 2];
+                    if (x < mn0) mn0 = x; else if (x > mx0) mx0 = x;
+                    if (y < mn1) mn1 = y; else if (y > mx1) mx1 = y;
+                    if (z < mn2) mn2 = z; else if (z > mx2) mx2 = z;
+                }
+                if (((mx0 - mn0) > 49152.0f) || ((mx1 - mn1) > 49152.0f) || ((mx2 - mn2) > 49152.0f)) {
+                    pairFast = false;
+                }
+            }
+        }
+        if (pairFast) {
+            auto &posScreen = workload.drawData.posScreen;
+            auto &tcFloats = workload.drawData.tcFloats;
+            auto &faceIndices = workload.drawData.faceIndices;
+            DrawCallTile *tile0 = (drawCall.tileCount == 1) ? &workload.drawData.callTiles[drawCall.tileIndex] : nullptr;
+            int32_t tileMinX = INT32_MAX, tileMinY = INT32_MAX, tileMaxX = INT32_MIN, tileMaxY = INT32_MIN;
+            bool tileUsed = false;
+            const FixedRect &scissorRect = state->rdp->scissorRectStack[state->rdp->scissorStackSize - 1];
+            const bool hasScissor = !scissorRect.isNull();
+            const bool zUpd = batch.zUpd;
+            const bool swapIndices = batch.swapIndices;
+            const bool usesCulling = batch.usesCulling;
+            uint16_t &minMatrix = drawCall.minWorldMatrix;
+            uint16_t &maxMatrix = drawCall.maxWorldMatrix;
+            uint32_t &triangleCount = drawCall.triangleCount;
+            auto fastTri = [&](uint32_t a, uint32_t b, uint32_t c) {
+                if (swapIndices) { const uint32_t sw = c; c = a; a = sw; }
+                const uint32_t ga = indices[a], gb = indices[b], gc = indices[c];
+                used[a] = used[b] = used[c] = true;
+                if (tile0 != nullptr) {
+                    tileUsed = true;
+                    const float ua = tcFloats[ga * 2 + 0], va = tcFloats[ga * 2 + 1];
+                    const float ub = tcFloats[gb * 2 + 0], vb = tcFloats[gb * 2 + 1];
+                    const float uc = tcFloats[gc * 2 + 0], vc = tcFloats[gc * 2 + 1];
+                    const int32_t mnx = int32_t(std::min(ua, std::min(ub, uc)));
+                    const int32_t mny = int32_t(std::min(va, std::min(vb, vc)));
+                    const int32_t mxx = riCeilToInt(std::max(ua, std::max(ub, uc)));
+                    const int32_t mxy = riCeilToInt(std::max(va, std::max(vb, vc)));
+                    if (mnx < tileMinX) tileMinX = mnx;
+                    if (mny < tileMinY) tileMinY = mny;
+                    if (mxx > tileMaxX) tileMaxX = mxx;
+                    if (mxy > tileMaxY) tileMaxY = mxy;
+                }
+                faceIndices.push_back(ga);
+                faceIndices.push_back(gb);
+                faceIndices.push_back(gc);
+                if (sharedWorld < minMatrix) minMatrix = sharedWorld;
+                if (sharedWorld > maxMatrix) maxMatrix = sharedWorld;
+                bool visibleTri = true;
+                if (usesCulling) {
+                    const hlslpp::float3 &pa = posScreen[ga];
+                    const hlslpp::float3 &pb = posScreen[gb];
+                    const hlslpp::float3 &pc = posScreen[gc];
+                    const float ux = float(pb[0]) - float(pa[0]);
+                    const float uy = float(pb[1]) - float(pa[1]);
+                    const float vx = float(pc[0]) - float(pa[0]);
+                    const float vy = float(pc[1]) - float(pa[1]);
+                    visibleTri = ((vx * uy - vy * ux) >= 0.0f);
+                }
+                if (visibleTri && hasScissor) {
+                    fbPair.scissorRect.merge(scissorRect);
+                    FixedRect drawRect;
+                    for (int i = 0; i < 3; ++i) {
+                        const hlslpp::float3 &v = posScreen[(i == 0) ? ga : ((i == 1) ? gb : gc)];
+                        const float x = float(v[0]), y = float(v[1]);
+                        drawRect.ulx = std::min(drawRect.ulx, int32_t(x * 4.0f));
+                        drawRect.uly = std::min(drawRect.uly, int32_t(y * 4.0f));
+                        drawRect.lrx = std::max(drawRect.lrx, riCeilToInt(x) * 4);
+                        drawRect.lry = std::max(drawRect.lry, riCeilToInt(y) * 4);
+                    }
+                    drawRect = scissorRect.intersection(drawRect);
+                    if (!drawRect.isNull()) {
+                        fbPair.drawColorRect.merge(drawRect);
+                        if (zUpd) {
+                            fbPair.drawDepthRect.merge(drawRect);
+                        }
+                    }
+                }
+                triangleCount++;
+            };
+            fastTri(a0, b0, c0);
+            if (two) {
+                fastTri(uint32_t(a1), uint32_t(b1), uint32_t(c1));
+            }
+            if ((tile0 != nullptr) && tileUsed) {
+                tile0->minTexcoord.x = std::min(tile0->minTexcoord.x, tileMinX);
+                tile0->minTexcoord.y = std::min(tile0->minTexcoord.y, tileMinY);
+                tile0->maxTexcoord.x = std::max(tile0->maxTexcoord.x, tileMaxX);
+                tile0->maxTexcoord.y = std::max(tile0->maxTexcoord.y, tileMaxY);
+            }
+            return;
+        }
+        drawPreparedTri(batch, a0, b0, c0, false, nullptr);
+        if (two) {
+            drawPreparedTri(batch, uint32_t(a1), uint32_t(b1), uint32_t(c1), false, nullptr);
+        }
+    }
+
+    void RSP::drawIndexedTriGrid(uint32_t baseSlot, uint32_t cellsPerSide) {
+        const uint32_t cols = cellsPerSide + 1;
+        const uint32_t gridVerts = cols * cols;
+        if ((baseSlot + gridVerts) > RSP_MAX_VERTICES) {
+            for (uint32_t rr = 0; rr < cellsPerSide; ++rr) {
+                for (uint32_t cc = 0; cc < cellsPerSide; ++cc) {
+                    const uint32_t v0 = baseSlot + rr * cols + cc;
+                    const uint32_t v2 = baseSlot + (rr + 1) * cols + cc;
+                    drawIndexedTri(v0, v2 + 1, v2);
+                    drawIndexedTri(v0, v0 + 1, v2 + 1);
+                }
+            }
+            return;
+        }
+#ifdef __SWITCH__
+        if (ri_prof_on()) {
+            for (uint32_t rr = 0; rr < cellsPerSide; ++rr) {
+                for (uint32_t cc = 0; cc < cellsPerSide; ++cc) {
+                    const uint32_t v0 = baseSlot + rr * cols + cc;
+                    const uint32_t v2 = baseSlot + (rr + 1) * cols + cc;
+                    drawIndexedTri(v0, v2 + 1, v2);
+                    drawIndexedTri(v0, v0 + 1, v2 + 1);
+                }
+            }
+            return;
+        }
+#endif
+        TriBatch batch = beginTriBatch();
+        uint8_t clipFlags[RSP_MAX_VERTICES];
+        setupTriBatchClip(batch, baseSlot, gridVerts, clipFlags);
+
+        // Run 111: the whole grid is one vertex batch under one transform, so a cell whose four corners have no clip flags
+        // (most terrain cells) skips the per-triangle clip-cache, wrap-drop, near-crossing and tile lookup work of drawPreparedTri.
+        // Cells with any flag, or grids with a wide span, mixed world indices or more than one tile, keep the general path.
+        Workload &workload = *batch.workload;
+        FramebufferPair &fbPair = *batch.fbPair;
+        auto &drawCall = state->drawCall;
+        auto &posScreen = workload.drawData.posScreen;
+        auto &posFloats = workload.drawData.posFloats;
+        auto &tcFloats = workload.drawData.tcFloats;
+        auto &worldIndices = workload.drawData.worldIndices;
+        auto &faceIndices = workload.drawData.faceIndices;
+        bool gridFast = batch.clipFast && (batch.clipFlags != nullptr) && (drawCall.tileCount <= 1) && (state->rdp->scissorStackSize > 0);
+        if (gridFast) {
+            static const bool s_wrapDrop = rs64env::on("ROGUESQ_F5_WRAP_DROP", true);
+            if (s_wrapDrop) {
+                const uint32_t g0 = indices[baseSlot];
+                float mn0 = posFloats[g0 * 3 + 0], mx0 = mn0;
+                float mn1 = posFloats[g0 * 3 + 1], mx1 = mn1;
+                float mn2 = posFloats[g0 * 3 + 2], mx2 = mn2;
+                for (uint32_t k = 1; k < gridVerts; ++k) {
+                    const uint32_t g = indices[baseSlot + k];
+                    const float x = posFloats[g * 3 + 0], y = posFloats[g * 3 + 1], z = posFloats[g * 3 + 2];
+                    if (x < mn0) mn0 = x; else if (x > mx0) mx0 = x;
+                    if (y < mn1) mn1 = y; else if (y > mx1) mx1 = y;
+                    if (z < mn2) mn2 = z; else if (z > mx2) mx2 = z;
+                }
+                if (((mx0 - mn0) > 49152.0f) || ((mx1 - mn1) > 49152.0f) || ((mx2 - mn2) > 49152.0f)) {
+                    gridFast = false;
+                }
+            }
+        }
+        uint16_t sharedWorld = 0;
+        if (gridFast) {
+            sharedWorld = worldIndices[indices[baseSlot]];
+            for (uint32_t k = 1; k < gridVerts; ++k) {
+                if (worldIndices[indices[baseSlot + k]] != sharedWorld) {
+                    gridFast = false;
+                    break;
+                }
+            }
+        }
+        if (!gridFast) {
+            for (uint32_t rr = 0; rr < cellsPerSide; ++rr) {
+                for (uint32_t cc = 0; cc < cellsPerSide; ++cc) {
+                    const uint32_t v0 = baseSlot + rr * cols + cc;
+                    const uint32_t v2 = baseSlot + (rr + 1) * cols + cc;
+                    drawPreparedTri(batch, v0, v2 + 1, v2, false, nullptr);
+                    drawPreparedTri(batch, v0, v0 + 1, v2 + 1, false, nullptr);
+                }
+            }
+            return;
+        }
+
+        DrawCallTile *tile0 = (drawCall.tileCount == 1) ? &workload.drawData.callTiles[drawCall.tileIndex] : nullptr;
+        int32_t tileMinX = INT32_MAX, tileMinY = INT32_MAX, tileMaxX = INT32_MIN, tileMaxY = INT32_MIN;
+        bool tileUsed = false;
+        const FixedRect &scissorRect = state->rdp->scissorRectStack[state->rdp->scissorStackSize - 1];
+        const bool hasScissor = !scissorRect.isNull();
+        const bool zUpd = batch.zUpd;
+        const bool swapIndices = batch.swapIndices;
+        const bool usesCulling = batch.usesCulling;
+        uint16_t &minMatrix = drawCall.minWorldMatrix;
+        uint16_t &maxMatrix = drawCall.maxWorldMatrix;
+        uint32_t &triangleCount = drawCall.triangleCount;
+        auto fastTri = [&](uint32_t a, uint32_t b, uint32_t c) {
+            if (swapIndices) { const uint32_t sw = c; c = a; a = sw; }
+            const uint32_t ga = indices[a], gb = indices[b], gc = indices[c];
+            used[a] = used[b] = used[c] = true;
+            if (tile0 != nullptr) {
+                tileUsed = true;
+                const float ua = tcFloats[ga * 2 + 0], va = tcFloats[ga * 2 + 1];
+                const float ub = tcFloats[gb * 2 + 0], vb = tcFloats[gb * 2 + 1];
+                const float uc = tcFloats[gc * 2 + 0], vc = tcFloats[gc * 2 + 1];
+                const int32_t mnx = int32_t(std::min(ua, std::min(ub, uc)));
+                const int32_t mny = int32_t(std::min(va, std::min(vb, vc)));
+                const int32_t mxx = riCeilToInt(std::max(ua, std::max(ub, uc)));
+                const int32_t mxy = riCeilToInt(std::max(va, std::max(vb, vc)));
+                if (mnx < tileMinX) tileMinX = mnx;
+                if (mny < tileMinY) tileMinY = mny;
+                if (mxx > tileMaxX) tileMaxX = mxx;
+                if (mxy > tileMaxY) tileMaxY = mxy;
+            }
+            faceIndices.push_back(ga);
+            faceIndices.push_back(gb);
+            faceIndices.push_back(gc);
+            if (sharedWorld < minMatrix) minMatrix = sharedWorld;
+            if (sharedWorld > maxMatrix) maxMatrix = sharedWorld;
+            bool visibleTri = true;
+            if (usesCulling) {
+                const hlslpp::float3 &pa = posScreen[ga];
+                const hlslpp::float3 &pb = posScreen[gb];
+                const hlslpp::float3 &pc = posScreen[gc];
+                const float ux = float(pb[0]) - float(pa[0]);
+                const float uy = float(pb[1]) - float(pa[1]);
+                const float vx = float(pc[0]) - float(pa[0]);
+                const float vy = float(pc[1]) - float(pa[1]);
+                visibleTri = ((vx * uy - vy * ux) >= 0.0f);
+            }
+            if (visibleTri && hasScissor) {
+                fbPair.scissorRect.merge(scissorRect);
+                FixedRect drawRect;
+                for (int i = 0; i < 3; ++i) {
+                    const hlslpp::float3 &v = posScreen[(i == 0) ? ga : ((i == 1) ? gb : gc)];
+                    const float x = float(v[0]), y = float(v[1]);
+                    drawRect.ulx = std::min(drawRect.ulx, int32_t(x * 4.0f));
+                    drawRect.uly = std::min(drawRect.uly, int32_t(y * 4.0f));
+                    drawRect.lrx = std::max(drawRect.lrx, riCeilToInt(x) * 4);
+                    drawRect.lry = std::max(drawRect.lry, riCeilToInt(y) * 4);
+                }
+                drawRect = scissorRect.intersection(drawRect);
+                if (!drawRect.isNull()) {
+                    fbPair.drawColorRect.merge(drawRect);
+                    if (zUpd) {
+                        fbPair.drawDepthRect.merge(drawRect);
+                    }
+                }
+            }
+            triangleCount++;
+        };
+        for (uint32_t rr = 0; rr < cellsPerSide; ++rr) {
+            const uint32_t row = rr * cols;
+            for (uint32_t cc = 0; cc < cellsPerSide; ++cc) {
+                const uint32_t k0 = row + cc;
+                const uint32_t k1 = k0 + 1;
+                const uint32_t k2 = k0 + cols;
+                const uint32_t k3 = k2 + 1;
+                if ((clipFlags[k0] | clipFlags[k1] | clipFlags[k2] | clipFlags[k3]) != 0) {
+                    drawPreparedTri(batch, baseSlot + k0, baseSlot + k3, baseSlot + k2, false, nullptr);
+                    drawPreparedTri(batch, baseSlot + k0, baseSlot + k1, baseSlot + k3, false, nullptr);
+                    continue;
+                }
+                fastTri(baseSlot + k0, baseSlot + k3, baseSlot + k2);
+                fastTri(baseSlot + k0, baseSlot + k1, baseSlot + k3);
+            }
+        }
+        if ((tile0 != nullptr) && tileUsed) {
+            tile0->minTexcoord.x = std::min(tile0->minTexcoord.x, tileMinX);
+            tile0->minTexcoord.y = std::min(tile0->minTexcoord.y, tileMinY);
+            tile0->maxTexcoord.x = std::max(tile0->maxTexcoord.x, tileMaxX);
+            tile0->maxTexcoord.y = std::max(tile0->maxTexcoord.y, tileMaxY);
+        }
     }
 
     void RSP::drawIndexedTri(uint32_t a, uint32_t b, uint32_t c) {

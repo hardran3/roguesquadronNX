@@ -591,6 +591,7 @@ void poison_moved(uint8_t* rdram) {
         for (uint32_t a = r.lo; a < r.hi; ++a) {
             rdram[(a - 0x80000000u) ^ 3] = kRelocPoison;
         }
+        rs64::mips::mark(r.lo, r.hi - r.lo);
     }
 }
 

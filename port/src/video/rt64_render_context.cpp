@@ -1350,7 +1350,7 @@ public:
         app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
         app->userConfig.aspectRatio = UC::AspectRatio::Expand;
         app->userConfig.resolution = UC::Resolution::Manual;
-        app->userConfig.resolutionMultiplier = 2.0;
+        app->userConfig.resolutionMultiplier = rs64::video::kSwitch720pMultiplier;
         app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
         app->userConfig.filtering = UC::Filtering::Linear;
         app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
@@ -1372,6 +1372,10 @@ public:
 #endif
         video_cfg_path_ = cfgPath;                           // enables F1-menu save-back
         rs64::video::LoadResult lr = rs64::video::load(app->userConfig, cfgPath);
+#ifdef __SWITCH__
+        // Switch RESOLUTION offers N64 and 720p only: map AUTO and old 1X-4X values.
+        rs64::video::normalize_switch_resolution(app->userConfig);
+#endif
 
         if (lr.loaded) {
             fprintf(stderr, "[RT64] loaded %s%s\n", cfgPath.c_str(),
@@ -1398,27 +1402,34 @@ public:
         try { saved = rs64::video::to_friendly(app->userConfig); } catch (...) {}
 
         apply_replay_display();
+#ifdef __SWITCH__
+        // A replay can restore an old resolution value; keep the Switch choices after it.
+        rs64::video::normalize_switch_resolution(app->userConfig);
+#endif
         rs64::video::apply_env_overrides(app->userConfig);
 
 #ifdef __SWITCH__
 
         // Fixed Switch renderer values. Widescreen, resolution and HUD placement come from roguesq_video.json.
         app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
-        // AUTO is not offered on Switch; use 2X if a copied config asks for it.
+        // AUTO is not offered on Switch; use 720p if a copied config asks for it.
         if (app->userConfig.resolution == UC::Resolution::WindowIntegerScale) {
             app->userConfig.resolution = UC::Resolution::Manual;
-            app->userConfig.resolutionMultiplier = 2.0;
+            app->userConfig.resolutionMultiplier = rs64::video::kSwitch720pMultiplier;
         }
         app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
         app->userConfig.filtering = UC::Filtering::Linear;
-        app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
+        // ROGUESQ_THREE_POINT=0|1 overrides the Switch texture filter setting (test knob).
+        if (env_str("ROGUESQ_THREE_POINT") == nullptr) {
+            app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
+        }
         app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
         app->userConfig.antialiasing = UC::Antialiasing::None;
         app->userConfig.developerMode = false;
         app->userConfig.idleWorkActive = false;
         app->userConfig.vsync = true;
-        app->userConfig.refreshRate = UC::RefreshRate::Original;
-        app->userConfig.refreshRateTarget = 60;
+        // Frame interpolation stays off on Switch; FRAME LIMIT offers 30 or 60 frames a second (60 by default).
+        rs64::video::clamp_switch_frame_limit(app->userConfig);
         rs64::video::set_framebuffer_writeback(false);
         // The whole-map terrain pass causes a GPU page fault on deko3d. Keep the game's own terrain until that pass is fixed.
         rs64::video::set_legacy_terrain(true);

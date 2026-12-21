@@ -1,5 +1,6 @@
 #include "game/menus/menu_config.h"
 #include "game/menus/menu_config_internal.h"
+#include "util/rdram_words.h"
 
 #include <algorithm>
 #include <atomic>
@@ -1028,18 +1029,16 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
 #ifdef __SWITCH__
         { "switch_resolution", { [] {
                                       const int v = rs64::video::display_value(rs64::video::Display::Resolution);
-                                      return (v >= 1 && v <= 4) ? v - 1 : -1;
+                                      return (v >= 0 && v < 2) ? v : -1;
                                   },
-                                  [] {
-                                      for (int i = 0; i < 2; ++i) {
-                                          rs64::video::step_display(rs64::video::Display::Resolution);
-                                          if (rs64::video::display_value(rs64::video::Display::Resolution) != 0) break;
-                                      }
-                                  },
+                                  [] { rs64::video::step_display(rs64::video::Display::Resolution); },
                                   [](int i) {
-                                      static const char* const kText[4] = { "1X", "2X", "3X", "4X" };
-                                      return (i >= 0 && i < 4) ? std::string(kText[i]) : std::string("CUSTOM");
+                                      static const char* const kText[2] = { "N64", "720p" };
+                                      return (i >= 0 && i < 2) ? std::string(kText[i]) : std::string("CUSTOM");
                                   } } },
+        { "frame_limit", { [] { return rs64::video::frame_limit() == 30 ? 0 : 1; },
+                           [] { rs64::video::step_frame_limit(); },
+                           [](int i) { return std::string(i == 0 ? "30 FPS" : "60 FPS"); } } },
 #endif
         { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
         { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
@@ -1593,6 +1592,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
 
     rdram[(off + (uint32_t)n) ^ 3] = 0;
     uint32_t vaddr = off + 0x80000000u;
+    rs64::mips::mark(vaddr, (uint32_t)n + 1);
     cache.emplace(s, vaddr);
 
     return vaddr;
@@ -1705,6 +1705,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
     for (size_t i = 0; i < n; ++i) rdram[(off + (uint32_t)i) ^ 3] = (uint8_t)s[i];
 
     rdram[(off + (uint32_t)n) ^ 3] = 0;
+    rs64::mips::mark(vaddr, (uint32_t)n + 1);
 }
 
 // Custom mod pages get their own menu ids from 13 (setupMenuData skips its per-menu builders for them; the build hook supplies the entry count).

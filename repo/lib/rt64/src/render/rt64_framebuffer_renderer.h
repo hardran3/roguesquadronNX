@@ -393,6 +393,10 @@ namespace RT64 {
             // Per frame: each chunk's LOD (0xFF culled) then the per-LOD chunk lists (gChunks); lodBase/lodCount index the lists.
             std::unique_ptr<RenderBuffer> chunks;
             uint32_t chunksCapacity = 0;
+            // The skirt draw's cell words: each block of the water grid (map plus margin), each of its chunkCells x chunkCells cells' cellLayers
+            // word in quad order. Written into gChunks at RS64TerrainCellWordsBase (the water branch's own cellLayers read faulted the GPU).
+            std::vector<uint32_t> cellWords;
+            bool chunksWordsPending = true;
             static constexpr uint32_t MaxLods = 8;
             uint32_t lodBase[MaxLods] = {}, lodCount[MaxLods] = {};
             // The water draw's visible blocks in gChunks.
@@ -405,6 +409,8 @@ namespace RT64 {
         std::shared_ptr<const rs64lights::TerrainMap> rs64TerrainMap;
         rs64lights::TerrainPassFrame rs64TerrainFrame;
         interop::RS64TerrainCB rs64TerrainCB = {};
+        // Sizes of the anchor draw's buffers, for ROGUESQ_TERRAIN_LOG.
+        size_t rs64TerrainWorldCount = 0, rs64TerrainViewProjCount = 0, rs64TerrainFogCount = 0;
         // The anchor's record space to clip space this frame (world * viewProj, row vectors), for chunk culling and LOD.
         hlslpp::float4x4 rs64TerrainMvp = hlslpp::float4x4(0.0f);
 
@@ -521,14 +527,14 @@ namespace RT64 {
 
         // GPU time of the RS64 passes (ROGUESQ_LOG_RT_TIMING=1): begin/end timestamp pairs per pass, averaged and logged every 30 workloads.
         // Passes may nest (terrain draws inside the scene): each pass opened with Mark closes on the next Mark with the same pass.
-        enum RS64TimingPass : uint8_t { RS64TimeScene, RS64TimeTerrain, RS64TimeTris, RS64TimeRects, RS64TimeEmissive, RS64TimeOther, RS64TimeShadows, RS64TimeFog, RS64TimeLights, RS64TimeTrace, RS64TimeTemporal, RS64TimeBlur, RS64TimeCount };
+        enum RS64TimingPass : uint8_t { RS64TimeScene, RS64TimeTerrain, RS64TimeTris, RS64TimeRects, RS64TimeEmissive, RS64TimeOther, RS64TimeShadows, RS64TimeFog, RS64TimeLights, RS64TimeTrace, RS64TimeTemporal, RS64TimeBlur, RS64TimeMirror, RS64TimeMSAA, RS64TimeCount };
         // Per-workload draw counts by type (tris, rects, other, emissive) for the same log line.
         // [0..3] draws, [4..7] faces, [8..11] vertices.
         uint32_t rs64FrameCounts[12] = {};
         // Per-workload merge-block reasons (first blocking rule for each unmerged draw), see rt-merge log.
         uint32_t rs64FrameMerge[16] = {};
-        static constexpr uint32_t Rs64TimingMaxMarks = 1024;
-        static constexpr uint32_t Rs64TimingMaxPairs = 512;
+        static constexpr uint32_t Rs64TimingMaxMarks = 2048;
+        static constexpr uint32_t Rs64TimingMaxPairs = 1024;
         static constexpr uint32_t Rs64TimingMaxOpen = 8;
         std::unique_ptr<RenderQueryPool> rs64TimingPool;
         uint32_t rs64TimingMarks = 0;
@@ -539,6 +545,7 @@ namespace RT64 {
         uint32_t rs64TimingPairStart[Rs64TimingMaxPairs] = {};
         uint32_t rs64TimingPairEnd[Rs64TimingMaxPairs] = {};
         uint32_t rs64TimingPairs = 0;
+        int rs64TestMode = -1; // ROGUESQ_TEST_AB: current A/B mode (see rs64TimingBegin), -1 when off.
         double rs64TimingSum[RS64TimeCount] = {};
         double rs64TimingCountSum[12] = {};
         double rs64TimingMergeSum[16] = {};

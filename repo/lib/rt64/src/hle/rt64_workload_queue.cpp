@@ -1157,10 +1157,11 @@ namespace RT64 {
                     const auto now = std::chrono::steady_clock::now();
                     if (std::chrono::duration<double>(now - s_catStart).count() >= 1.0) {
                         const double n = double(s_catFrames);
-                        std::fprintf(stderr, "[gpu-pass] avg ms over %u renders: endfb=%.2f setup=%.2f ops=%.2f copy=%.2f draw=%.2f other=%.2f total=%.2f\n",
+                        std::fprintf(stderr, "[gpu-pass] avg ms over %u renders: endfb=%.2f setup=%.2f ops=%.2f copy=%.2f draw=%.2f other=%.2f total=%.2f mode=%d\n",
                             s_catFrames, s_catSum[kCatEndFb] / n, s_catSum[kCatSetup] / n, s_catSum[kCatOps] / n,
                             s_catSum[kCatCopy] / n, s_catSum[kCatDraw] / n, s_catSum[kCatOther] / n,
-                            (s_catSum[kCatEndFb] + s_catSum[kCatSetup] + s_catSum[kCatOps] + s_catSum[kCatCopy] + s_catSum[kCatDraw] + s_catSum[kCatOther]) / n);
+                            (s_catSum[kCatEndFb] + s_catSum[kCatSetup] + s_catSum[kCatOps] + s_catSum[kCatCopy] + s_catSum[kCatDraw] + s_catSum[kCatOther]) / n,
+                            framebufferRenderer->rs64TestMode);
                         for (double &v : s_catSum) {
                             v = 0.0;
                         }

@@ -41,6 +41,7 @@ GAME_PATHS = [
     "src/video/render_diag.cpp",
     "src/video/rt64_render_context.cpp",
     "src/video/video_config.cpp",
+    "src/video/video_config.h",
     "tools/d3d11/shader_combos.txt",
 ]
 

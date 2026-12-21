@@ -1,5 +1,4 @@
 diff --git a/include/recomp.h b/include/recomp.h
-index 73f3e73..5134109 100644
 --- a/include/recomp.h
 +++ b/include/recomp.h
 @@ -27,7 +27,13 @@
@@ -17,3 +16,134 @@ index 73f3e73..5134109 100644
  
      // There's no FENV_ACCESS pragma in gcc, so this can be empty.
      #define SET_FENV_ACCESS()
+@@ -135,9 +141,38 @@
+ #define MEM_BU(offset, reg) \
+     (*(uint8_t*)(rdram + RDRAM_OFFSET(((reg) + (offset)) ^ 3)))
+ 
++// Switch dirty-page marking of game RAM (port/switch/rdram_dirty.h). Other builds do nothing.
++#ifdef __SWITCH__
++#include "rdram_dirty.h"
++#else
++#define RS64_RDRAM_MARK(addr) ((void)0)
++#define RS64_RDRAM_MARK_RANGE(guest_addr, len) ((void)0)
++#endif
++
++// Stores emitted by N64Recomp (see process_store_op in cgenerator.cpp). Same write as
++// assigning through MEM_W/MEM_H/MEM_B, plus the Switch dirty-page mark.
++#define MEM_W_STORE(offset, reg, val) do { \
++    const gpr rs64_store_addr = (gpr)((reg) + (offset)); \
++    MEM_W(0, rs64_store_addr) = (val); \
++    RS64_RDRAM_MARK((uint32_t)rs64_store_addr); \
++} while (0)
++
++#define MEM_H_STORE(offset, reg, val) do { \
++    const gpr rs64_store_addr = (gpr)((reg) + (offset)); \
++    MEM_H(0, rs64_store_addr) = (val); \
++    RS64_RDRAM_MARK((uint32_t)rs64_store_addr); \
++} while (0)
++
++#define MEM_B_STORE(offset, reg, val) do { \
++    const gpr rs64_store_addr = (gpr)((reg) + (offset)); \
++    MEM_B(0, rs64_store_addr) = (val); \
++    RS64_RDRAM_MARK((uint32_t)rs64_store_addr); \
++} while (0)
++
+ #define SD(val, offset, reg) { \
+     *(uint32_t*)(rdram + RDRAM_OFFSET(((reg) + (offset) + 4))) = (uint32_t)((gpr)(val) >> 0); \
+     *(uint32_t*)(rdram + RDRAM_OFFSET(((reg) + (offset) + 0))) = (uint32_t)((gpr)(val) >> 32); \
++    RS64_RDRAM_MARK((uint32_t)((gpr)(reg) + (gpr)(offset))); \
+ }
+ 
+ static inline uint64_t load_doubleword(uint8_t* rdram, gpr reg, gpr offset) {
+@@ -198,6 +233,7 @@
+     uint32_t masked_initial_value = initial_value & ~(0xFFFFFFFFu >> (misalignment * 8));
+     uint32_t shifted_input_value = ((uint32_t)val) >> (misalignment * 8);
+     MEM_W(0, word_address) = masked_initial_value | shifted_input_value;
++    RS64_RDRAM_MARK((uint32_t)word_address);
+ }
+ 
+ static inline void do_swr(uint8_t* rdram, gpr offset, gpr reg, gpr val) {
+@@ -213,6 +249,7 @@
+     uint32_t masked_initial_value = initial_value & ~(0xFFFFFFFFu << (24 - misalignment * 8));
+     uint32_t shifted_input_value = ((uint32_t)val) << (24 - misalignment * 8);
+     MEM_W(0, word_address) = masked_initial_value | shifted_input_value;
++    RS64_RDRAM_MARK((uint32_t)word_address);
+ }
+ 
+ static inline gpr do_ldl(uint8_t* rdram, gpr initial_value, gpr offset, gpr reg) {
+@@ -266,6 +303,7 @@
+ 
+     MEM_W(0, dword_address + 4) = lo;
+     MEM_W(0, dword_address + 0) = hi;
++    RS64_RDRAM_MARK((uint32_t)dword_address);
+ }
+ 
+ static inline void do_sdr(uint8_t* rdram, gpr offset, gpr reg, gpr val) {
+@@ -287,6 +325,7 @@
+ 
+     MEM_W(0, dword_address + 4) = lo;
+     MEM_W(0, dword_address + 0) = hi;
++    RS64_RDRAM_MARK((uint32_t)dword_address);
+ }
+ 
+ static inline uint32_t get_cop1_cs() {
+diff --git a/src/cgenerator.cpp b/src/cgenerator.cpp
+--- a/src/cgenerator.cpp
++++ b/src/cgenerator.cpp
+@@ -609,6 +609,7 @@
+         Func,
+         FuncWithRdram,
+         Assignment,
++        Store,
+     };
+ 
+     StoreSyntax syntax;
+@@ -628,8 +629,8 @@
+             syntax = StoreSyntax::FuncWithRdram;
+             break;
+         case StoreOpType::SW:
+-            func_text = "MEM_W";
+-            syntax = StoreSyntax::Assignment;
++            func_text = "MEM_W_STORE";
++            syntax = StoreSyntax::Store;
+             break;
+         case StoreOpType::SWL:
+             func_text = "do_swl";
+@@ -640,20 +641,20 @@
+             syntax = StoreSyntax::FuncWithRdram;
+             break;
+         case StoreOpType::SH:
+-            func_text = "MEM_H";
+-            syntax = StoreSyntax::Assignment;
++            func_text = "MEM_H_STORE";
++            syntax = StoreSyntax::Store;
+             break;
+         case StoreOpType::SB:
+-            func_text = "MEM_B";
+-            syntax = StoreSyntax::Assignment;
++            func_text = "MEM_B_STORE";
++            syntax = StoreSyntax::Store;
+             break;
+         case StoreOpType::SDC1:
+             func_text = "SD";
+             syntax = StoreSyntax::Func;
+             break;
+         case StoreOpType::SWC1:
+-            func_text = "MEM_W";
+-            syntax = StoreSyntax::Assignment;
++            func_text = "MEM_W_STORE";
++            syntax = StoreSyntax::Store;
+             break;
+         default:
+             throw std::runtime_error("Unhandled store op");
+@@ -669,5 +670,8 @@
+         case StoreSyntax::Assignment:
+             fmt::print(output_file, "{}({}, {}) = {};\n", func_text, imm_str, base_str, value_input);
+             break;
+-    }
+-}
++        case StoreSyntax::Store:
++            fmt::print(output_file, "{}({}, {}, {});\n", func_text, imm_str, base_str, value_input);
++            break;
++    }
++}

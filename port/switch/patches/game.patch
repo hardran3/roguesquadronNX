@@ -1,8 +1,15 @@
 diff --git a/src/game/menus/menu_config.cpp b/src/game/menus/menu_config.cpp
-index c313da1..5a23222 100644
+index c313da1..8f07114 100644
 --- a/src/game/menus/menu_config.cpp
 +++ b/src/game/menus/menu_config.cpp
-@@ -622,11 +622,19 @@ std::vector<std::pair<std::string, std::string>> menu_files()
+@@ -1,5 +1,6 @@
+ #include "game/menus/menu_config.h"
+ #include "game/menus/menu_config_internal.h"
++#include "util/rdram_words.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -622,11 +623,19 @@ std::vector<std::pair<std::string, std::string>> menu_files()
      return files;
  }
  
@@ -22,30 +29,44 @@ index c313da1..5a23222 100644
      for (const auto& [text, mod_id] : files) apply_json_text(m, text, mod_id, lang);
  
      // A later button with the same id replaces the earlier one in place; id-less buttons are always kept.
-@@ -1017,6 +1025,22 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
+@@ -1017,6 +1026,20 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
                                      [] { rs64::video::set_terrain_tessellation(kTessellationSteps[(tessellation_step() + 1) % kTessellationStepCount]); },
                                      [](int i) { return tessellation_step_text(i); } } },
          { "resolution", display_cycle(rs64::video::Display::Resolution) },
 +#ifdef __SWITCH__
 +        { "switch_resolution", { [] {
 +                                      const int v = rs64::video::display_value(rs64::video::Display::Resolution);
-+                                      return (v >= 1 && v <= 4) ? v - 1 : -1;
++                                      return (v >= 0 && v < 2) ? v : -1;
 +                                  },
-+                                  [] {
-+                                      for (int i = 0; i < 2; ++i) {
-+                                          rs64::video::step_display(rs64::video::Display::Resolution);
-+                                          if (rs64::video::display_value(rs64::video::Display::Resolution) != 0) break;
-+                                      }
-+                                  },
++                                  [] { rs64::video::step_display(rs64::video::Display::Resolution); },
 +                                  [](int i) {
-+                                      static const char* const kText[4] = { "1X", "2X", "3X", "4X" };
-+                                      return (i >= 0 && i < 4) ? std::string(kText[i]) : std::string("CUSTOM");
++                                      static const char* const kText[2] = { "N64", "720p" };
++                                      return (i >= 0 && i < 2) ? std::string(kText[i]) : std::string("CUSTOM");
 +                                  } } },
++        { "frame_limit", { [] { return rs64::video::frame_limit() == 30 ? 0 : 1; },
++                           [] { rs64::video::step_frame_limit(); },
++                           [](int i) { return std::string(i == 0 ? "30 FPS" : "60 FPS"); } } },
 +#endif
          { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
          { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
          { "texture_filter", display_cycle(rs64::video::Display::TextureFilter) },
-@@ -2088,12 +2112,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+@@ -1569,6 +1592,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
+ 
+     rdram[(off + (uint32_t)n) ^ 3] = 0;
+     uint32_t vaddr = off + 0x80000000u;
++    rs64::mips::mark(vaddr, (uint32_t)n + 1);
+     cache.emplace(s, vaddr);
+ 
+     return vaddr;
+@@ -1681,6 +1705,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
+     for (size_t i = 0; i < n; ++i) rdram[(off + (uint32_t)i) ^ 3] = (uint8_t)s[i];
+ 
+     rdram[(off + (uint32_t)n) ^ 3] = 0;
++    rs64::mips::mark(vaddr, (uint32_t)n + 1);
+ }
+ 
+ // Custom mod pages get their own menu ids from 13 (setupMenuData skips its per-menu builders for them; the build hook supplies the entry count).
+@@ -2088,12 +2113,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
          return false;
      }
  
@@ -191,7 +212,7 @@ index c5860ec..f4a0760 100644
          s_frames = 0;
          s_pres_sum = s_pres_max = 0;
 diff --git a/src/video/rt64_render_context.cpp b/src/video/rt64_render_context.cpp
-index 4a8ed05..0e89beb 100644
+index 4a8ed05..5700eed 100644
 --- a/src/video/rt64_render_context.cpp
 +++ b/src/video/rt64_render_context.cpp
 @@ -50,6 +50,12 @@ extern SDL_Window* g_sdl_window;
@@ -238,7 +259,7 @@ index 4a8ed05..0e89beb 100644
          app = std::make_unique<RT64::Application>(appCore, appConfig);
  
          // F1 inspector: default on in Debug, off in Release. ROGUESQ_HLE_DEV_MODE=0/1 overrides.
-@@ -1329,8 +1345,31 @@ public:
+@@ -1329,10 +1345,37 @@ public:
  
  #endif
  
@@ -247,7 +268,7 @@ index 4a8ed05..0e89beb 100644
 +        app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
 +        app->userConfig.aspectRatio = UC::AspectRatio::Expand;
 +        app->userConfig.resolution = UC::Resolution::Manual;
-+        app->userConfig.resolutionMultiplier = 2.0;
++        app->userConfig.resolutionMultiplier = rs64::video::kSwitch720pMultiplier;
 +        app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
 +        app->userConfig.filtering = UC::Filtering::Linear;
 +        app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
@@ -269,30 +290,45 @@ index 4a8ed05..0e89beb 100644
 +#endif
          video_cfg_path_ = cfgPath;                           // enables F1-menu save-back
          rs64::video::LoadResult lr = rs64::video::load(app->userConfig, cfgPath);
++#ifdef __SWITCH__
++        // Switch RESOLUTION offers N64 and 720p only: map AUTO and old 1X-4X values.
++        rs64::video::normalize_switch_resolution(app->userConfig);
++#endif
  
-@@ -1361,6 +1400,36 @@ public:
+         if (lr.loaded) {
+             fprintf(stderr, "[RT64] loaded %s%s\n", cfgPath.c_str(),
+@@ -1359,8 +1402,45 @@ public:
+         try { saved = rs64::video::to_friendly(app->userConfig); } catch (...) {}
+ 
          apply_replay_display();
++#ifdef __SWITCH__
++        // A replay can restore an old resolution value; keep the Switch choices after it.
++        rs64::video::normalize_switch_resolution(app->userConfig);
++#endif
          rs64::video::apply_env_overrides(app->userConfig);
  
 +#ifdef __SWITCH__
 +
 +        // Fixed Switch renderer values. Widescreen, resolution and HUD placement come from roguesq_video.json.
 +        app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
-+        // AUTO is not offered on Switch; use 2X if a copied config asks for it.
++        // AUTO is not offered on Switch; use 720p if a copied config asks for it.
 +        if (app->userConfig.resolution == UC::Resolution::WindowIntegerScale) {
 +            app->userConfig.resolution = UC::Resolution::Manual;
-+            app->userConfig.resolutionMultiplier = 2.0;
++            app->userConfig.resolutionMultiplier = rs64::video::kSwitch720pMultiplier;
 +        }
 +        app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
 +        app->userConfig.filtering = UC::Filtering::Linear;
-+        app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
++        // ROGUESQ_THREE_POINT=0|1 overrides the Switch texture filter setting (test knob).
++        if (env_str("ROGUESQ_THREE_POINT") == nullptr) {
++            app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
++        }
 +        app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
 +        app->userConfig.antialiasing = UC::Antialiasing::None;
 +        app->userConfig.developerMode = false;
 +        app->userConfig.idleWorkActive = false;
 +        app->userConfig.vsync = true;
-+        app->userConfig.refreshRate = UC::RefreshRate::Original;
-+        app->userConfig.refreshRateTarget = 60;
++        // Frame interpolation stays off on Switch; FRAME LIMIT offers 30 or 60 frames a second (60 by default).
++        rs64::video::clamp_switch_frame_limit(app->userConfig);
 +        rs64::video::set_framebuffer_writeback(false);
 +        // The whole-map terrain pass causes a GPU page fault on deko3d. Keep the game's own terrain until that pass is fixed.
 +        rs64::video::set_legacy_terrain(true);
@@ -307,7 +343,7 @@ index 4a8ed05..0e89beb 100644
          // Keys a replay or ROGUESQ_* var changed: a save writes the player's value back unless the player changes the key in game.
          try {
              const json live = rs64::video::to_friendly(app->userConfig);
-@@ -1999,7 +2068,12 @@ private:
+@@ -1999,7 +2079,12 @@ private:
          static const bool s_fb_copy_gpu = env_on("ROGUESQ_FB_COPY_GPU", true);
  
          app->emulatorConfig.framebuffer.copyWithGPU = s_fb_copy_gpu;
@@ -322,7 +358,7 @@ index 4a8ed05..0e89beb 100644
          app->state->writeBackRDRAM = nullptr;
  
 diff --git a/src/video/video_config.cpp b/src/video/video_config.cpp
-index eb974ab..fd220bc 100644
+index eb974ab..69786cf 100644
 --- a/src/video/video_config.cpp
 +++ b/src/video/video_config.cpp
 @@ -90,7 +90,12 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
@@ -338,11 +374,193 @@ index eb974ab..fd220bc 100644
  
  #if defined(__ANDROID__)
  std::atomic<int> g_terrain_tessellation{2};
+@@ -129,7 +134,14 @@ bool g_demo_interp = false;
+ void apply_demo_interp(UC& uc, bool demo, ApplyResult& r)
+ {
+ 
++#ifdef __SWITCH__
++    // Auto interpolation changes RT64's target rate at the menu-to-demo handoff and faults the deko3d GPU queue (run 80).
++    // Keep attract demos at the game's own rate on Switch.
++    (void)demo;
++    const bool want = false;
++#else
+     const bool want = demo && g_desired.refreshRate == UC::RefreshRate::Original;
++#endif
+     const UC::RefreshRate rate = want ? interp_rate() : g_desired.refreshRate;
+ 
+     if (want != g_demo_interp || uc.refreshRate != rate)
+@@ -309,7 +321,11 @@ int count_of(const UC& uc, Display d)
+ {
+ 
+     switch (d) {
++#ifdef __SWITCH__
++        case Display::Resolution:    return 2;
++#else
+         case Display::Resolution:    return 5;
++#endif
+         case Display::AntiAliasing:  return kAaPresetCount;
+         case Display::UpscaleFilter: return 3;
+         case Display::GraphicsApi:   return kApiCount;
+@@ -700,17 +716,33 @@ static void single_aa(UC& uc)
+ int resolution_choice(const UC& uc)
+ {
+ 
++#ifdef __SWITCH__
++    // N64 = native 1X; 720p = 720 / 448 lines. Switch shows no PC choices.
++    if (uc.resolution == UC::Resolution::Original) return 0;
++    if (uc.resolution == UC::Resolution::Manual && std::fabs(uc.resolutionMultiplier - kSwitch720pMultiplier) < 0.001) return 1;
++
++    return -1;
++#else
+     if (uc.resolution == UC::Resolution::WindowIntegerScale) return 0;
+     if (uc.resolution == UC::Resolution::Original) return 1;
+ 
+     const double m = uc.resolutionMultiplier;
+ 
+     return (m == 2.0 || m == 3.0 || m == 4.0) ? (int)m : -1;
++#endif
+ }
+ 
+ void apply_resolution_choice(UC& uc, int choice)
+ {
+ 
++#ifdef __SWITCH__
++    if (choice <= 0) {
++        uc.resolution = UC::Resolution::Original;
++    } else {
++        uc.resolution = UC::Resolution::Manual;
++        uc.resolutionMultiplier = kSwitch720pMultiplier;
++    }
++#else
+     if (choice <= 0) {
+         uc.resolution = UC::Resolution::WindowIntegerScale;
+     } else if (choice == 1) {
+@@ -719,6 +751,7 @@ void apply_resolution_choice(UC& uc, int choice)
+         uc.resolution = UC::Resolution::Manual;
+         uc.resolutionMultiplier = (double)std::min(choice, 4);
+     }
++#endif
+ }
+ 
+ int upscale_choice(const UC& uc)
+@@ -767,7 +800,11 @@ std::string display_label(Display d, int choice)
+     if (choice < 0) return "CUSTOM";
+ 
+     switch (d) {
++#ifdef __SWITCH__
++        case Display::Resolution:    return choice == 1 ? "720p" : "N64";
++#else
+         case Display::Resolution:    return kResolutionNames[std::min(choice, 4)];
++#endif
+         case Display::AntiAliasing:  return kAaPresets[std::min(choice, kAaPresetCount - 1)].name;
+         case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 2)];
+         case Display::TextureFilter: return kTextureNames[choice ? 1 : 0];
+@@ -800,6 +837,55 @@ bool frame_interpolation_on()
+     return g_desired.refreshRate != UC::RefreshRate::Original;
+ }
+ 
++#ifdef __SWITCH__
++// Switch FRAME LIMIT: 30 or 60 frames a second, 60 by default and never higher.
++int frame_limit()
++{
++
++    std::lock_guard<std::mutex> lock(g_display_mutex);
++
++    return g_desired.refreshRateTarget <= 30 ? 30 : 60;
++}
++
++void step_frame_limit()
++{
++
++    std::lock_guard<std::mutex> lock(g_display_mutex);
++
++    g_desired.refreshRateTarget = g_desired.refreshRateTarget <= 30 ? 60 : 30;
++    g_desired.refreshRate = UC::RefreshRate::Original;
++    g_target_display.store(false, std::memory_order_relaxed);
++    g_pending = true;
++}
++
++void clamp_switch_frame_limit(UC& uc)
++{
++
++    std::lock_guard<std::mutex> lock(g_display_mutex);
++
++    g_target_display.store(false, std::memory_order_relaxed);
++    uc.refreshRate = UC::RefreshRate::Original;
++    uc.refreshRateTarget = uc.refreshRateTarget <= 30 ? 30 : 60;
++}
++
++void normalize_switch_resolution(UC& uc)
++{
++
++    if (uc.resolution == UC::Resolution::Manual) {
++        // Old 1X becomes N64; old 2X/3X/4X (and other high multipliers) become 720p.
++        if (uc.resolutionMultiplier < 1.3) {
++            uc.resolution = UC::Resolution::Original;
++        } else {
++            uc.resolutionMultiplier = kSwitch720pMultiplier;
++        }
++    } else if (uc.resolution != UC::Resolution::Original) {
++        // AUTO and unknown modes become 720p, the Switch high option.
++        uc.resolution = UC::Resolution::Manual;
++        uc.resolutionMultiplier = kSwitch720pMultiplier;
++    }
++}
++#endif
++
+ RestartSettings restart_snapshot(const UC& uc)
+ {
+     return { uc.graphicsAPI, d3d10(), vr_mode() };
+@@ -1164,6 +1250,12 @@ void apply_friendly(UC& uc, const json& j)
+ 
+     single_aa(uc);
+     uc.validate();
++#ifdef __SWITCH__
++    // Switch offers 30 or 60 frames a second only: saved higher values and "display" become 60.
++    clamp_switch_frame_limit(uc);
++    // Switch RESOLUTION offers N64 and 720p only: old 1X-4X values become one of them.
++    normalize_switch_resolution(uc);
++#endif
+ }
+ 
+ json to_friendly(const UC& uc)
+diff --git a/src/video/video_config.h b/src/video/video_config.h
+index 34947a2..18e8bae 100644
+--- a/src/video/video_config.h
++++ b/src/video/video_config.h
+@@ -55,6 +55,18 @@ void set_hud_placement(float placement);
+ // The TARGET FPS setting in frames a second; display_hz when it is set to DISPLAY.
+ int target_fps(int display_hz);
+ 
++#ifdef __SWITCH__
++// Switch FRAME LIMIT: 30 or 60 frames a second ("targetFramerate" in roguesq_video.json), 60 by default.
++int frame_limit();
++void step_frame_limit();
++// Keeps a loaded Switch config at 30 or 60, with frame interpolation off and no DISPLAY target.
++void clamp_switch_frame_limit(RT64::UserConfiguration& uc);
++// Switch RESOLUTION: N64 (native 1X) or 720p (720 lines of the game's 448-line high-res screen).
++constexpr double kSwitch720pMultiplier = 720.0 / 448.0;
++// Maps a saved Switch resolution to N64 or 720p (AUTO and old 1X-4X values included).
++void normalize_switch_resolution(RT64::UserConfiguration& uc);
++#endif
++
+ // Cutscenes keep the view distance the game sets per shot ("keepCutsceneDrawDistance", default on); ROGUESQ_CINE_DRAW_DIST overrides.
+ bool keep_cutscene_draw_distance();
+ void set_keep_cutscene_draw_distance(bool on);
+@@ -177,7 +189,7 @@ bool frame_interpolation_on();
+ // A setting read only at launch (renderer backend, VR mode) differs from the one running now.
+ bool restart_required();
+ 
+-// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
++// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X on PC; N64, 720p on Switch. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
+ int aa_preset(const RT64::UserConfiguration& uc);
+ void apply_aa_preset(RT64::UserConfiguration& uc, int preset);
+ int resolution_choice(const RT64::UserConfiguration& uc);
 diff --git a/tools/d3d11/shader_combos.txt b/tools/d3d11/shader_combos.txt
-index b2c2844..d5563ba 100644
+index b2c2844..d55f6fa 100644
 --- a/tools/d3d11/shader_combos.txt
 +++ b/tools/d3d11/shader_combos.txt
-@@ -314,3 +314,7 @@ CB024000 00180CFF FC127FFF FFFFFC3F 288A001C
+@@ -314,3 +314,110 @@ CB024000 00180CFF FC127FFF FFFFFC3F 288A001C
  CB024000 00180CFF FCFFFFFF FFFE793C 2800001C
  CB024001 00180CFF FC127FFF FFFFF238 2CCB541C
  00504240 00080CFF FC121824 FF33FFFF 2CCB541C
@@ -350,12 +568,115 @@ index b2c2844..d5563ba 100644
 +0F0A4000 00088CFF FC127E24 FFFFFDFF 088A001C
 +C8104240 00188CFF FCFFFFFF FFFE7638 08000014
 +CB024000 00188CFF FCFFFFFF FFFE793C 0800001C
++00504240 00080CFF FC121824 FF33FFFF 0CCB541C
++0F0A4000 00088CFF FCFFFFFF FFFE793C 0800001C
++00550039 00080CFF FC127E24 FFFFF3F9 088A001C
++00504241 00088CFF FCFFFFFF FFFFFDFF 0800001C
++00504A50 00080CFF FC121824 FF33FFFF 0CCB541C
++00504240 00080CFF FC127E24 FFFFF9FC 0CCB541C
++00504A50 00080CFF FC119623 FF2FFFFF 0CCB5410
++00504240 00080CFF FC119623 FF2FFFFF 0CCB540B
++0F0A4000 00088CFF FC11FE23 FFFFFDFF 0CCB540B
++C8110231 00180CFF FC127FFF FFFFF238 088A0008
++C8104A50 00180CFF FC1227FF FFFFFE38 0CCF5404
++00504A50 00180CFF FC11A7FF FFFFFE38 0CCF5420
++C8112220 00188CFF FC127FFF FFFFFC3F 0CCB540C
++C8112220 00188CFF FCFFFFFF FFFE793C 0800000C
++00552230 00080CFF FC127E24 FFFFFDFF 088A000C
++00552230 00080CFF FC127E24 FFFFFDFF 088A010C
++00550231 00088CFF FC127E24 FFFFF3F9 088A000C
++00550231 00088CFF FC127E24 FFFFF3F9 088A0008
++00552230 00088CFF FC127E24 FFFFFDFF 088A000C
++00552230 00088CFF FCFFFFFF FFFE793C 0800000C
++00552230 00080CFF FC127E24 FFFFFDFF 088A0008
++00552230 00080CFF FC127E24 FFFFFDFF 088A0108
++00552230 00080CFF FCFFFFFF FFFE793C 0800000C
++00504A50 00080CFF FC121824 FF33FFFF 088A000C
++00504A50 00080CFF FCFFFFFF FFFE793C 0800000C
++00504A50 00088CFF FC127E24 FFFFF9FC 088A000C
++C8104240 00180CFF FC1217FF FFFFFE38 0CCB5404
++00504A50 00088CFF FCFFFFFF FFFE793C 0800000C
++00504240 00080CFF FC11FE23 FFFFF7FB 0CCB540B
++0F0A4000 00080CFF FC11FE23 FFFFFDFF 04CB540B
++00504240 00088CFF FC119623 FF2FFFFF 0CCB540B
++00504240 00080CFF FC127E24 FFFFF9FC 0CCB5408
++0C184240 00180CFF FC11A7FF FFFFFE38 0CCF540B
++00504240 00080CFF FC119623 FF2FFFFF 04CB540B
++0F0A4000 00080CFF FCFFFFFF FFFE793C 08000008
++0F0A4000 00080CFF FC127E24 FFFFFDFF 088A0008
++0F0A4000 00080CFF FC11FE23 FFFFFDFF 0CCB540B
++00504A50 00080CFF FCFFFFFF FFFE793C 08000008
++00552078 00080CFF FC127E24 FFFFFDFF 088A0008
++00552078 00080CFF FCFFFFFF FFFE793C 0800000C
++00552078 00080CFF FC127E24 FFFFFDFF 088A000C
++0F0A4001 00080CFF FC11FE23 FFFFF3F9 04CB540B
++0F0A4001 00080CFF FC11FE23 FFFFF3F9 0CCB540B
++00552220 00080CFF FC127E24 FFFFFDFF 088A000C
++00552220 00088CFF FC127E24 FFFFFDFF 088A000C
++00552220 00088CFF FCFFFFFF FFFE793C 0800000C
++0F0A4001 00088CFF FC127E24 FFFFF3F9 088A000C
++00504240 00080CFF FC121824 FF33FFFF 0CCB5400
++00550231 00080CFF FC127E24 FFFFF3F9 088A0008
++00550231 00088CFF FC127E24 FFFFF3F9 0CCB5408
++00552230 00088CFF FC127E24 FFFFFDFF 088A0008
++00550231 00080CFF FC127E24 FFFFF3F9 088A000C
++00552230 00080CFF FC127E24 FFFFFDFF 0BBA4408
++00504A50 00088CFF FC127E24 FFFFF9FC 088A0008
++00552038 00088CFF FCFFFFFF FFFE793C 0800000C
++00552038 00088CFF FC127E24 FFFFFDFF 088A000C
++00552038 00080CFF FC127E24 FFFFFDFF 088A0008
++00552038 00080CFF FC127E24 FFFFFDFF 088A000C
++00552038 00080CFF FC127E24 FFFFFDFF 088A0108
++00552038 00080CFF FCFFFFFF FFFE793C 0800000C
++005049D8 00080CFF FC121824 FF33FFFF 088A000C
++005049D8 00080CFF FCFFFFFF FFFE793C 0800000C
++CB024001 00180CFF FC127FFF FFFFF238 0CCB540C
++C8104240 00180CFF FC1217FF FFFFFE38 0CCB5400
++00552220 00088CFF FC127E24 FFFFFDFF 0CCB540C
++C8112230 00188CFF FC127FFF FFFFFC3F 088A000C
++C8112220 00180CFF FCFFFFFF FFFE793C 0800000C
++00504240 00080CFF FC121824 FF33FFFF 088A000C
++00504240 00088CFF FC127E24 FFFFF9FC 088A0000
++00504240 00080CFF FC119623 FF2FFFFF 0CCB5400
++C8104A50 00180CFF FC1217FF FFFFFE38 088A000C
++C8124A50 00180CFF FCFFFFFF FFFE7638 0800000C
++C8112230 00180CFF FC127FFF FFFFFC3F 088A000C
++C8112230 00180CFF FC127FFF FFFFFC3F 088A0008
++C8112230 00180CFF FC127FFF FFFFFC3F 088A010C
++C8112230 00180CFF FCFFFFFF FFFE793C 08000008
++C8112230 00188CFF FC127FFF FFFFFC3F 088A0008
++C8112230 00188CFF FCFFFFFF FFFE793C 08000008
++C8124A50 00188CFF FCFFFFFF FFFE7638 08000008
++C8124A50 00180CFF FCFFFFFF FFFE7638 08000008
++C8112230 00188CFF FCFFFFFF FFFE793C 0800000C
++C8110231 00188CFF FC127FFF FFFFF238 088A0008
++C8110231 00188CFF FC127FFF FFFFF238 0CCB5408
++00504A50 00180CFF FC1197FF FFFFFE38 0CCB5420
++C8104A54 00180CFF FC1197FF FFFFFE38 0CCB5400
++C8112230 00180CFF FCFFFFFF FFFE793C 0800000C
++C4104A54 00180CFF FC1197FF FFFFFE38 0CCB5400
++C4104A50 00180CFF FC1197FF FFFFFE38 0CCB5400
++C8104A50 00180CFF FC1217FF FFFFFE38 088A0008
++C8104A50 00180CFF FC1197FF FFFFFE38 0CCB5400
++00552230 00088CFF FCFFFFFF FFFE793C 08000008
++00552230 00080CFF FCFFFFFF FFFE793C 08000008
++C8104240 00188CFF FCFFFFFF FFFE7638 08000004
++CB024000 00188CFF FCFFFFFF FFFE793C 0800000C
++CB024000 00180CFF FC127FFF FFFFFC3F 088A000C
++C8110231 00188CFF FC127FFF FFFFF238 088A000C
++C8104A50 00180CFF FC1217FF FFFFFE38 0CCB5408
++00504A50 00080CFF FC121824 FF33FFFF 0CCB5408
++C8104240 00180CFF FCFFFFFF FFFE7638 08000004
++CB024000 00180CFF FCFFFFFF FFFE793C 0800000C
++0F0A4000 00080CFF FC127E24 FFFFFDFF 088A000C
++C8110231 00180CFF FC127FFF FFFFF238 0CCB5408
++00504A50 00088CFF FCFFFFFF FFFE793C 08000008
 diff --git a/tools/deko3d/build_raster_variants.py b/tools/deko3d/build_raster_variants.py
 new file mode 100644
-index 0000000..db96218
+index 0000000..4575e3b
 --- /dev/null
 +++ b/tools/deko3d/build_raster_variants.py
-@@ -0,0 +1,220 @@
+@@ -0,0 +1,402 @@
 +#!/usr/bin/env python3
 +"""Build the embedded DKSH cache for the Switch deko3d specialized raster shaders.
 +
@@ -388,6 +709,7 @@ index 0000000..db96218
 +"""
 +import argparse
 +import concurrent.futures
++import json
 +import os
 +import pathlib
 +import re
@@ -399,6 +721,130 @@ index 0000000..db96218
 +MAGIC = 0x334B4442
 +FNV_OFFSET = 0xcbf29ce484222325
 +FNV_PRIME = 0x100000001b3
++
++# Diagnostic test only (--trivial-ps): every combo uses this constant-color pixel shader.
++TRIVIAL_PS_GLSL = (
++    "#version 460\n"
++    "layout(location = 0) out vec4 out_var_SV_TARGET0;\n"
++    "void main() { out_var_SV_TARGET0 = vec4(0.0, 1.0, 0.0, 1.0); }\n"
++)
++
++# Minimal driver for re-spirv's optimizer: <in.spv> <out.spv> <spec0> <spec1> <spec2> <spec3> <spec4>.
++RESPIRV_DRIVER_CPP = r'''
++#include "re-spirv.h"
++#include <cstdio>
++#include <cstdlib>
++#include <fstream>
++#include <vector>
++int main(int argc, char **argv) {
++    if (argc != 8) { fprintf(stderr, "usage: respirv-spec in.spv out.spv v0 v1 v2 v3 v4\n"); return 1; }
++    std::ifstream in(argv[1], std::ios::binary);
++    std::vector<char> data((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
++    respv::Shader shader;
++    if (!shader.parse(data.data(), data.size())) { fprintf(stderr, "parse failed\n"); return 1; }
++    std::vector<respv::SpecConstant> specs;
++    for (int i = 0; i < 5; i++) specs.emplace_back((uint32_t)i, std::vector<uint32_t>{(uint32_t)strtoul(argv[3 + i], nullptr, 0)});
++    std::vector<uint8_t> out;
++    if (!respv::Optimizer::run(shader, specs.data(), specs.size(), out)) { fprintf(stderr, "optimizer failed\n"); return 1; }
++    std::ofstream f(argv[2], std::ios::binary);
++    f.write((const char *)out.data(), (std::streamsize)out.size());
++    fprintf(stdout, "%zu\n", out.size());
++    return 0;
++}
++'''
++
++
++def build_respirv_spec(root: pathlib.Path) -> pathlib.Path:
++    """Build a small re-spirv tool that keeps OpName/OpMemberName, so SPIRV-Cross keeps the
++    original resource names for the combined-sampler rewrite."""
++    respv_dir = root / "repo/lib/rt64/src/contrib/re-spirv"
++    headers_dir = respv_dir / "external/SPIRV-Headers/include"
++    source_path = respv_dir / "re-spirv.cpp"
++    if not source_path.is_file() or not headers_dir.is_dir():
++        raise SystemExit("re-spirv source or SPIRV-Headers not found under repo/lib/rt64/src/contrib/re-spirv")
++    build_dir = pathlib.Path(tempfile.gettempdir()) / "rs64-respirv-spec-build"
++    build_dir.mkdir(parents=True, exist_ok=True)
++    exe = build_dir / "respirv-spec"
++    driver = build_dir / "spec_main.cpp"
++    patched = build_dir / "re-spirv-names.cpp"
++    source = source_path.read_text()
++    old_ignore = """        case SpvOpSource:
++        case SpvOpName:
++        case SpvOpMemberName:
++            return true;"""
++    new_ignore = """        case SpvOpSource:
++            return true;"""
++    old_copy = """            SpvOp opCode = SpvOp(optimizedWords[wordIndex] & 0xFFFFU);
++            if (rContext.options.removeDeadCode && SpvIsIgnored(opCode)) {
++                continue;
++            }"""
++    new_copy = old_copy + """
++            if ((opCode == SpvOpName) || (opCode == SpvOpMemberName)) {
++                if (wordIndex + 1 >= rContext.shader.spirvWordCount) continue;
++                uint32_t targetId = optimizedWords[wordIndex + 1];
++                if (targetId < rContext.shader.results.size()) {
++                    uint32_t targetInstr = rContext.shader.results[targetId].instructionIndex;
++                    if (targetInstr != UINT32_MAX) {
++                        uint32_t targetWord = rContext.shader.instructions[targetInstr].wordIndex;
++                        if (optimizedWords[targetWord] == UINT32_MAX) continue;
++                    }
++                }
++            }"""
++    if old_ignore not in source or old_copy not in source:
++        raise SystemExit("re-spirv.cpp changed: cannot apply the keep-names patch")
++    patched_text = source.replace(old_ignore, new_ignore).replace(old_copy, new_copy)
++    if not exe.is_file() or patched.read_text() != patched_text:
++        patched.write_text(patched_text)
++        driver.write_text(RESPIRV_DRIVER_CPP)
++        cmd = ["g++", "-O2", "-std=c++17", "-I", str(respv_dir.parent), "-I", str(respv_dir), "-I", str(headers_dir),
++               str(patched), str(driver), "-o", str(exe)]
++        r = subprocess.run(cmd, capture_output=True, text=True)
++        if r.returncode != 0 or not exe.is_file():
++            raise SystemExit("failed to build respirv-spec: " + (r.stderr or r.stdout)[-800:])
++    return exe
++
++
++def compile_special_ps(key, stage_name, ps_name, values, real_source, cfg):
++    """Compile one pixel shader from SPIR-V specialized and cleaned by re-spirv, then
++    SPIRV-Cross GLSL and the deko3d rewrite. Falls back to the generic GLSL on any failure."""
++    tmp = None
++    try:
++        tmp = tempfile.TemporaryDirectory()
++        tdir = pathlib.Path(tmp.name)
++        opt = tdir / "opt.spv"
++        r = subprocess.run([str(cfg["respirv"]), str(cfg["spv"]), str(opt)] + [f"{v:#x}" for v in values],
++                           capture_output=True, text=True)
++        if r.returncode != 0 or not opt.is_file():
++            raise RuntimeError("re-spirv failed: " + (r.stderr or r.stdout).strip()[:200])
++        sc_base = [str(cfg["spirv_cross"]), str(opt), "--version", "460", "--no-es",
++                   "--combined-samplers-inherit-bindings", "--glsl-emit-push-constant-as-ubo"]
++        r = subprocess.run(sc_base, capture_output=True, text=True)
++        if r.returncode != 0:
++            raise RuntimeError("spirv-cross failed: " + (r.stderr or r.stdout).strip()[:200])
++        r2 = subprocess.run(sc_base + ["--reflect"], capture_output=True, text=True)
++        if r2.returncode != 0:
++            raise RuntimeError("spirv-cross --reflect failed: " + (r2.stderr or r2.stdout).strip()[:200])
++        refl = json.loads(r2.stdout)
++        rewritten, _info = cfg["g"].rewrite_shader(ps_name, r.stdout, refl, cfg["layouts"][ps_name], "PS")
++        src = tdir / "v.glsl"
++        out = tdir / "v.dksh"
++        src.write_text(rewritten)
++        env = dict(os.environ, UAM_BANJO_FLAGS=str(cfg["uam_flags"]))
++        rr = subprocess.run([str(cfg["uam"]), "-s", "frag", "-o", str(out), str(src)], capture_output=True, text=True, env=env)
++        if rr.returncode != 0 or not out.is_file():
++            raise RuntimeError("uam failed: " + ((rr.stdout or "") + (rr.stderr or "")).strip()[-200:])
++        data = out.read_bytes()
++        if len(data) < 16 or data[:4] != b"DKSH":
++            raise RuntimeError("uam output is not DKSH")
++        return key, stage_name, data, ""
++    except Exception as exc:
++        k, st, data, err = compile_one((key, "frag", real_source, cfg["uam"], cfg["uam_flags"]))
++        if data is not None:
++            return k, st, data, ""
++        return key, stage_name, None, f"{exc}; generic compile failed: {err}"
++    finally:
++        if tmp is not None:
++            tmp.cleanup()
 +
 +
 +def fnv1a64(data: bytes) -> int:
@@ -467,6 +913,13 @@ index 0000000..db96218
 +    ap.add_argument("--uam", default=str(root / "tools/shader-tools/uam-build/uam"))
 +    ap.add_argument("--out", default=str(root / "repo/lib/rt64/src/shaders/deko3d/deko3d_raster_variants.h"))
 +    ap.add_argument("--uam-flags", type=int, default=1471)
++    ap.add_argument("--trivial-ps", action="store_true", help="diagnostic: constant-color pixel shader for every combo")
++    ap.add_argument("--specialize-ps", dest="specialize_ps", action="store_true", default=True,
++                    help="specialize the pixel shader SPIR-V with re-spirv before compiling (default)")
++    ap.add_argument("--no-specialize-ps", dest="specialize_ps", action="store_false")
++    ap.add_argument("--spirv-dir", default=str(root / "tools/shader-tools/gen-1.0.5/spirv"))
++    ap.add_argument("--spirv-cross", default=str(root / "tools/shader-tools/spirv-cross-build/spirv-cross"))
++    ap.add_argument("--respirv", default="", help="prebuilt respirv-spec tool (built automatically when empty)")
 +    ap.add_argument("--jobs", type=int, default=min(16, os.cpu_count() or 4))
 +    args = ap.parse_args()
 +
@@ -491,6 +944,27 @@ index 0000000..db96218
 +    if not combos:
 +        raise SystemExit("no combos read")
 +
++    special_cfg = None
++    if args.specialize_ps and not args.trivial_ps:
++        sys.path.insert(0, str(root / "repo/lib/rt64/src/tools/deko3d"))
++        import gen_deko3d_shaders as g
++        sets = g.parse_descriptor_sets(root / "repo/lib/rt64")
++        ps_names = ("RasterPSSpecConstantSlots", "RasterPSSpecConstantSlotsFlat")
++        layouts = {name: g.Layout(name, g.RASTER, sets) for name in ps_names}
++        spv_dir = pathlib.Path(args.spirv_dir)
++        for name in ps_names:
++            if not (spv_dir / (name + ".spv")).is_file():
++                raise SystemExit(f"missing {spv_dir / (name + '.spv')}; pass --no-specialize-ps to skip")
++        special_cfg = {
++            "g": g,
++            "layouts": layouts,
++            "spv_dir": spv_dir,
++            "spirv_cross": pathlib.Path(args.spirv_cross),
++            "respirv": pathlib.Path(args.respirv) if args.respirv else build_respirv_spec(root),
++            "uam": args.uam,
++            "uam_flags": args.uam_flags,
++        }
++
 +    jobs = {}
 +    combo_entries = []
 +    for om_l, om_h, cc_l, cc_h, flags in combos:
@@ -501,27 +975,56 @@ index 0000000..db96218
 +        keys = []
 +        for name, stage_name in ((ps_name, "frag"), (vs_name, "vert")):
 +            stage, glsl, defaults = shaders[name]
-+            source = variant_source(glsl, defaults, values)
-+            key = fnv1a64(source.encode("utf-8"))
-+            jobs.setdefault(key, (stage_name, source))
-+            keys.append((key, name, stage_name, source))
++            real_source = variant_source(glsl, defaults, values)
++            # The runtime looks variants up by the hash of the real source text.
++            key = fnv1a64(real_source.encode("utf-8"))
++            if args.trivial_ps and stage_name == "frag":
++                jobs.setdefault(key, ("source", stage_name, TRIVIAL_PS_GLSL))
++            elif stage_name == "frag" and special_cfg is not None:
++                jobs.setdefault(key, ("special", stage_name, name, (om_l, om_h, cc_l, cc_h, flags), real_source))
++            else:
++                jobs.setdefault(key, ("source", stage_name, real_source))
++            keys.append((key, name, stage_name, real_source))
 +        combo_entries.append(((om_l, om_h, cc_l, cc_h, flags), keys))
 +
-+    print(f"{len(combos)} combos, {len(jobs)} unique stage variants to compile (uam flags {args.uam_flags}, {args.jobs} jobs)")
++    print(f"{len(combos)} combos, {len(jobs)} unique stage variants to compile (uam flags {args.uam_flags}, {args.jobs} jobs, specialize_ps={special_cfg is not None})")
 +
 +    results = {}
 +    failures = []
-+    work = [(key, stage_name, source, args.uam, args.uam_flags) for key, (stage_name, source) in jobs.items()]
++    # Compile each distinct source once (the diagnostic trivial PS is the same for every combo).
++    by_source = {}
++    tasks = []
++    for key, job in jobs.items():
++        if job[0] == "source":
++            by_source.setdefault((job[1], job[2]), []).append(key)
++        else:
++            tasks.append(("special", [key], job))
++    for group, group_keys in by_source.items():
++        tasks.append(("source", group_keys, (group[0], group[1])))
++
++    def run_task(task):
++        kind, task_keys, payload = task
++        if kind == "source":
++            stage_name, source = payload
++            k, st, data, err = compile_one((task_keys[0], stage_name, source, args.uam, args.uam_flags))
++            return task_keys, data, err
++        _, stage_name, ps_name, values, real_source = payload
++        cfg = dict(special_cfg)
++        cfg["spv"] = special_cfg["spv_dir"] / (ps_name + ".spv")
++        k, st, data, err = compile_special_ps(task_keys[0], stage_name, ps_name, values, real_source, cfg)
++        return task_keys, data, err
++
 +    with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
 +        done = 0
-+        for key, stage, data, err in pool.map(compile_one, work):
++        for task_keys, data, err in pool.map(run_task, tasks):
 +            done += 1
 +            if data is None:
-+                failures.append((key, stage, err))
++                failures.append((task_keys[0], jobs[task_keys[0]][1], err))
 +            else:
-+                results[key] = data
-+            if done % 25 == 0 or done == len(work):
-+                print(f"  compiled {done}/{len(work)}")
++                for key in task_keys:
++                    results[key] = data
++            if done % 25 == 0 or done == len(tasks):
++                print(f"  compiled {done}/{len(tasks)}")
 +    if failures:
 +        for key, stage, err in failures[:10]:
 +            print(f"FAIL key={key:016x} stage={stage}: {err}", file=sys.stderr)

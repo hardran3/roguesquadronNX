@@ -205,6 +205,12 @@ namespace RT64 {
         void discardRegionsTMEM(uint32_t tmemStart, uint32_t tmemWords, uint32_t tmemMask);
         void storeRAM(FramebufferStorage &fbStorage, const uint8_t *RDRAM, uint32_t fbPairIndex);
         void checkRAM(const uint8_t *RDRAM, std::vector<Framebuffer *> &differentFbs, bool updateHashes);
+        // Run 118: one pass over the framebuffers: copy each one to fbStorage and hash the same bytes while they are still in cache.
+        void storeAndCheckRAM(FramebufferStorage &fbStorage, const uint8_t *RDRAM, uint32_t fbPairIndex, std::vector<Framebuffer *> &differentFbs, bool updateHashes,
+            const uint64_t *dirtyPages = nullptr, bool verify = false, size_t *hashedCount = nullptr, size_t *skippedCount = nullptr, size_t *mismatchCount = nullptr);
+        // Run 118: refresh trackedRAM for the changed framebuffers (and any tracked framebuffer without a copy yet).
+        void updateTrackedRAM(const uint8_t *RDRAM, const std::vector<Framebuffer *> &changedFbs);
+        void fbStats(size_t &count, size_t &bytes, size_t &tracked) const;
         void uploadRAM(RenderWorker *renderWorker, Framebuffer **differentFbs, size_t differentFbsCount, FramebufferChangePool &fbChangePool, const uint8_t *RDRAM, bool canDiscard, std::vector<FramebufferOperation> &fbOps,
             std::vector<uint32_t> &fbDiscards, const ShaderLibrary *shaderLibrary);
 

@@ -55,6 +55,18 @@ void set_hud_placement(float placement);
 // The TARGET FPS setting in frames a second; display_hz when it is set to DISPLAY.
 int target_fps(int display_hz);
 
+#ifdef __SWITCH__
+// Switch FRAME LIMIT: 30 or 60 frames a second ("targetFramerate" in roguesq_video.json), 60 by default.
+int frame_limit();
+void step_frame_limit();
+// Keeps a loaded Switch config at 30 or 60, with frame interpolation off and no DISPLAY target.
+void clamp_switch_frame_limit(RT64::UserConfiguration& uc);
+// Switch RESOLUTION: N64 (native 1X) or 720p (720 lines of the game's 448-line high-res screen).
+constexpr double kSwitch720pMultiplier = 720.0 / 448.0;
+// Maps a saved Switch resolution to N64 or 720p (AUTO and old 1X-4X values included).
+void normalize_switch_resolution(RT64::UserConfiguration& uc);
+#endif
+
 // Cutscenes keep the view distance the game sets per shot ("keepCutsceneDrawDistance", default on); ROGUESQ_CINE_DRAW_DIST overrides.
 bool keep_cutscene_draw_distance();
 void set_keep_cutscene_draw_distance(bool on);
@@ -177,7 +189,7 @@ bool frame_interpolation_on();
 // A setting read only at launch (renderer backend, VR mode) differs from the one running now.
 bool restart_required();
 
-// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
+// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X on PC; N64, 720p on Switch. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
 int aa_preset(const RT64::UserConfiguration& uc);
 void apply_aa_preset(RT64::UserConfiguration& uc, int preset);
 int resolution_choice(const RT64::UserConfiguration& uc);

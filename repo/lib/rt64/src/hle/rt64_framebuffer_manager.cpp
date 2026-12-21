@@ -818,15 +818,114 @@ namespace RT64 {
         while (it != framebuffers.end()) {
             const uint8_t *fbRAM = &RDRAM[it->first];
             uint64_t currentHash = XXH3_64bits(fbRAM, it->second.RAMBytes);
-            if (currentHash != it->second.RAMHash) {
+            if (!it->second.RAMHashValid || (currentHash != it->second.RAMHash)) {
                 differentFbs.push_back(&it->second);
 
                 if (updateHashes) {
                     it->second.RAMHash = currentHash;
+                    it->second.RAMHashValid = true;
                 }
             }
 
             it++;
+        }
+    }
+
+    void FramebufferManager::storeAndCheckRAM(FramebufferStorage &fbStorage, const uint8_t *RDRAM, uint32_t fbPairIndex, std::vector<Framebuffer *> &differentFbs, bool updateHashes,
+        const uint64_t *dirtyPages, bool verify, size_t *hashedCount, size_t *skippedCount, size_t *mismatchCount) {
+        assert(RDRAM != nullptr);
+
+        differentFbs.clear();
+        if (hashedCount) *hashedCount = 0;
+        if (skippedCount) *skippedCount = 0;
+        if (mismatchCount) *mismatchCount = 0;
+        auto it = framebuffers.begin();
+        while (it != framebuffers.end()) {
+            const uint32_t bytes = it->second.RAMBytes;
+            if (bytes > 0) {
+                const uint8_t *fbRAM = &RDRAM[it->first];
+                fbStorage.store(fbPairIndex, it->first, fbRAM, bytes);
+                // Switch run 120: with the dirty-page map, a tracked framebuffer whose pages were not written
+                // since the last check has the same hash, so skip the XXH3 hash (and any change upload).
+                // New framebuffers and ranges outside the 8 MB game RAM are always hashed.
+                bool needHash = true;
+                if ((dirtyPages != nullptr) && it->second.RAMHashValid) {
+                    if ((it->first + bytes <= 0x800000u) && (bytes <= 0x800000u)) {
+                        const uint32_t firstPage = it->first >> 12;
+                        const uint32_t lastPage = (it->first + bytes - 1) >> 12;
+                        needHash = false;
+                        for (uint32_t p = firstPage; p <= lastPage; ++p) {
+                            if (dirtyPages[p >> 6] & (1ull << (p & 63))) {
+                                needHash = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (needHash) {
+                    if (hashedCount) (*hashedCount)++;
+                    const uint64_t currentHash = XXH3_64bits(fbRAM, bytes);
+                    if (!it->second.RAMHashValid || (currentHash != it->second.RAMHash)) {
+                        differentFbs.push_back(&it->second);
+
+                        if (updateHashes) {
+                            it->second.RAMHash = currentHash;
+                            it->second.RAMHashValid = true;
+                        }
+                    }
+                }
+                else {
+                    if (skippedCount) (*skippedCount)++;
+                    if (verify) {
+                        // Sampled verification: a clean framebuffer must still have its old hash.
+                        const uint64_t currentHash = XXH3_64bits(fbRAM, bytes);
+                        if (!it->second.RAMHashValid || (currentHash != it->second.RAMHash)) {
+                            if (mismatchCount) (*mismatchCount)++;
+                            std::fprintf(stderr, "[dirtychk] MISMATCH addr=0x%08X bytes=%u\n", it->first, bytes);
+                            differentFbs.push_back(&it->second);
+                            if (updateHashes) {
+                                it->second.RAMHash = currentHash;
+                                it->second.RAMHashValid = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            it++;
+        }
+    }
+
+    void FramebufferManager::updateTrackedRAM(const uint8_t *RDRAM, const std::vector<Framebuffer *> &changedFbs) {
+        assert(RDRAM != nullptr);
+
+        auto it = framebuffers.begin();
+        while (it != framebuffers.end()) {
+            Framebuffer &fb = it->second;
+            if ((fb.maxHeight > 0) && (fb.RAMBytes > 0) && (fb.trackedRAM.size() != fb.RAMBytes)) {
+                fb.trackedRAM.assign(&RDRAM[it->first], &RDRAM[it->first] + fb.RAMBytes);
+            }
+
+            it++;
+        }
+
+        for (Framebuffer *fb : changedFbs) {
+            if ((fb->maxHeight > 0) && (fb->RAMBytes > 0)) {
+                fb->trackedRAM.assign(&RDRAM[fb->addressStart], &RDRAM[fb->addressStart] + fb->RAMBytes);
+            }
+        }
+    }
+
+    void FramebufferManager::fbStats(size_t &count, size_t &bytes, size_t &tracked) const {
+        count = 0;
+        bytes = 0;
+        tracked = 0;
+        for (const auto &pair : framebuffers) {
+            count++;
+            bytes += pair.second.RAMBytes;
+            if (pair.second.maxHeight > 0) {
+                tracked++;
+            }
         }
     }
 
@@ -890,6 +989,7 @@ namespace RT64 {
         while (it != framebuffers.end()) {
             if ((it->second.maxHeight > 0) && (it->second.RAMBytes > 0)) {
                 it->second.RAMHash = XXH3_64bits(&RDRAM[it->first], it->second.RAMBytes);
+                it->second.RAMHashValid = true;
                 it->second.trackedRAM.assign(&RDRAM[it->first], &RDRAM[it->first] + it->second.RAMBytes);
             }
 

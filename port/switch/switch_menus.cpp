@@ -35,6 +35,11 @@ extern "C" const char* rs64_switch_menu_json(void) {
       "labels": [ { "en": "OFF", "de": "AUS", "fr": "NON" }, {}, {}, {},
                   { "en": "FULL", "de": "GANZ", "fr": "TOTAL" } ],
       "label_other": { "en": "CUSTOM", "de": "EIGENE", "fr": "PERSO" } },
+    { "id": "ds_frame_limit", "menu": "display", "type": "cycle", "cycle": "frame_limit",
+      "label": { "en": "FRAME LIMIT", "de": "BILDRATE", "fr": "LIMITE D IMAGES" },
+      "labels": [ { "en": "30 FPS", "de": "30 FPS", "fr": "30 FPS" },
+                  { "en": "60 FPS", "de": "60 FPS", "fr": "60 FPS" } ],
+      "label_other": { "en": "60 FPS", "de": "60 FPS", "fr": "60 FPS" } },
 
     { "id": "skip_intro", "menu": "extra", "type": "toggle", "toggle": "skip_intro",
       "label_on":  { "en": "SKIP INTRO: ON",  "de": "INTRO ÜBERSPRINGEN: AN",  "fr": "PASSER INTRO: OUI" },

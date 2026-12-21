@@ -100,7 +100,7 @@ extern "C" void osDpGetCounters_recomp(uint8_t* rdram, recomp_context* ctx)
 
     gpr buf_ptr = ctx->r4;   // full gpr so the sign-extended address survives MEM_W
 
-    for (int i = 0; i < 8; i++) MEM_W(i * 4, buf_ptr) = 0;
+    for (int i = 0; i < 8; i++) MEM_W_STORE(i * 4, buf_ptr, 0);
 
     // No real RDP on the PC path, so feed the F5 profiler HUD's three RDP slots
     // genuine RT64 workload proxies (counts since last frame). buf[1/2/3] are the
@@ -119,9 +119,9 @@ extern "C" void osDpGetCounters_recomp(uint8_t* rdram, recomp_context* ctx)
     // submitGfxFrame reads these as cumulative counters: white = buf[2] - magenta.
     // Add magenta back into buf[2] so the delta resolves to exactly the tri proxy
     // (magenta and green are read directly, no subtraction).
-    MEM_W(1 * 4, buf_ptr) = (int32_t)(magv);                            // magenta: cmd/draw load
-    MEM_W(2 * 4, buf_ptr) = (int32_t)(tris * (uint32_t)ts + magv);      // white:   pipe/raster load
-    MEM_W(3 * 4, buf_ptr) = (int32_t)(texloads * (uint32_t)xs);         // green:   tmem/texture load
+    MEM_W_STORE(1 * 4, buf_ptr, (int32_t)(magv));                            // magenta: cmd/draw load
+    MEM_W_STORE(2 * 4, buf_ptr, (int32_t)(tris * (uint32_t)ts + magv));      // white:   pipe/raster load
+    MEM_W_STORE(3 * 4, buf_ptr, (int32_t)(texloads * (uint32_t)xs));         // green:   tmem/texture load
 }
 
 // The game calls osViBlack(1) twice at boot and never osViBlack(0); honouring it would leave
@@ -198,7 +198,7 @@ extern "C" void rs64_zmemcpy_host(uint8_t* rdram, recomp_context* ctx)
 
     for (uint32_t i = 0; i < len; ++i) {
         ctx->r2 = MEM_BU(i, src_reg);
-        MEM_B(i, dest_reg) = ctx->r2;
+        MEM_B_STORE(i, dest_reg, ctx->r2);
     }
 
     ctx->r2 = ctx->r4;

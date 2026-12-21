@@ -420,6 +420,7 @@ extern "C" uint32_t rs64_tgrid_base(uint32_t original) {
 // Zeroes the relocated terrain grid tables at level load, as a fresh level would find the originals.
 extern "C" void rs64_tgrid_clear(uint8_t* rdram) {
     std::memset(rdram + (RS64_TGRID_BASE - 0x80000000u), 0, RS64_HR_TGRID_END - RS64_HR_TGRID);
+    rs64::mips::mark(RS64_TGRID_BASE, RS64_HR_TGRID_END - RS64_HR_TGRID);
 }
 
 // VR: a spin-out sets up the crash camera (spawnRandomizedEffectBurst: holds the current camera pose, looks at the craft) instead of a random orbit
@@ -829,6 +830,7 @@ extern "C" uint32_t rs64_format_reply_slot(uint8_t* rdram, recomp_context* ctx, 
 
     const uint32_t dst = kRing + (s_next++ % kSlots) * kSlotSize;
     std::memcpy(rdram + (dst - 0x80000000u), rdram + (src - 0x80000000u), kSlotSize);
+    rs64::mips::mark(dst, kSlotSize);
 
     return dst;
 }
@@ -1034,7 +1036,7 @@ extern "C" void rs64_neutralize_matpool_cimg(uint8_t* rdram, uint32_t dl_phys) {
 
             if (fmt <= 4u && w1 != 0u && (img < RS64_FB_MIN_ADDR || img >= RS64_FB_MAX_ADDR))
             {
-                MEM_W(0, (gpr)(int32_t)addr) = w0 & 0x00FFFFFFu;
+                MEM_W_STORE(0, (gpr)(int32_t)addr, w0 & 0x00FFFFFFu);
                 cimg_killed++;
 
                 if (s_logs++ < 16)
@@ -1316,7 +1318,7 @@ extern "C" void rs64_grow_dl_pool(uint8_t* rdram)
     constexpr uint32_t kCount = (RS64_HR_DL_CHUNKS_END - kStart) / kChunk;
 
     const auto rd = [&](uint32_t a) { return (uint32_t)MEM_W(0, (gpr)(int32_t)a); };
-    const auto wr = [&](uint32_t a, uint32_t v) { MEM_W(0, (gpr)(int32_t)a) = (int32_t)v; };
+    const auto wr = [&](uint32_t a, uint32_t v) { MEM_W_STORE(0, (gpr)(int32_t)a, (int32_t)v); };
 
     uint32_t head = rd(kFreeHead);
 

@@ -7,6 +7,7 @@
 #include "xxHash/xxh3.h"
 
 #ifdef __SWITCH__
+#include "common/rt64_rs64_env.h"
 #include "shaders/deko3d/deko3d_raster.h"
 #include "shaders/deko3d/deko3d_raster_variants.h"
 #include "plume_deko3d.h"
@@ -839,12 +840,18 @@ namespace RT64 {
     void setupDeko3DShaderCache() {
         plume::Deko3DOptions options;
         options.uamFlags = 1471u;  // Matches the uam default and the PC-built DKSH cache.
+        options.tiledCache = true;  // Run 92: Maxwell tiled cache.
+        options.depthCompression = rs64env::on("ROGUESQ_DEKO3D_DEPTH_COMPRESSION");
+        options.zcull = rs64env::on("ROGUESQ_DEKO3D_ZCULL");
         plume::Deko3DSetOptions(options);
         plume::SetDeko3DShaderCache(&rs64Deko3DCacheLookup, &rs64Deko3DCacheStore);
         const size_t comboCount = sizeof(rs64RasterVariantCombos) / sizeof(rs64RasterVariantCombos[0]);
         const size_t entryCount = sizeof(rs64RasterVariantEntries) / sizeof(rs64RasterVariantEntries[0]);
         std::fprintf(stderr, "[shader-spec] embedded DKSH cache: %zu combos, %zu variants, %zu bytes; uamFlags=1471\n",
             comboCount, entryCount, sizeof(rs64RasterVariantData));
+        std::fprintf(stderr, "[deko3d] test options: cachedCommands=%d tiledCache=%d mergeBarriers=%d leanBarriers=%d depthCompression=%d zcull=%d\n",
+            options.cachedCommands, options.tiledCache, options.mergeBarriers, options.leanBarriers,
+            options.depthCompression, options.zcull);
         std::fflush(stderr);
     }
 

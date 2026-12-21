@@ -1,6 +1,7 @@
 // Switch entry point for Rogue Squadron 64 Recompiled. Mirrors src/main/main.cpp without the PC frontend
 // (RT64, ImGui panels, touch, file dialogs): the game boots straight from the ROM placed in sdmc:/switch/rs64recomp/.
 // Based on DK64Recomp-NX by Trinalord777 (switch/main_switch.cpp).
+#include "rdram_dirty.h"
 #include <algorithm>
 #include <atomic>
 #include <thread>
@@ -9,6 +10,7 @@
 #include <cinttypes>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <span>
 #include <stdexcept>
@@ -28,6 +30,8 @@
 #include "util/debug_logs.h"
 #include "nx_cheats.h"
 #include "nx_settings.h"
+#include "pgo_switch.h"
+#include "ram_log_switch.h"
 #include "librecomp/game.hpp"
 #include "librecomp/overlays.hpp"
 #include "librecomp/rsp.hpp"
@@ -121,6 +125,9 @@ namespace {
         }
         // abort() ends in an Atmosphère fatal screen that needs a reboot; end the process instead.
         fflush(nullptr);
+#ifdef RS64_RAM_LOG
+        rs64::ramlog::finish();
+#endif
         svcExitProcess();
     }
 
@@ -156,6 +163,10 @@ namespace {
         static char out_buf[1 << 16], err_buf[1 << 16];
         setvbuf(stdout, out_buf, _IOFBF, sizeof out_buf);
         setvbuf(stderr, err_buf, _IOFBF, sizeof err_buf);
+#ifdef RS64_RAM_LOG
+        // Diagnostic build: keep the app logs in RAM. Write them to the card at 120 s and on exit.
+        rs64::ramlog::begin();
+#endif
     }
 
     // Flushes the buffered logs once a second. A heartbeat line every 3 s for the first 90 s, then every 30 s:
@@ -170,6 +181,9 @@ namespace {
                 if (heartbeat_stop.load()) break;
                 fflush(stdout);
                 fflush(stderr);
+#ifdef RS64_RAM_LOG
+                rs64::ramlog::maybe_dump();
+#endif
                 if ((i < 90 && (i % 3) == 2) || ((i >= 90) && (i % 30) == 29)) {
                     printf("[CVNX] hb %llu ms: gfx %u/%u, rsp %u/%u, vi %u, screen %u, gfx stage %d\n", cvnx_ms_since_boot(),
                            cvnx_hb_gfx_submit.load(), cvnx_hb_gfx_parsed.load(), cvnx_hb_sp_submit.load(), cvnx_hb_sp_done.load(),
@@ -292,6 +306,47 @@ const char* cvnx_program_path = nullptr;
 extern "C" void cvnx_track_thread(const char* name);
 extern "C" void cvnx_crash_log_open(const char* path);  // crash_switch.c
 
+// Optional Switch test knobs: sdmc:/switch/rs64recomp/roguesq_env.txt, one NAME=VALUE per line
+// (same format as the Android host's file). '#' starts a comment line. Read before RT64 starts.
+static void load_switch_env_file() {
+    FILE* f = std::fopen("sdmc:/switch/rs64recomp/roguesq_env.txt", "r");
+    if (f == nullptr) {
+        return;
+    }
+    char line[512];
+    while (std::fgets(line, sizeof(line), f) != nullptr) {
+        char* p = line;
+        while ((*p == ' ') || (*p == '\t')) {
+            p++;
+        }
+        if ((*p == '\0') || (*p == '\n') || (*p == '\r') || (*p == '#')) {
+            continue;
+        }
+        char* eq = std::strchr(p, '=');
+        if (eq == nullptr) {
+            continue;
+        }
+        *eq = '\0';
+        char* nameEnd = eq;
+        while ((nameEnd > p) && ((nameEnd[-1] == ' ') || (nameEnd[-1] == '\t'))) {
+            nameEnd--;
+        }
+        *nameEnd = '\0';
+        char* val = eq + 1;
+        while ((*val == ' ') || (*val == '\t')) {
+            val++;
+        }
+        char* lineEnd = std::strpbrk(val, "\r\n");
+        if (lineEnd != nullptr) {
+            *lineEnd = '\0';
+        }
+        if (*p != '\0') {
+            setenv(p, val, 1);
+        }
+    }
+    std::fclose(f);
+}
+
 int main(int argc, char** argv) {
 #ifdef CVNX_REMOTE
     cvnx_trace("main: start");
@@ -299,15 +354,32 @@ int main(int argc, char** argv) {
     if (argc > 0) cvnx_program_path = argv[0];
     std::set_terminate(log_terminate);
     init_logging();
+    load_switch_env_file();
+    rs64_rdram_dirty_init();
     // Baseline benchmark: only the per-second frameprof fps line is on (one buffered line per second).
     // All other profiling switches are off by default: ROGUESQ_LOG_GPU_PASS, ROGUESQ_LOG_FULLSYNC_PROFILE,
     // ROGUESQ_LOG_GPU_WAIT, ROGUESQ_LOG_RT_TIMING, ROGUESQ_LOG_SWAPCHAIN, ROGUESQ_LOG_WALK_PROFILE,
     // ROGUESQ_LOG_RIPROF, ROGUESQ_LOG_TPROF, ROGUESQ_LOG_F5_PROFILE.
     setenv("ROGUESQ_LOG_FRAME_PROFILE", "1", 1);
+#ifdef RS64_HEAVY_DIAG
+    // Heavy diagnostic build (RAM logs): attribute the slow walk from opcodes down to fullSync and GPU wait.
+    // overwrite=0: an explicit NAME=0 line in roguesq_env.txt disables a switch for a clean-cost run.
+    setenv("ROGUESQ_LOG_WALK_PROFILE", "1", 0);
+    // Grid measurement run: RIPROF costs 5 clock reads per triangle and TPROF clocks tile hashing.
+    // setenv("ROGUESQ_LOG_RIPROF", "1", 1);
+    setenv("ROGUESQ_LOG_FULLSYNC_PROFILE", "1", 0);
+    setenv("ROGUESQ_LOG_F5_PROFILE", "1", 0);
+    setenv("ROGUESQ_LOG_GPU_WAIT", "1", 0);
+    setenv("ROGUESQ_LOG_GPU_PASS", "1", 0);
+    // Finer draw-pass split: tris/rects/other/emissive/terrain + shadow trace/temporal/blur, fog, lights, mirror, MSAA.
+    setenv("ROGUESQ_LOG_RT_TIMING", "1", 0);
+    setenv("ROGUESQ_LOG_TPROF", "1", 0);
+#endif
     // Run 26: skip the native-resolution render pass (write-back is off).
     setenv("ROGUESQ_SKIP_NATIVE_RENDER", "1", 1);
     cvnx_crash_log_open("/switch/rs64recomp/rs64recomp.crash.log");
     cvnx_track_thread("Main");
+    rs64::pgo::start();
     printf("[CVNX] Rogue Squadron 64 Recompiled %s for Switch, applet type %d (%llu ms)\n", VERSION_STRING.c_str(),
            static_cast<int>(appletGetAppletType()), cvnx_ms_since_boot());
     nx::load();
@@ -347,6 +419,11 @@ int main(int argc, char** argv) {
 
     if (!ensure_rom()) {
         stop_heartbeat();
+        fflush(nullptr);
+#ifdef RS64_RAM_LOG
+        rs64::ramlog::finish();
+#endif
+        rs64::pgo::stop();
         return EXIT_FAILURE;
     }
     rs64::menucfg::apply_pending_mods();
@@ -418,10 +495,15 @@ int main(int argc, char** argv) {
         socket_active = false;
     }
     step("back to the loader");
+    // Flush the PGO stream after the game threads stopped so the final dump has the whole session.
+    rs64::pgo::stop();
     // Everything that has to stop is stopped above; the loader reclaims the rest. _exit skips the global C++
     // destructors, which may wait on threads that are gone, and still runs libnx's cleanup before returning to the
     // loader (which then starts the .nro again after Restart Game).
     fflush(nullptr);
+#ifdef RS64_RAM_LOG
+    rs64::ramlog::finish();
+#endif
 #ifdef CVNX_REMOTE
     cvnx_trace("main: _exit");
 #endif

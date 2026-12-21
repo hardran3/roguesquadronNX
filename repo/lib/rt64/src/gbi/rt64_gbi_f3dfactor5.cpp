@@ -2393,17 +2393,19 @@ namespace RT64 {
             }
             state->rsp->setVertex(0x80000000u | (F5_VTX_SCRATCH + F5_FACE_SLOT * sizeof(RSP::Vertex)), 4, F5_FACE_SLOT);
             f5_count_auto(state, 0);
-            state->rsp->drawIndexedTri(F5_FACE_SLOT, F5_FACE_SLOT + 3, F5_FACE_SLOT + 2);
-            state->rsp->drawIndexedTri(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 3);
+            state->rsp->drawIndexedTriPair(F5_FACE_SLOT, F5_FACE_SLOT + 3, F5_FACE_SLOT + 2, F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 3);
             s_task_faces += 2;
             {
-                float y5[25];
-                for (int r = 0; r < 5; ++r) for (int c = 0; c < 5; ++c) {
-                    const float u = c / 4.0f, v = r / 4.0f;
-                    y5[r * 5 + c] = (float)y + (u >= v ? h[0] + (h[1] - h[0]) * u + (h[3] - h[1]) * v
-                                                       : h[0] + (h[2] - h[0]) * v + (h[3] - h[2]) * u);
+                static const bool s_crackLog = rs64env::on("ROGUESQ_LOG_TERRAIN_CRACKS", false);
+                if (s_crackLog) {
+                    float y5[25];
+                    for (int r = 0; r < 5; ++r) for (int c = 0; c < 5; ++c) {
+                        const float u = c / 4.0f, v = r / 4.0f;
+                        y5[r * 5 + c] = (float)y + (u >= v ? h[0] + (h[1] - h[0]) * u + (h[3] - h[1]) * v
+                                                           : h[0] + (h[2] - h[0]) * v + (h[3] - h[2]) * u);
+                    }
+                    f5_terrain_crack_check(state, x, z, sz / 4.0f, y5, 2);
                 }
-                f5_terrain_crack_check(state, x, z, sz / 4.0f, y5, 2);
             }
         }
 
@@ -2411,6 +2413,7 @@ namespace RT64 {
         struct F5TerrainProf {
             uint64_t recCalls = 0, recUs = 0;
             uint64_t gridCalls = 0, gridNear = 0, gridProcUs = 0, gridEmitUs = 0, setvUs = 0, triUs = 0;
+            uint64_t gridSub[4] = {};
             uint64_t quadCalls = 0, quadUs = 0;
         };
         static F5TerrainProf s_tprof;
@@ -2434,7 +2437,7 @@ namespace RT64 {
         }
 
         // Bilinear upsample of a 5x5 tile (heights H above y, RGBA C, step5 world units and uvcell S10.5 per 5x5 cell) to
-        // (4*sub+1)^2 vertices in 2-row strips for f5_emit_terrain_strips; raw 5x5 quads look faceted.
+        // (4*sub+1)^2 row-major unique vertices for f5_emit_terrain_grid; raw 5x5 quads look faceted.
         static void f5_terrain_lattice(int32_t x, int32_t y, int32_t z, float step5, float uvcell, const float H[25], const float C[25][4], float hcoeff, int sub, std::vector<RSP::Vertex>& geom) {
             const int N = 4 * sub;   // cells per axis; N+1 verts per axis; 2*(N+1) <= 34 slots for S<=4
             auto emit_vertex = [&](RSP::Vertex& v, float fx, float fy) {
@@ -2457,39 +2460,30 @@ namespace RT64 {
                     v.color.r = out[0]; v.color.g = out[1]; v.color.b = out[2]; v.color.a = out[3];
                 }
             };
-            geom.resize((size_t)N * 2 * (N + 1));
-            for (int rr = 0; rr < N; ++rr) {   // one 2-row strip at a time
-                RSP::Vertex* strip = geom.data() + (size_t)rr * 2 * (N + 1);
+            const int cols = N + 1;
+            geom.resize((size_t)cols * cols);
+            for (int rr = 0; rr <= N; ++rr) {
                 for (int cc = 0; cc <= N; ++cc) {
-                    emit_vertex(strip[cc],           (float)cc / sub, (float)rr / sub);
-                    emit_vertex(strip[(N + 1) + cc], (float)cc / sub, (float)(rr + 1) / sub);
+                    emit_vertex(geom[(size_t)rr * cols + cc], (float)cc / sub, (float)rr / sub);
                 }
             }
         }
 
-        // Emit N terrain strips (2*(N+1) verts each, laid out contiguously) exactly as the
-        // inline grid loop did: one setVertex + two drawIndexedTri per strip.
-        static void f5_emit_terrain_strips(State* state, const RSP::Vertex* verts, int N) {
-            RSP::Vertex* tmp = reinterpret_cast<RSP::Vertex*>(
-                state->fromRDRAM(F5_VTX_SCRATCH + F5_FACE_SLOT * sizeof(RSP::Vertex)));
-            const uint32_t base = 0x80000000u | (F5_VTX_SCRATCH + F5_FACE_SLOT * sizeof(RSP::Vertex));
-            const int stripVerts = 2 * (N + 1);
-            for (int rr = 0; rr < N; ++rr) {
-                const RSP::Vertex* strip = verts + (size_t)rr * stripVerts;
-                for (int i = 0; i < stripVerts; ++i) tmp[i] = strip[i];
-                const uint64_t sv0 = f5_now_us();
-                state->rsp->setVertex(base, stripVerts, F5_FACE_SLOT);
-                const uint64_t sv1 = f5_now_us();
-                for (int cc = 0; cc < N; ++cc) {
-                    const int v0 = F5_FACE_SLOT + cc, v2 = F5_FACE_SLOT + (N + 1) + cc;
-                    f5_count_auto(state, 1);
-                    state->rsp->drawIndexedTri(v0, v2 + 1, v2);
-                    state->rsp->drawIndexedTri(v0, v0 + 1, v2 + 1);
-                }
-                const uint64_t sv2 = f5_now_us();
-                s_tprof.setvUs += (sv1 - sv0);
-                s_tprof.triUs += (sv2 - sv1);
+        // Load every unique grid vertex once, then index all cells. Two drawIndexedTri per cell,
+        // the same winding and vertex values as the old two-row strip loop.
+        static void f5_emit_terrain_grid(State* state, const RSP::Vertex* verts, int N) {
+            const int cols = N + 1;
+            const uint64_t sv0 = f5_now_us();
+            state->rsp->setVertexData(verts, uint32_t(cols * cols), F5_FACE_SLOT);
+            const uint64_t sv1 = f5_now_us();
+            static const bool s_logAuto = rs64env::on("ROGUESQ_LOG_INTERP_PAIR", false);
+            if (s_logAuto) {
+                for (int k = 0; k < N * N; ++k) f5_count_auto(state, 1);
             }
+            state->rsp->drawIndexedTriGrid(F5_FACE_SLOT, uint32_t(N));
+            const uint64_t sv2 = f5_now_us();
+            s_tprof.setvUs += (sv1 - sv0);
+            s_tprof.triUs += (sv2 - sv1);
             s_task_faces += 2;
         }
 
@@ -2649,7 +2643,8 @@ namespace RT64 {
             const int s_sub = f5_terrain_sub(shift != 0, coarseOk);
             if (shift == 0) s_tprof.gridNear++;
             const int N = 4 * s_sub;
-            std::vector<RSP::Vertex> geom;
+            static thread_local std::vector<RSP::Vertex> geom;
+            geom.clear();
             f5_terrain_lattice(x, y, z, step5, uvcell, H, C, hcoeff, s_sub, geom);
             const uint64_t tg1 = f5_now_us();
             // ROGUESQ_LOG_RT_LIGHTS with shadows: an unmorphed near tile must match the static caster mesh vertex for vertex.
@@ -2668,7 +2663,7 @@ namespace RT64 {
                     int bad = 0;
                     for (int rr = 0; rr <= N; ++rr) {
                         for (int cc = 0; cc <= N; ++cc) {
-                            const RSP::Vertex& v = (rr < N) ? geom[(size_t)rr * 2 * (N + 1) + cc] : geom[(size_t)(N - 1) * 2 * (N + 1) + (N + 1) + cc];
+                            const RSP::Vertex& v = geom[(size_t)rr * (N + 1) + cc];
                             const float* q = &tp[((size_t)rr * (N + 1) + cc) * 3];
                             bad += ((q[0] != (float)v.x) || (q[1] != (float)(v.y - y)) || (q[2] != (float)v.z)) ? 1 : 0;
                         }
@@ -2676,9 +2671,10 @@ namespace RT64 {
                     std::fprintf(stderr, "[rt-terrain] tile check: base_y=%d verts=%d mismatch=%d\n", y, (N + 1) * (N + 1), bad);
                 }
             }
-            f5_emit_terrain_strips(state, geom.data(), N);
+            f5_emit_terrain_grid(state, geom.data(), N);
             const uint64_t tg2 = f5_now_us();
             s_tprof.gridCalls++;
+            if (s_sub >= 1 && s_sub <= 4) s_tprof.gridSub[s_sub - 1]++;
             s_tprof.gridProcUs += (tg1 - tg0);
             s_tprof.gridEmitUs += (tg2 - tg1);
         }
@@ -2928,10 +2924,11 @@ namespace RT64 {
             const int32_t s = (int16_t)(rec[3].w1 & 0xFFFF);
             const float uvcell = (float)f5_terrain_uv_span(state, s * (M - 1)) / 4.0f;
             const int sub = f5_terrain_sub(flat || (shift != 0));
-            std::vector<RSP::Vertex> geom;
+            static thread_local std::vector<RSP::Vertex> geom;
+            geom.clear();
             f5_ensure_viewport(state);
             f5_terrain_lattice(rx + s_mv_off_x, 0, rz + s_mv_off_z, rs64lights::TerrainTileSpan / 4.0f, uvcell, H, C, m.heightScale, sub, geom);
-            f5_emit_terrain_strips(state, geom.data(), 4 * sub);
+            f5_emit_terrain_grid(state, geom.data(), 4 * sub);
             if (lit) {
                 ++s_counts[Lit];
             }
@@ -3221,9 +3218,11 @@ namespace RT64 {
                 static uint64_t s_next = 300;
                 if (s_f5profLog && (s_tprof.recCalls >= s_next)) {
                     const double n = (double)s_tprof.recCalls;
-                    fprintf(stderr, "[f5prof] recs=%llu avg=%.1fus | grid n=%llu (near=%llu) proc=%.1fus emit=%.1fus (setv=%.1fus tri=%.1fus) | quad n=%llu avg=%.1fus\n",
+                    fprintf(stderr, "[f5prof] recs=%llu avg=%.1fus | grid n=%llu (near=%llu sub=%llu/%llu/%llu/%llu) proc=%.1fus emit=%.1fus (setv=%.1fus tri=%.1fus) | quad n=%llu avg=%.1fus\n",
                         (unsigned long long)s_tprof.recCalls, s_tprof.recUs / n,
                         (unsigned long long)s_tprof.gridCalls, (unsigned long long)s_tprof.gridNear,
+                        (unsigned long long)s_tprof.gridSub[0], (unsigned long long)s_tprof.gridSub[1],
+                        (unsigned long long)s_tprof.gridSub[2], (unsigned long long)s_tprof.gridSub[3],
                         s_tprof.gridCalls ? (double)s_tprof.gridProcUs / s_tprof.gridCalls : 0.0,
                         s_tprof.gridCalls ? (double)s_tprof.gridEmitUs / s_tprof.gridCalls : 0.0,
                         s_tprof.gridCalls ? (double)s_tprof.setvUs / s_tprof.gridCalls : 0.0,
@@ -4532,6 +4531,9 @@ namespace RT64 {
         // re-emitted into temp slots with their UVs scaled by the current 03 82 texcoord scale.
         static void f5_emit_face(State* state, const uint32_t* idx, int n, const uint32_t* st, uint32_t colorWord) {
             if (!f5_native_active()) return;
+            // ROGUESQ_LOG_FACE_PROF=1: sub-timers for the 0xB4/0xBF face cost (prep, setVertex, widen, flatten, draw).
+            static const bool s_fprofOn = rs64env::on("ROGUESQ_LOG_FACE_PROF", false);
+            const auto fp0 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
             // The game's drop shadows (a craft silhouette on an intensity texture, combiner FC1217FF FFFFFE38, black translucent prim colour) give way to
             // the ray-traced sun shadows when those are on. The opening crawl's text uses the same material with an opaque prim.
@@ -4640,12 +4642,15 @@ namespace RT64 {
                     state->rsp->fog.offset = 0.0f;
                     state->rsp->fogChanged = true;
                 }
+                const auto fpA = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 state->rsp->setVertex(0x80000000u | (F5_VTX_SCRATCH + F5_FACE_SLOT * sizeof(RSP::Vertex)), n, F5_FACE_SLOT);
                 state->rsp->rs64Billboard = false;
+                const auto fpB = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 static const bool s_widen_overlay = rs64env::on("ROGUESQ_F5_OVERLAY_WIDEN", true);
                 if (s_widen_overlay && !billboard && (n == 4) && (st == nullptr)) {
                     f5_widen_overlay_quad(state, tmp, n);
                 }
+                const auto fpC = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 float flatDepth = -1.0f;
                 if ((state->rdp->otherMode.L & 0x04u) && !s_prim_depth_from_game) {
                     static const bool s_mpd = rs64env::on("ROGUESQ_F5_MESH_PRIMDEPTH", true);
@@ -4708,6 +4713,7 @@ namespace RT64 {
                     { static const bool s_lg = rs64env::on("ROGUESQ_LOG_INTERP_PAIR", false); static int s_nr = 0;
                       if (s_lg && ((++s_nr % 50) == 1)) std::fprintf(stderr, "[flatten-refused] n=%d depth=%.5f count=%d\n", n, flatDepth, s_nr); }
                 }
+                const auto fpD = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 f5_count_auto(state, 3);
                 if (f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) > 1 || f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) < 0) {
                     f5_hud_probe_slot(state, (f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) < 0) ? "face-fixedmtx" : "face-ring2", F5_FACE_SLOT, n);
@@ -4722,8 +4728,12 @@ namespace RT64 {
                     state->rdp->setTile(rtile, savedTile.fmt, savedTile.siz, savedTile.line, savedTile.tmem, savedTile.palette, savedTile.cmt | G_TX_CLAMP, savedTile.cms | G_TX_CLAMP, savedTile.maskt, savedTile.masks, savedTile.shiftt, savedTile.shifts);
                 }
                 f5_flipbook_mark(state, flipId);
-                state->rsp->drawIndexedTri(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2);
-                if (n == 4) state->rsp->drawIndexedTri(F5_FACE_SLOT, F5_FACE_SLOT + 2, F5_FACE_SLOT + 3);
+                if (n == 4) {
+                    state->rsp->drawIndexedTriPair(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2, F5_FACE_SLOT, F5_FACE_SLOT + 2, F5_FACE_SLOT + 3);
+                }
+                else {
+                    state->rsp->drawIndexedTriPair(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2, -1, -1, -1);
+                }
                 f5_flipbook_mark(state, 0);
                 if (backdropTile) {
                     state->rdp->setTile(rtile, savedTile.fmt, savedTile.siz, savedTile.line, savedTile.tmem, savedTile.palette, savedTile.cmt, savedTile.cms, savedTile.maskt, savedTile.masks, savedTile.shiftt, savedTile.shifts);
@@ -4747,6 +4757,26 @@ namespace RT64 {
                 if (crawlStars) {
                     state->rsp->fog = savedFog;
                     state->rsp->fogChanged = true;
+                }
+                if (s_fprofOn) {
+                    const auto fpE = std::chrono::steady_clock::now();
+                    static uint64_t s_n = 0, s_prep = 0, s_sv = 0, s_widen = 0, s_flat = 0, s_draw = 0, s_flatN = 0, s_flatGroupN = 0;
+                    auto fpNs = [](const std::chrono::steady_clock::time_point &a, const std::chrono::steady_clock::time_point &b) {
+                        return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
+                    };
+                    s_prep += fpNs(fp0, fpA); s_sv += fpNs(fpA, fpB); s_widen += fpNs(fpB, fpC); s_flat += fpNs(fpC, fpD); s_draw += fpNs(fpD, fpE);
+                    s_n++;
+                    if (flattened) s_flatN++;
+                    if (flatGroup) s_flatGroupN++;
+                    if (s_n >= 3000) {
+                        const double dn = double(s_n);
+                        std::fprintf(stderr, "[faceprof] n=%llu avg=%.2fus prep=%.2f setv=%.2f widen=%.2f flat=%.2f draw=%.2f | flattened=%llu flatGroup=%llu\n",
+                            (unsigned long long)s_n, double(s_prep + s_sv + s_widen + s_flat + s_draw) / dn / 1000.0,
+                            double(s_prep) / dn / 1000.0, double(s_sv) / dn / 1000.0, double(s_widen) / dn / 1000.0,
+                            double(s_flat) / dn / 1000.0, double(s_draw) / dn / 1000.0,
+                            (unsigned long long)s_flatN, (unsigned long long)s_flatGroupN);
+                        s_n = s_prep = s_sv = s_widen = s_flat = s_draw = s_flatN = s_flatGroupN = 0;
+                    }
                 }
             }
             ++s_task_faces;

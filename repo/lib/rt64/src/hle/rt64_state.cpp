@@ -14,6 +14,14 @@
 #include <cassert>
 #include <chrono>
 #include <cinttypes>
+#include <cstring>
+#ifdef __SWITCH__
+#include "rdram_dirty.h"
+extern "C" {
+    extern const uint64_t* g_rs64_parse_dirty;
+    extern uint64_t g_rs64_parse_dirty_seq;
+}
+#endif
 
 #include "im3d/im3d.h"
 #include "im3d/im3d_math.h"
@@ -147,6 +155,11 @@ namespace RT64 {
         displayListAddress = 0;
         displayListCounter = 0;
         rdramCheckPending = true;
+#ifdef __SWITCH__
+        std::memset(rs64DirtyPending, 0xFF, sizeof(rs64DirtyPending));
+        rs64DirtySeq = 0;
+        rs64DirtyValid = true;
+#endif
         workloadCounter = 0;
         lastScreenHash = 0;
         lastScreenFactorCounter = 0;
@@ -828,20 +841,93 @@ namespace RT64 {
         }
     }
 
+    // ROGUESQ_FB_CHECK_RAM=0: skip the per-task framebuffer RAM tracking (storeRAM copy, checkRAM hash of every
+    // framebuffer, the RAM-change upload and hashTracking). A/B switch for the Switch CPU walk.
+    static bool rs64FbCheckRamEnabled() {
+        static const bool s_on = rs64env::on("ROGUESQ_FB_CHECK_RAM", true);
+        return s_on;
+    }
+
+    // Run 118: hashTracking at the end of the walk repeats the hash of the same snapshot that checkRDRAM already did
+    // at the start of the task. With no RDRAM writeback (Switch) nothing changes RDRAM during the walk, so checkRDRAM
+    // keeps trackedRAM current instead and the end-of-walk pass is off. ROGUESQ_FB_HASH_AT_END=1 restores it.
+    static bool rs64FbHashAtEndEnabled() {
+#ifdef __SWITCH__
+        static const bool s_on = rs64env::on("ROGUESQ_FB_HASH_AT_END", false);
+#else
+        static const bool s_on = rs64env::on("ROGUESQ_FB_HASH_AT_END", true);
+#endif
+        return s_on;
+    }
+
     void State::checkRDRAM() {
+#ifdef __SWITCH__
+        // Accumulate the dirty pages of every task until a full sync actually runs the check.
+        static const bool s_dirtyOn = rs64env::on("ROGUESQ_RDRAM_DIRTY", false);
+        if (s_dirtyOn && (g_rs64_parse_dirty != nullptr) && (g_rs64_parse_dirty_seq != rs64DirtySeq)) {
+            rs64DirtySeq = g_rs64_parse_dirty_seq;
+            for (int i = 0; i < 32; ++i) {
+                rs64DirtyPending[i] |= g_rs64_parse_dirty[i];
+            }
+            // Pages written after the parse snapshot live in the global map. Include them so the
+            // hash matches the RDRAM read below; they remain in the next snapshot's map too.
+            rs64_rdram_dirty_live_or(rs64DirtyPending);
+            rs64DirtyValid = true;
+        }
+#endif
         if (!rdramCheckPending) {
+            return;
+        }
+
+        if (!rs64FbCheckRamEnabled()) {
+            rdramCheckPending = false;
             return;
         }
         
         assert(drawFbOperations.empty() && "There should be no pending framebuffer operations when this is started.");
         assert(drawFbDiscards.empty() && "There should be no pending framebuffer discards when this is started.");
 
+#ifdef __SWITCH__
+        static const bool s_chkLog = rs64env::on("ROGUESQ_LOG_FULLSYNC_PROFILE", false);
+        const auto ck0 = s_chkLog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        double ckStore = 0, ckUpload = 0;
+#endif
         const int workloadCursor = ext.workloadQueue->writeCursor;
         Workload &workload = ext.workloadQueue->workloads[workloadCursor];
         const uint32_t fbPairIndex = workload.currentFramebufferPairIndex();
         {
-            framebufferManager.storeRAM(workload.fbStorage, RDRAM, fbPairIndex);
-            framebufferManager.checkRAM(RDRAM, differentFbs, true);
+            const uint64_t *rs64DirtyPages = nullptr;
+            bool rs64Verify = false;
+            size_t rs64Hashed = 0, rs64Skipped = 0, rs64Mismatch = 0;
+#ifdef __SWITCH__
+            if (s_dirtyOn && rs64DirtyValid && rs64env::on("ROGUESQ_FB_DIRTY", true)) {
+                rs64DirtyPages = rs64DirtyPending;
+                static const int s_verifyInterval = rs64env::integer("ROGUESQ_DIRTY_VERIFY", 16);
+                static unsigned s_checkCount = 0;
+                s_checkCount++;
+                rs64Verify = (s_verifyInterval > 0) && ((s_checkCount % (unsigned)s_verifyInterval) == 0);
+            }
+#endif
+            framebufferManager.storeAndCheckRAM(workload.fbStorage, RDRAM, fbPairIndex, differentFbs, true,
+                rs64DirtyPages, rs64Verify, &rs64Hashed, &rs64Skipped, &rs64Mismatch);
+#ifdef __SWITCH__
+            if (rs64DirtyPages != nullptr) {
+                std::memset(rs64DirtyPending, 0, sizeof(rs64DirtyPending));
+                rs64DirtyValid = false;
+                static unsigned rs64DirtyChecks = 0;
+                static size_t rs64TotalHashed = 0, rs64TotalSkipped = 0, rs64TotalMismatch = 0;
+                rs64DirtyChecks++;
+                rs64TotalHashed += rs64Hashed;
+                rs64TotalSkipped += rs64Skipped;
+                rs64TotalMismatch += rs64Mismatch;
+                if ((rs64Mismatch != 0) || ((rs64DirtyChecks % 256) == 0)) {
+                    std::fprintf(stderr, "[dirtychk] checks=%u hashed=%zu skipped=%zu mismatch=%zu verify=%d changed=%zu\n",
+                        rs64DirtyChecks, rs64TotalHashed, rs64TotalSkipped, rs64TotalMismatch, (int)rs64Verify, differentFbs.size());
+                }
+            }
+            if (s_chkLog) ckStore = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ck0).count();
+            const auto ck2 = s_chkLog ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+#endif
             if (!differentFbs.empty()) {
                 // No wait for the fence: on a single GPU queue it sits behind the previous frame's whole render, and the upload is queued ahead of anything that uses it.
                 finishRDRAMUpload();
@@ -852,8 +938,26 @@ namespace RT64 {
                 rdramUploadPending = true;
             }
 
+            // Run 118: checkRDRAM now refreshes trackedRAM (the end-of-walk hashTracking pass is off by default on Switch).
+            if (!rs64FbHashAtEndEnabled()) {
+                framebufferManager.updateTrackedRAM(RDRAM, differentFbs);
+            }
+
             // The upload above may still be reading a discarded framebuffer's buffers on the GPU, so those stay alive until it finishes.
             framebufferManager.performDiscards(drawFbDiscards, rdramUploadPending);
+#ifdef __SWITCH__
+            if (s_chkLog) {
+                ckUpload = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ck2).count();
+                const double ckTotal = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ck0).count();
+                static int ckCount = 0;
+                if ((ckTotal >= 0.5) && ((ckCount++ % 4) == 0)) {
+                    size_t ckFbs = 0, ckBytes = 0, ckTracked = 0;
+                    framebufferManager.fbStats(ckFbs, ckBytes, ckTracked);
+                    std::fprintf(stderr, "[chkprof] total=%.2fms ram=%.2f upload=%.2f changed=%zu fbs=%zu bytes=%zu tracked=%zu\n",
+                        ckTotal, ckStore, ckUpload, differentFbs.size(), ckFbs, ckBytes, ckTracked);
+                }
+            }
+#endif
         }
 
         rdramCheckPending = false;
@@ -2326,7 +2430,9 @@ extern "C" {
             // Indicate to the texture cache it's safe to delete the textures if no locks are active.
             ext.textureCache->decrementLock();
 
-            framebufferManager.hashTracking(RDRAM);
+            if (rs64FbCheckRamEnabled() && rs64FbHashAtEndEnabled()) {
+                framebufferManager.hashTracking(RDRAM);
+            }
 
             advanceFramebufferRenderer();
 #ifdef __SWITCH__
