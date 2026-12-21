@@ -7,6 +7,25 @@ static const uint kWaterFarCells = 4096;
 // The skirt draw's block cell words in gChunks. Mirrors RS64TerrainCellWordsBase in rt64_framebuffer_renderer_rs64.cpp.
 static const uint kCellWordsBase = 8192;
 
+// Small-integer divide/modulo without integer hardware divide. The shader compiler emulates non-constant integer division/modulo in
+// floating point; on Switch the land draw lost cells with it (runs 150/151). A float quotient corrected by one exact integer
+// multiply/compare is exact for the small values used here.
+uint udiv(uint a, uint b) {
+    uint q = uint(float(a) / float(b));
+    if (q * b > a) {
+        q -= 1u;
+    }
+    else if ((q + 1u) * b <= a) {
+        q += 1u;
+    }
+
+    return q;
+}
+
+uint umod(uint a, uint b) {
+    return a - udiv(a, b) * b;
+}
+
 float3 latticeColor(int2 p, uint latticeW, uint latticeH) {
     p = clamp(p, int2(0, 0), int2(latticeW - 1, latticeH - 1));
     return unpackRGBA8(gColors[p.y * latticeW + p.x]).rgb;
@@ -44,7 +63,7 @@ float4 surfacePoint(float2 f, uint latticeW, uint latticeH) {
 }
 
 uint chunkLod(int2 c) {
-    const uint chunksZ = (gTerrain.mapHeight + gTerrain.chunkCells - 1) / gTerrain.chunkCells;
+    const uint chunksZ = udiv(gTerrain.mapHeight + gTerrain.chunkCells - 1, gTerrain.chunkCells);
     if ((c.x < 0) || (c.y < 0) || (uint(c.x) >= gTerrain.chunksX) || (uint(c.y) >= chunksZ)) {
         return 0xFF;
     }
@@ -87,10 +106,10 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
         const int margin = int(gTerrain.waterMargin);
         const uint spanW = gTerrain.mapWidth + 2 * gTerrain.waterMargin;
         const uint spanH = gTerrain.mapHeight + 2 * gTerrain.waterMargin;
-        const uint blocksX = (spanW + gTerrain.chunkCells - 1) / gTerrain.chunkCells;
+        const uint blocksX = udiv(spanW + gTerrain.chunkCells - 1, gTerrain.chunkCells);
         const uint block = gChunks[gTerrain.chunkListBase + instanceId];
         const uint quadInBlock = vertexId / 6;
-        const uint2 spanCell = uint2(block % blocksX, block / blocksX) * gTerrain.chunkCells + uint2(quadInBlock % gTerrain.chunkCells, quadInBlock / gTerrain.chunkCells);
+        const uint2 spanCell = uint2(umod(block, blocksX), udiv(block, blocksX)) * gTerrain.chunkCells + uint2(umod(quadInBlock, gTerrain.chunkCells), udiv(quadInBlock, gTerrain.chunkCells));
         if ((spanCell.x >= spanW) || (spanCell.y >= spanH)) {
             oPosition = float4(2.0f, 2.0f, 2.0f, 1.0f);
             return;
@@ -135,14 +154,16 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
     else {
         const uint step = 1u << gTerrain.lod;
         const uint chunkFine = gTerrain.chunkCells * 4 * gTerrain.sub;
-        const uint quadsPerChunk = chunkFine / step;
+        const uint quadsPerChunk = chunkFine >> gTerrain.lod;
         const uint quad = vertexId / 6;
-        const uint chunkId = gChunks[gTerrain.chunkListBase + instanceId];
-        const uint2 chunk = uint2(chunkId % gTerrain.chunksX, chunkId / gTerrain.chunksX);
-        const uint2 qi = uint2(quad % quadsPerChunk, quad / quadsPerChunk);
+        // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2 (run 150): instanceId is the chunk id (run 149 lists all chunks 0..15 in order);
+        // skip the gChunks reads and the chunkLod/border snapping, so the preview reads no buffer.
+        const uint chunkId = (gTerrain.debug == 2) ? instanceId : gChunks[gTerrain.chunkListBase + instanceId];
+        const uint2 chunk = uint2(umod(chunkId, gTerrain.chunksX), udiv(chunkId, gTerrain.chunksX));
+        const uint2 qi = uint2(umod(quad, quadsPerChunk), udiv(quad, quadsPerChunk));
         const uint2 chunkBase = chunk * chunkFine;
         const uint2 F = chunkBase + (qi + kCorners[corner]) * step;
-        cell = (chunkBase + qi * step) / (4 * gTerrain.sub);
+        cell = uint2(udiv(chunkBase.x + qi.x * step, 4 * gTerrain.sub), udiv(chunkBase.y + qi.y * step, 4 * gTerrain.sub));
         cellOrigin = float2(cell);
         if ((cell.x >= gTerrain.mapWidth) || (cell.y >= gTerrain.mapHeight)) {
             oPosition = float4(2.0f, 2.0f, 2.0f, 1.0f);
@@ -151,14 +172,14 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
 
         const uint2 local = F - chunkBase;
         uint2 S = F;
-        if ((local.x == 0) || (local.x == chunkFine)) {
+        if ((gTerrain.debug != 2) && ((local.x == 0) || (local.x == chunkFine))) {
             const uint nl = chunkLod(int2(chunk) + int2((local.x == 0) ? -1 : 1, 0));
             if ((nl != 0xFF) && (nl > gTerrain.lod)) {
                 S.y = (F.y >> nl) << nl;
             }
         }
 
-        if ((local.y == 0) || (local.y == chunkFine)) {
+        if ((gTerrain.debug != 2) && ((local.y == 0) || (local.y == chunkFine))) {
             const uint nl = chunkLod(int2(chunk) + int2(0, (local.y == 0) ? -1 : 1));
             if ((nl != 0xFF) && (nl > gTerrain.lod)) {
                 S.x = (F.x >> nl) << nl;
@@ -169,21 +190,35 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
         // These take the corner's texture coordinate too (it stays in the cell): a whole cell edge collapses, and the original ones smeared a texel-thin slice along the border.
         const uint cellFine = 4 * gTerrain.sub;
         uint2 T = F;
-        if ((F.x == 0) || (F.x == gTerrain.mapWidth * cellFine)) {
-            S.y = (F.y / cellFine) * cellFine;
+        if ((gTerrain.debug != 2) && ((F.x == 0) || (F.x == gTerrain.mapWidth * cellFine))) {
+            S.y = udiv(F.y, cellFine) * cellFine;
             T.y = S.y;
         }
 
-        if ((F.y == 0) || (F.y == gTerrain.mapHeight * cellFine)) {
-            S.x = (F.x / cellFine) * cellFine;
+        if ((gTerrain.debug != 2) && ((F.y == 0) || (F.y == gTerrain.mapHeight * cellFine))) {
+            S.x = udiv(F.x, cellFine) * cellFine;
             T.x = S.x;
         }
 
         uvLattice = float2(T) / float(gTerrain.sub);
         f = float2(S) / float(gTerrain.sub);
+        // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2 (run 148): top-down map-space preview, output right after f and return:
+        // no reads after f, z = 0.0 (nearest depth) so the depth test cannot reject the preview pixels.
+        if (gTerrain.debug == 2) {
+            oPosition = float4(f.x * (2.0f / float(gTerrain.mapWidth * 16u)) - 1.0f, 1.0f - f.y * (2.0f / float(gTerrain.mapHeight * 16u)), 0.0f, 1.0f);
+            oShade = 0;
+            return;
+        }
+
         const float4 hc = surfacePoint(f, latticeW, latticeH);
         h = hc.x;
         c = hc.yzw;
+        // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2 (run 143): flat land height, to test whether the missing
+        // cells come from the height lattice or from the cell/instance data.
+        if (gTerrain.debug == 2) {
+            h = 0.0f;
+        }
+
         cellWord = gCellLayers[cell.y * gTerrain.mapWidth + cell.x];
     }
 

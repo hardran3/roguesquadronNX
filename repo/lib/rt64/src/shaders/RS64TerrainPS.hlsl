@@ -122,15 +122,17 @@ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in f
         color = lerp(color, gTerrain.fogColor.rgb, fresnel * kWaterFresnel * vEdge.y);
     }
 
+    // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2: the fog/water debug picture, shown before the fog cutoff so the
+    // picture shows coverage even where the cutoff would fade or discard the cell (run 142).
+    if (gTerrain.debug == 2) {
+        return float4(fog, gTerrain.water ? alpha : 0.0f, (gTerrain.water && (vEdge.x > 0.5f)) ? 1.0f : 0.0f, 1.0f);
+    }
+
     if (gTerrain.fogClip) {
         alpha *= 1.0f - smoothstep(kFogClipFadeStart, 1.0f, fog);
         if (alpha <= 0.0f) {
             discard;
         }
-    }
-
-    if (gTerrain.debug == 2) {
-        return float4(fog, gTerrain.water ? alpha : 0.0f, (gTerrain.water && (vEdge.x > 0.5f)) ? 1.0f : 0.0f, 1.0f);
     }
 
     return float4(lerp(color, gTerrain.fogColor.rgb, fog), alpha);

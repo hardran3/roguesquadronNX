@@ -2268,6 +2268,18 @@ namespace RT64 {
             }
         }
 
+        // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2 (run 149 test): list all chunks at LOD 0, ignore camera culling,
+        // so the top-down preview shows the whole map.
+        if (s_debug == 2) {
+            lods.assign(chunkCount, 0);
+            for (auto &l : lists) {
+                l.clear();
+            }
+            for (uint32_t k = 0; k < chunkCount; ++k) {
+                lists[0].push_back(k);
+            }
+        }
+
         thread_local std::vector<uint32_t> packed;
         packed.assign(lods.begin(), lods.end());
         for (uint32_t l = 0; l < RS64TerrainGPU::MaxLods; ++l) {
@@ -2386,10 +2398,12 @@ namespace RT64 {
                 s_logCount++, rs64TerrainCB.worldIndex, rs64TerrainCB.viewProjIndex, rs64TerrainCB.fogIndex, rs64TerrainCB.originX, rs64TerrainCB.originZ,
                 rs64TerrainCB.offsetX, rs64TerrainCB.offsetZ, rs64TerrainWorldCount, rs64TerrainViewProjCount, rs64TerrainFogCount, g.layers, uint32_t(g.frameFloat4s),
                 rs64TerrainCB.sub, g.lodCount[0], g.lodCount[1], g.lodCount[2], g.lodCount[3], g.lodCount[4], g.lodCount[5], g.waterBase, g.waterCount);
-            std::fprintf(stderr, "[terrain-draw2] #%u map=%ux%u heightScale=%.3f chunkCells=%u chunksX=%u water=%u waterMargin=%u fogClip=%u chunksGpu=0x%llx frameGpu=0x%llx chunksCapacity=%u\n",
+            std::fprintf(stderr, "[terrain-draw2] #%u map=%ux%u heightScale=%.3f chunkCells=%u chunksX=%u water=%u waterMargin=%u fogClip=%u chunksGpu=0x%llx frameGpu=0x%llx chunksCapacity=%u oldClearDepth=%u scissor=%d,%d,%d,%d\n",
                 s_logCount - 1, rs64TerrainCB.mapWidth, rs64TerrainCB.mapHeight, rs64TerrainCB.heightScale, rs64TerrainCB.chunkCells, rs64TerrainCB.chunksX,
                 rs64TerrainCB.water, rs64TerrainCB.waterMargin, rs64TerrainCB.fogClip,
-                (unsigned long long)(g.chunks ? g.chunks->getDeviceAddress() : 0ull), (unsigned long long)(g.frame ? g.frame->getDeviceAddress() : 0ull), g.chunksCapacity);
+                (unsigned long long)(g.chunks ? g.chunks->getDeviceAddress() : 0ull), (unsigned long long)(g.frame ? g.frame->getDeviceAddress() : 0ull), g.chunksCapacity,
+                anchor.rs64TerrainClearDepth ? 1u : 0u,
+                anchor.triangles.scissor.left, anchor.triangles.scissor.top, anchor.triangles.scissor.right, anchor.triangles.scissor.bottom);
         }
 
         // ROGUESQ_TERRAIN_SKIP / _SKIP_LAND / _SKIP_WATER: crash isolation for the terrain pass.
@@ -2426,6 +2440,18 @@ namespace RT64 {
         const bool packs = g.anyReplaced && (shaderLibrary->rs64TerrainPacks.pipeline != nullptr) && (descTextureSet != nullptr);
         const ShaderRecord &record = packs ? shaderLibrary->rs64TerrainPacks : shaderLibrary->rs64Terrain;
         const ShaderRecord &blended = packs ? shaderLibrary->rs64TerrainWaterPacks : shaderLibrary->rs64TerrainWater;
+#ifdef __SWITCH__
+        // Switch/deko3d: gFrame, gChunks and gColors are written by the CPU (map/unmap) just before this draw.
+        // Invalidate the GPU caches and order the reads after the earlier work so the GPU sees the new data.
+        {
+            const RenderBufferBarrier terrainRead[] = {
+                RenderBufferBarrier(g.frame.get(), RenderBufferAccess::READ),
+                RenderBufferBarrier(g.chunks.get(), RenderBufferAccess::READ),
+                RenderBufferBarrier(g.colors.get(), RenderBufferAccess::READ),
+            };
+            worker->commandList->barriers(RenderBarrierStage::GRAPHICS, terrainRead, uint32_t(std::size(terrainRead)));
+        }
+#endif
         worker->commandList->setPipeline((cb.fogClip ? blended : record).pipeline.get());
         worker->commandList->setGraphicsPipelineLayout(record.pipelineLayout.get());
         worker->commandList->setGraphicsDescriptorSet(g.set->get(), 0);
@@ -2435,9 +2461,9 @@ namespace RT64 {
 
         // Without this the map was depth-tested against earlier frames' depth: where the ground lay farther than before (a camera rising or
         // looking down) it failed, and old frames showed through.
-        if (anchor.rs64TerrainClearDepth) {
-            worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
-        }
+        // Run 144 test: always clear depth before the terrain draw (was: only when the anchor call has zCmp off), to test whether the
+        // see-through patches come from the depth test.
+        worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
 
         worker->commandList->setViewports(framebuffer.viewport);
         worker->commandList->setScissors(anchor.triangles.scissor);

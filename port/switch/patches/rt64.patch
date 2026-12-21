@@ -4528,7 +4528,7 @@ index 4354326..5c10e5b 100644
          void rs64TimingBegin(RenderWorker *worker);
          void rs64TimingMark(RenderWorker *worker, uint8_t pass);
 diff --git a/src/render/rt64_framebuffer_renderer_rs64.cpp b/src/render/rt64_framebuffer_renderer_rs64.cpp
-index 1aa20db..a687434 100644
+index 1aa20db..689391e 100644
 --- a/src/render/rt64_framebuffer_renderer_rs64.cpp
 +++ b/src/render/rt64_framebuffer_renderer_rs64.cpp
 @@ -39,11 +39,16 @@
@@ -4614,7 +4614,26 @@ index 1aa20db..a687434 100644
      }
  
      // Per frame: the map's lighting inputs and this frame's water surface (wave tiles, water level), as float4s for RS64TerrainVS gFrame.
-@@ -2271,16 +2311,48 @@ namespace RT64 {
+@@ -2228,6 +2268,18 @@ namespace RT64 {
+             }
+         }
+ 
++        // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2 (run 149 test): list all chunks at LOD 0, ignore camera culling,
++        // so the top-down preview shows the whole map.
++        if (s_debug == 2) {
++            lods.assign(chunkCount, 0);
++            for (auto &l : lists) {
++                l.clear();
++            }
++            for (uint32_t k = 0; k < chunkCount; ++k) {
++                lists[0].push_back(k);
++            }
++        }
++
+         thread_local std::vector<uint32_t> packed;
+         packed.assign(lods.begin(), lods.end());
+         for (uint32_t l = 0; l < RS64TerrainGPU::MaxLods; ++l) {
+@@ -2271,16 +2323,48 @@ namespace RT64 {
  
          g.waterCount = uint32_t(packed.size()) - g.waterBase;
  
@@ -4667,7 +4686,7 @@ index 1aa20db..a687434 100644
      }
  
      // The visible chunks, one instanced draw per LOD (chunkCells * 4 * sub >> lod quads per chunk edge), at the anchor call's place in the scene
-@@ -2306,6 +2378,47 @@ namespace RT64 {
+@@ -2306,6 +2390,49 @@ namespace RT64 {
              return;
          }
  
@@ -4679,10 +4698,12 @@ index 1aa20db..a687434 100644
 +                s_logCount++, rs64TerrainCB.worldIndex, rs64TerrainCB.viewProjIndex, rs64TerrainCB.fogIndex, rs64TerrainCB.originX, rs64TerrainCB.originZ,
 +                rs64TerrainCB.offsetX, rs64TerrainCB.offsetZ, rs64TerrainWorldCount, rs64TerrainViewProjCount, rs64TerrainFogCount, g.layers, uint32_t(g.frameFloat4s),
 +                rs64TerrainCB.sub, g.lodCount[0], g.lodCount[1], g.lodCount[2], g.lodCount[3], g.lodCount[4], g.lodCount[5], g.waterBase, g.waterCount);
-+            std::fprintf(stderr, "[terrain-draw2] #%u map=%ux%u heightScale=%.3f chunkCells=%u chunksX=%u water=%u waterMargin=%u fogClip=%u chunksGpu=0x%llx frameGpu=0x%llx chunksCapacity=%u\n",
++            std::fprintf(stderr, "[terrain-draw2] #%u map=%ux%u heightScale=%.3f chunkCells=%u chunksX=%u water=%u waterMargin=%u fogClip=%u chunksGpu=0x%llx frameGpu=0x%llx chunksCapacity=%u oldClearDepth=%u scissor=%d,%d,%d,%d\n",
 +                s_logCount - 1, rs64TerrainCB.mapWidth, rs64TerrainCB.mapHeight, rs64TerrainCB.heightScale, rs64TerrainCB.chunkCells, rs64TerrainCB.chunksX,
 +                rs64TerrainCB.water, rs64TerrainCB.waterMargin, rs64TerrainCB.fogClip,
-+                (unsigned long long)(g.chunks ? g.chunks->getDeviceAddress() : 0ull), (unsigned long long)(g.frame ? g.frame->getDeviceAddress() : 0ull), g.chunksCapacity);
++                (unsigned long long)(g.chunks ? g.chunks->getDeviceAddress() : 0ull), (unsigned long long)(g.frame ? g.frame->getDeviceAddress() : 0ull), g.chunksCapacity,
++                anchor.rs64TerrainClearDepth ? 1u : 0u,
++                anchor.triangles.scissor.left, anchor.triangles.scissor.top, anchor.triangles.scissor.right, anchor.triangles.scissor.bottom);
 +        }
 +
 +        // ROGUESQ_TERRAIN_SKIP / _SKIP_LAND / _SKIP_WATER: crash isolation for the terrain pass.
@@ -4715,7 +4736,39 @@ index 1aa20db..a687434 100644
          interop::RS64TerrainCB cb = rs64TerrainCB;
          cb.screenScale = anchor.triangles.screenScale;
          cb.screenOffset = anchor.triangles.screenOffset;
-@@ -2338,6 +2451,13 @@ namespace RT64 {
+@@ -2313,6 +2440,18 @@ namespace RT64 {
+         const bool packs = g.anyReplaced && (shaderLibrary->rs64TerrainPacks.pipeline != nullptr) && (descTextureSet != nullptr);
+         const ShaderRecord &record = packs ? shaderLibrary->rs64TerrainPacks : shaderLibrary->rs64Terrain;
+         const ShaderRecord &blended = packs ? shaderLibrary->rs64TerrainWaterPacks : shaderLibrary->rs64TerrainWater;
++#ifdef __SWITCH__
++        // Switch/deko3d: gFrame, gChunks and gColors are written by the CPU (map/unmap) just before this draw.
++        // Invalidate the GPU caches and order the reads after the earlier work so the GPU sees the new data.
++        {
++            const RenderBufferBarrier terrainRead[] = {
++                RenderBufferBarrier(g.frame.get(), RenderBufferAccess::READ),
++                RenderBufferBarrier(g.chunks.get(), RenderBufferAccess::READ),
++                RenderBufferBarrier(g.colors.get(), RenderBufferAccess::READ),
++            };
++            worker->commandList->barriers(RenderBarrierStage::GRAPHICS, terrainRead, uint32_t(std::size(terrainRead)));
++        }
++#endif
+         worker->commandList->setPipeline((cb.fogClip ? blended : record).pipeline.get());
+         worker->commandList->setGraphicsPipelineLayout(record.pipelineLayout.get());
+         worker->commandList->setGraphicsDescriptorSet(g.set->get(), 0);
+@@ -2322,9 +2461,9 @@ namespace RT64 {
+ 
+         // Without this the map was depth-tested against earlier frames' depth: where the ground lay farther than before (a camera rising or
+         // looking down) it failed, and old frames showed through.
+-        if (anchor.rs64TerrainClearDepth) {
+-            worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
+-        }
++        // Run 144 test: always clear depth before the terrain draw (was: only when the anchor call has zCmp off), to test whether the
++        // see-through patches come from the depth test.
++        worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
+ 
+         worker->commandList->setViewports(framebuffer.viewport);
+         worker->commandList->setScissors(anchor.triangles.scissor);
+@@ -2338,6 +2477,13 @@ namespace RT64 {
  
              cb.lod = l;
              cb.chunkListBase = g.lodBase[l];
@@ -4729,7 +4782,7 @@ index 1aa20db..a687434 100644
              worker->commandList->setGraphicsPushConstants(0, &cb);
              worker->commandList->drawInstanced(quads * quads * 6, g.lodCount[l], 0, 0);
          }
-@@ -2346,6 +2466,13 @@ namespace RT64 {
+@@ -2346,6 +2492,13 @@ namespace RT64 {
          cb.water = 1;
          cb.waterMargin = uint32_t(rs64lights::TerrainWaterMargin);
          cb.chunkListBase = g.waterBase;
@@ -4743,7 +4796,7 @@ index 1aa20db..a687434 100644
          worker->commandList->setPipeline((packs ? shaderLibrary->rs64TerrainWaterPacks : shaderLibrary->rs64TerrainWater).pipeline.get());
          worker->commandList->setGraphicsPushConstants(0, &cb);
          worker->commandList->drawInstanced(RS64TerrainChunkCells * RS64TerrainChunkCells * 6, g.waterCount, 0, 0);
-@@ -2683,23 +2810,68 @@ namespace RT64 {
+@@ -2683,23 +2836,68 @@ namespace RT64 {
  
      void FramebufferRenderer::rs64TimingBegin(RenderWorker *worker) {
          rs64TimingMarks = 0;
@@ -4819,7 +4872,7 @@ index 1aa20db..a687434 100644
      }
  
      // After the workload's command list has executed and been waited on.
-@@ -2707,23 +2879,50 @@ namespace RT64 {
+@@ -2707,23 +2905,50 @@ namespace RT64 {
          if (!rs64TimingPool) {
              return;
          }
@@ -6059,20 +6112,75 @@ index aa229a8..6eeff98 100644
      if (any(gi > 0.0f) || (any(refl != 0.0f) && !rc.water)) {
          radius = max(radius, gShadows.giParams.w);
      }
+diff --git a/src/shaders/RS64TerrainPS.hlsl b/src/shaders/RS64TerrainPS.hlsl
+index f798422..4705677 100644
+--- a/src/shaders/RS64TerrainPS.hlsl
++++ b/src/shaders/RS64TerrainPS.hlsl
+@@ -122,6 +122,12 @@ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in f
+         color = lerp(color, gTerrain.fogColor.rgb, fresnel * kWaterFresnel * vEdge.y);
+     }
+ 
++    // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2: the fog/water debug picture, shown before the fog cutoff so the
++    // picture shows coverage even where the cutoff would fade or discard the cell (run 142).
++    if (gTerrain.debug == 2) {
++        return float4(fog, gTerrain.water ? alpha : 0.0f, (gTerrain.water && (vEdge.x > 0.5f)) ? 1.0f : 0.0f, 1.0f);
++    }
++
+     if (gTerrain.fogClip) {
+         alpha *= 1.0f - smoothstep(kFogClipFadeStart, 1.0f, fog);
+         if (alpha <= 0.0f) {
+@@ -129,9 +135,5 @@ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in f
+         }
+     }
+ 
+-    if (gTerrain.debug == 2) {
+-        return float4(fog, gTerrain.water ? alpha : 0.0f, (gTerrain.water && (vEdge.x > 0.5f)) ? 1.0f : 0.0f, 1.0f);
+-    }
+-
+     return float4(lerp(color, gTerrain.fogColor.rgb, fog), alpha);
+ }
 diff --git a/src/shaders/RS64TerrainVS.hlsl b/src/shaders/RS64TerrainVS.hlsl
-index 6e03665..9e8fa6a 100644
+index 6e03665..a032000 100644
 --- a/src/shaders/RS64TerrainVS.hlsl
 +++ b/src/shaders/RS64TerrainVS.hlsl
-@@ -4,6 +4,8 @@
+@@ -4,6 +4,27 @@
  
  // How far (cells) the water's outer ring reaches past the margin. Mirrors rs64lights::TerrainWaterFarCells.
  static const uint kWaterFarCells = 4096;
 +// The skirt draw's block cell words in gChunks. Mirrors RS64TerrainCellWordsBase in rt64_framebuffer_renderer_rs64.cpp.
 +static const uint kCellWordsBase = 8192;
++
++// Small-integer divide/modulo without integer hardware divide. The shader compiler emulates non-constant integer division/modulo in
++// floating point; on Switch the land draw lost cells with it (runs 150/151). A float quotient corrected by one exact integer
++// multiply/compare is exact for the small values used here.
++uint udiv(uint a, uint b) {
++    uint q = uint(float(a) / float(b));
++    if (q * b > a) {
++        q -= 1u;
++    }
++    else if ((q + 1u) * b <= a) {
++        q += 1u;
++    }
++
++    return q;
++}
++
++uint umod(uint a, uint b) {
++    return a - udiv(a, b) * b;
++}
  
  float3 latticeColor(int2 p, uint latticeW, uint latticeH) {
      p = clamp(p, int2(0, 0), int2(latticeW - 1, latticeH - 1));
-@@ -79,6 +81,7 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+@@ -42,7 +63,7 @@ float4 surfacePoint(float2 f, uint latticeW, uint latticeH) {
+ }
+ 
+ uint chunkLod(int2 c) {
+-    const uint chunksZ = (gTerrain.mapHeight + gTerrain.chunkCells - 1) / gTerrain.chunkCells;
++    const uint chunksZ = udiv(gTerrain.mapHeight + gTerrain.chunkCells - 1, gTerrain.chunkCells);
+     if ((c.x < 0) || (c.y < 0) || (uint(c.x) >= gTerrain.chunksX) || (uint(c.y) >= chunksZ)) {
+         return 0xFF;
+     }
+@@ -79,23 +100,28 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
      bool outside = false;
      float edgeWater = 1.0f;
      bool2 mirror = bool2(false, false);
@@ -6080,7 +6188,16 @@ index 6e03665..9e8fa6a 100644
      if (gTerrain.water) {
          // Past the map edge every cell is drawn, so the map never ends in a void.
          const int margin = int(gTerrain.waterMargin);
-@@ -93,9 +96,13 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+         const uint spanW = gTerrain.mapWidth + 2 * gTerrain.waterMargin;
+         const uint spanH = gTerrain.mapHeight + 2 * gTerrain.waterMargin;
+-        const uint blocksX = (spanW + gTerrain.chunkCells - 1) / gTerrain.chunkCells;
++        const uint blocksX = udiv(spanW + gTerrain.chunkCells - 1, gTerrain.chunkCells);
+         const uint block = gChunks[gTerrain.chunkListBase + instanceId];
+         const uint quadInBlock = vertexId / 6;
+-        const uint2 spanCell = uint2(block % blocksX, block / blocksX) * gTerrain.chunkCells + uint2(quadInBlock % gTerrain.chunkCells, quadInBlock / gTerrain.chunkCells);
++        const uint2 spanCell = uint2(umod(block, blocksX), udiv(block, blocksX)) * gTerrain.chunkCells + uint2(umod(quadInBlock, gTerrain.chunkCells), udiv(quadInBlock, gTerrain.chunkCells));
+         if ((spanCell.x >= spanW) || (spanCell.y >= spanH)) {
+             oPosition = float4(2.0f, 2.0f, 2.0f, 1.0f);
              return;
          }
  
@@ -6095,18 +6212,89 @@ index 6e03665..9e8fa6a 100644
          outside = any(signedCell != int2(cell));
  
          // Every other cell out from the edge shows the edge cell's texture mirrored, so a tile that does not repeat with itself leaves no line per cell.
-@@ -177,10 +184,9 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+@@ -128,14 +154,16 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+     else {
+         const uint step = 1u << gTerrain.lod;
+         const uint chunkFine = gTerrain.chunkCells * 4 * gTerrain.sub;
+-        const uint quadsPerChunk = chunkFine / step;
++        const uint quadsPerChunk = chunkFine >> gTerrain.lod;
+         const uint quad = vertexId / 6;
+-        const uint chunkId = gChunks[gTerrain.chunkListBase + instanceId];
+-        const uint2 chunk = uint2(chunkId % gTerrain.chunksX, chunkId / gTerrain.chunksX);
+-        const uint2 qi = uint2(quad % quadsPerChunk, quad / quadsPerChunk);
++        // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2 (run 150): instanceId is the chunk id (run 149 lists all chunks 0..15 in order);
++        // skip the gChunks reads and the chunkLod/border snapping, so the preview reads no buffer.
++        const uint chunkId = (gTerrain.debug == 2) ? instanceId : gChunks[gTerrain.chunkListBase + instanceId];
++        const uint2 chunk = uint2(umod(chunkId, gTerrain.chunksX), udiv(chunkId, gTerrain.chunksX));
++        const uint2 qi = uint2(umod(quad, quadsPerChunk), udiv(quad, quadsPerChunk));
+         const uint2 chunkBase = chunk * chunkFine;
+         const uint2 F = chunkBase + (qi + kCorners[corner]) * step;
+-        cell = (chunkBase + qi * step) / (4 * gTerrain.sub);
++        cell = uint2(udiv(chunkBase.x + qi.x * step, 4 * gTerrain.sub), udiv(chunkBase.y + qi.y * step, 4 * gTerrain.sub));
+         cellOrigin = float2(cell);
+         if ((cell.x >= gTerrain.mapWidth) || (cell.y >= gTerrain.mapHeight)) {
+             oPosition = float4(2.0f, 2.0f, 2.0f, 1.0f);
+@@ -144,14 +172,14 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+ 
+         const uint2 local = F - chunkBase;
+         uint2 S = F;
+-        if ((local.x == 0) || (local.x == chunkFine)) {
++        if ((gTerrain.debug != 2) && ((local.x == 0) || (local.x == chunkFine))) {
+             const uint nl = chunkLod(int2(chunk) + int2((local.x == 0) ? -1 : 1, 0));
+             if ((nl != 0xFF) && (nl > gTerrain.lod)) {
+                 S.y = (F.y >> nl) << nl;
+             }
+         }
+ 
+-        if ((local.y == 0) || (local.y == chunkFine)) {
++        if ((gTerrain.debug != 2) && ((local.y == 0) || (local.y == chunkFine))) {
+             const uint nl = chunkLod(int2(chunk) + int2(0, (local.y == 0) ? -1 : 1));
+             if ((nl != 0xFF) && (nl > gTerrain.lod)) {
+                 S.x = (F.x >> nl) << nl;
+@@ -162,24 +190,37 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+         // These take the corner's texture coordinate too (it stays in the cell): a whole cell edge collapses, and the original ones smeared a texel-thin slice along the border.
+         const uint cellFine = 4 * gTerrain.sub;
+         uint2 T = F;
+-        if ((F.x == 0) || (F.x == gTerrain.mapWidth * cellFine)) {
+-            S.y = (F.y / cellFine) * cellFine;
++        if ((gTerrain.debug != 2) && ((F.x == 0) || (F.x == gTerrain.mapWidth * cellFine))) {
++            S.y = udiv(F.y, cellFine) * cellFine;
+             T.y = S.y;
+         }
+ 
+-        if ((F.y == 0) || (F.y == gTerrain.mapHeight * cellFine)) {
+-            S.x = (F.x / cellFine) * cellFine;
++        if ((gTerrain.debug != 2) && ((F.y == 0) || (F.y == gTerrain.mapHeight * cellFine))) {
++            S.x = udiv(F.x, cellFine) * cellFine;
+             T.x = S.x;
+         }
+ 
+         uvLattice = float2(T) / float(gTerrain.sub);
+         f = float2(S) / float(gTerrain.sub);
++        // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2 (run 148): top-down map-space preview, output right after f and return:
++        // no reads after f, z = 0.0 (nearest depth) so the depth test cannot reject the preview pixels.
++        if (gTerrain.debug == 2) {
++            oPosition = float4(f.x * (2.0f / float(gTerrain.mapWidth * 16u)) - 1.0f, 1.0f - f.y * (2.0f / float(gTerrain.mapHeight * 16u)), 0.0f, 1.0f);
++            oShade = 0;
++            return;
++        }
++
          const float4 hc = surfacePoint(f, latticeW, latticeH);
          h = hc.x;
          c = hc.yzw;
-+        cellWord = gCellLayers[cell.y * gTerrain.mapWidth + cell.x];
-     }
+-    }
++        // ROGUESQ_F5_STATIC_TERRAIN_DEBUG=2 (run 143): flat land height, to test whether the missing
++        // cells come from the height lattice or from the cell/instance data.
++        if (gTerrain.debug == 2) {
++            h = 0.0f;
++        }
  
 -    const uint cellWord = gCellLayers[cell.y * gTerrain.mapWidth + cell.x];
--
++        cellWord = gCellLayers[cell.y * gTerrain.mapWidth + cell.x];
++    }
+ 
      const float3 pos = float3((f.x * 0.25f - gTerrain.originX) * 512.0f + gTerrain.offsetX, h * gTerrain.heightScale, (f.y * 0.25f - gTerrain.originZ) * 512.0f + gTerrain.offsetZ);
      const float4x4 world = loadTerrainTransform(gWorldTransforms, gTerrain.worldIndex);
-     float4 tfPos = mul(mul(loadTerrainTransform(gViewProjTransforms, gTerrain.viewProjIndex), world), float4(pos, 1.0f));
 diff --git a/src/shaders/RasterPS.hlsl b/src/shaders/RasterPS.hlsl
 index bb029ee..909a3dd 100644
 --- a/src/shaders/RasterPS.hlsl
