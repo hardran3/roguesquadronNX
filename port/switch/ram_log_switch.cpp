@@ -2,8 +2,9 @@
 //
 // SD-card writes are slow, so a heavy diagnostic run must not touch the card for every
 // buffered line. With RS64_RAM_LOG, linker --wrap=_write_r sends writes to fd 1 and fd 2
-// into RAM vectors. The heartbeat calls maybe_dump() once a second and writes the new
-// bytes to the card, so a crash keeps the log up to about one second before the freeze.
+// into RAM vectors. The heartbeat calls maybe_dump() once a second: the first 120 s stay in
+// RAM only (a performance run pays no card writes in the measured window); past 120 s it
+// writes the new bytes to the card every second, so a crash keeps the tail.
 // finish() appends the remaining tail on normal exit (or an early exit).
 #include "ram_log_switch.h"
 
@@ -99,14 +100,14 @@ namespace rs64::ramlog {
 
     void maybe_dump() {
         if (!g_active.load(std::memory_order_acquire)) return;
-        dump_new();
         const auto elapsed = std::chrono::steady_clock::now() - g_start;
-        if (!g_dumped && (elapsed >= std::chrono::seconds(120))) {
+        if (elapsed < std::chrono::seconds(120)) return;
+        if (!g_dumped) {
             g_dumped = true;
-            // Keep a marker in the log. The next heartbeat flush sends it to RAM; finish() appends it.
-            std::fputs("[CVNX] RAM log past 120 s, still written every second\n", stderr);
+            std::fputs("[CVNX] RAM log past 120 s, written every second from now\n", stderr);
             std::fflush(stderr);
         }
+        dump_new();
     }
 
     void finish() {
