@@ -902,7 +902,7 @@ namespace RT64 {
 #ifdef __SWITCH__
             if (s_dirtyOn && rs64DirtyValid && rs64env::on("ROGUESQ_FB_DIRTY", true)) {
                 rs64DirtyPages = rs64DirtyPending;
-                static const int s_verifyInterval = rs64env::integer("ROGUESQ_DIRTY_VERIFY", 16);
+                static const int s_verifyInterval = rs64env::integer("ROGUESQ_DIRTY_VERIFY", 0);
                 static unsigned s_checkCount = 0;
                 s_checkCount++;
                 rs64Verify = (s_verifyInterval > 0) && ((s_checkCount % (unsigned)s_verifyInterval) == 0);

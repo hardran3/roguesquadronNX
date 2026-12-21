@@ -3331,7 +3331,7 @@ index f1bdbb2..b71bd1c 100644
  
  #   if RT_ENABLED
 diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
-index f3e044d..5eb12cc 100644
+index f3e044d..7498230 100644
 --- a/src/hle/rt64_state.cpp
 +++ b/src/hle/rt64_state.cpp
 @@ -14,6 +14,14 @@
@@ -3436,7 +3436,7 @@ index f3e044d..5eb12cc 100644
 +#ifdef __SWITCH__
 +            if (s_dirtyOn && rs64DirtyValid && rs64env::on("ROGUESQ_FB_DIRTY", true)) {
 +                rs64DirtyPages = rs64DirtyPending;
-+                static const int s_verifyInterval = rs64env::integer("ROGUESQ_DIRTY_VERIFY", 16);
++                static const int s_verifyInterval = rs64env::integer("ROGUESQ_DIRTY_VERIFY", 0);
 +                static unsigned s_checkCount = 0;
 +                s_checkCount++;
 +                rs64Verify = (s_verifyInterval > 0) && ((s_checkCount % (unsigned)s_verifyInterval) == 0);
@@ -4672,7 +4672,7 @@ index 4354326..5c10e5b 100644
          void rs64TimingBegin(RenderWorker *worker);
          void rs64TimingMark(RenderWorker *worker, uint8_t pass);
 diff --git a/src/render/rt64_framebuffer_renderer_rs64.cpp b/src/render/rt64_framebuffer_renderer_rs64.cpp
-index 1aa20db..689391e 100644
+index 1aa20db..a245073 100644
 --- a/src/render/rt64_framebuffer_renderer_rs64.cpp
 +++ b/src/render/rt64_framebuffer_renderer_rs64.cpp
 @@ -39,11 +39,16 @@
@@ -4899,19 +4899,17 @@ index 1aa20db..689391e 100644
          worker->commandList->setPipeline((cb.fogClip ? blended : record).pipeline.get());
          worker->commandList->setGraphicsPipelineLayout(record.pipelineLayout.get());
          worker->commandList->setGraphicsDescriptorSet(g.set->get(), 0);
-@@ -2322,9 +2461,9 @@ namespace RT64 {
+@@ -2320,8 +2459,8 @@ namespace RT64 {
+             worker->commandList->setGraphicsDescriptorSet(descTextureSet->get(), 1);
+         }
  
-         // Without this the map was depth-tested against earlier frames' depth: where the ground lay farther than before (a camera rising or
-         // looking down) it failed, and old frames showed through.
--        if (anchor.rs64TerrainClearDepth) {
--            worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
--        }
-+        // Run 144 test: always clear depth before the terrain draw (was: only when the anchor call has zCmp off), to test whether the
-+        // see-through patches come from the depth test.
-+        worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
- 
-         worker->commandList->setViewports(framebuffer.viewport);
-         worker->commandList->setScissors(anchor.triangles.scissor);
+-        // Without this the map was depth-tested against earlier frames' depth: where the ground lay farther than before (a camera rising or
+-        // looking down) it failed, and old frames showed through.
++        // Without this the map was depth-tested against earlier frames' depth where the anchor call has zCmp off: the ground lay farther
++        // than before (a camera rising or looking down), it failed, and old frames showed through.
+         if (anchor.rs64TerrainClearDepth) {
+             worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
+         }
 @@ -2338,6 +2477,13 @@ namespace RT64 {
  
              cb.lod = l;

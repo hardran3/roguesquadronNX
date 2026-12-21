@@ -2459,11 +2459,11 @@ namespace RT64 {
             worker->commandList->setGraphicsDescriptorSet(descTextureSet->get(), 1);
         }
 
-        // Without this the map was depth-tested against earlier frames' depth: where the ground lay farther than before (a camera rising or
-        // looking down) it failed, and old frames showed through.
-        // Run 144 test: always clear depth before the terrain draw (was: only when the anchor call has zCmp off), to test whether the
-        // see-through patches come from the depth test.
-        worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
+        // Without this the map was depth-tested against earlier frames' depth where the anchor call has zCmp off: the ground lay farther
+        // than before (a camera rising or looking down), it failed, and old frames showed through.
+        if (anchor.rs64TerrainClearDepth) {
+            worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
+        }
 
         worker->commandList->setViewports(framebuffer.viewport);
         worker->commandList->setScissors(anchor.triangles.scissor);
