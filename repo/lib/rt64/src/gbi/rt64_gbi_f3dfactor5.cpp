@@ -2992,22 +2992,25 @@ namespace RT64 {
             if (s_f5prof) s_tprof.cellNs += f5_now_ns() - tc0;
 
             const uint64_t th0 = s_f5prof ? f5_now_ns() : 0;
+            // Run 159: only a lit record changes the map colours. Unlit records are left out of the harvest: their colours equal the map's, so the
+            // harvest entry was the same colours written back and equal sums added to both light totals (ratio unchanged).
             if (recCell == F5RecordOk)
             {
                 float C[25][4];
 
-                f5_static_record_colors(state, rec, &s_terrain_map->colors[cell * 75], flat, C);
+                if (f5_static_record_colors(state, rec, &s_terrain_map->colors[cell * 75], flat, C))
+                {
+                    rs64lights::TerrainCellColors& hc = pass.harvest.emplace_back();
+                    hc.cell = uint32_t(cell);
 
-                rs64lights::TerrainCellColors& hc = pass.harvest.emplace_back();
-                hc.cell = uint32_t(cell);
+                    const uint8_t* lit = &s_terrain_map->colors[cell * 75];
 
-                const uint8_t* lit = &s_terrain_map->colors[cell * 75];
-
-                for (int k = 0; k < 25; ++k) {
-                    for (int ch = 0; ch < 3; ++ch) {
-                        hc.rgb[k * 3 + ch] = uint8_t(C[k][ch] + 0.5f);
-                        pass.drawnLight += C[k][ch];
-                        pass.mapLight += lit[k * 3 + ch];
+                    for (int k = 0; k < 25; ++k) {
+                        for (int ch = 0; ch < 3; ++ch) {
+                            hc.rgb[k * 3 + ch] = uint8_t(C[k][ch] + 0.5f);
+                            pass.drawnLight += C[k][ch];
+                            pass.mapLight += lit[k * 3 + ch];
+                        }
                     }
                 }
             }

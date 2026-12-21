@@ -3,6 +3,7 @@
 // The game's HMP terrain map, rebuilt as one mesh for the whole-map terrain pass and the traced terrain casters.
 
 #include "rt64_rs64_math.h"
+#include "xxHash/xxh3.h"
 
 namespace rs64lights {
     // HMP terrain (descriptor 0x80136DC0): W*H cells, each a 512-unit tile of 5x5 s8 heights (y = h << 4, base 0).
@@ -575,11 +576,12 @@ namespace rs64lights {
     }
 
     // Identity of the HMP map: tile-index array, tile table bytes (heights may land after the index array during a load), table address, size.
+    // Run 159: XXH3 (about 5-10x faster per byte than the byte loop FNV on the Switch core) over the same tiles, table and header.
     inline uint64_t terrainMapKey(const uint16_t* tiles, size_t cells, const uint8_t* table, size_t tableBytes, uint32_t tab, uint32_t w, uint32_t h) {
         const uint32_t key[3] = { tab, w, h };
-        uint64_t k = fnv1a64(reinterpret_cast<const uint8_t*>(tiles), cells * sizeof(uint16_t));
-        k = fnv1a64(table, tableBytes, k);
-        return fnv1a64(reinterpret_cast<const uint8_t*>(key), sizeof(key), k);
+        uint64_t k = XXH3_64bits(tiles, cells * sizeof(uint16_t));
+        k = XXH3_64bits_withSeed(table, tableBytes, k);
+        return XXH3_64bits_withSeed(key, sizeof(key), k);
     }
 
     // Where the game's terrain map is (tile-index array, tile table, packed size) and the level it is for.
