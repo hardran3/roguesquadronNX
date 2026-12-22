@@ -161,7 +161,9 @@ extern "C" void rs64_mission_camera_skip_frame(uint16_t held_buttons)
         s_mission_camera_seconds = 0.0f;
         rs64::host::set_flag("mission_camera", 1);
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[cutscene] mission camera sequence started (recording frame %u)\n", rs64_ls_mission_frame());
+#endif
     }
 
     s_mission_camera_seconds += rs64_rate_scale() / 30.0f;
@@ -174,7 +176,9 @@ extern "C" void rs64_mission_camera_skip_frame(uint16_t held_buttons)
         s_mission_camera_skipping = true;
         rs64_state_count_cutscene_skip();
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[cutscene] mission camera sequence skipped (recording frame %u)\n", rs64_ls_mission_frame());
+#endif
     }
 }
 

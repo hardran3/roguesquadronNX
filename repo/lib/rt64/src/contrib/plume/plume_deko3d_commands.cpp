@@ -2571,6 +2571,7 @@ namespace plume {
 
     }  // namespace plume
     extern "C" void RexSwitchPerfPresentQuiesce(NWindow *nw);  // sdk/src/ui/switch_perf.cpp (port 145)
+    extern "C" void CvnxSaltyNxPresent(uint32_t width, uint32_t height);  // port/switch/switch_saltynx.cpp
     namespace plume {
 
     void Deko3DSwapChain::destroy() {
@@ -2704,7 +2705,11 @@ namespace plume {
             return false;
         dkQueuePresentImage(device->queue, swapchain, int(textureIndex));
         checkQueue(device, "after presenting a swapchain image");
-        return !dkQueueIsInErrorState(device->queue);
+        const bool presented = !dkQueueIsInErrorState(device->queue);
+        if (presented) {
+            CvnxSaltyNxPresent(width, height);  // NX-FPS shared block: once per presented frame
+        }
+        return presented;
     }
 
     void Deko3DSwapChain::wait() {}
@@ -2716,6 +2721,11 @@ namespace plume {
 // again in parts first; what fails here failed that too.
 extern "C" void RexSwitchGpuKickoffFailed(NvGpuChannel *channel, uint32_t rc) {
     plume::reportChannel(channel, "a kickoff failed", rc);
+}
+
+// port/switch/switch_saltynx.cpp: asks the plume swapchain for a size (0 x 0 lets the window decide).
+extern "C" void CvnxSetSwapChainSize(uint32_t width, uint32_t height) {
+    plume::Deko3DSetSwapChainSize(width, height);
 }
 
 // The link wrap (port/switch/CMakeLists.txt --wrap=nvGpuChannelKickoff): a failed kickoff reports the fault at once,

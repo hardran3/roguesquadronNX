@@ -3,8 +3,8 @@
 // Every write to game RAM marks its 4 KB page. The snapshot code moves the map into
 // each graphics task (copy + clear): RT64's framebuffer RAM check uses it to hash only
 // the framebuffers that were written, and the snapshot copies only the written pages
-// into the triple-buffered parse copy. ROGUESQ_RDRAM_DIRTY=1 turns it on (default off
-// until verified on hardware).
+// into the triple-buffered parse copy. It is on by default; ROGUESQ_RDRAM_DIRTY=0 turns it off
+// for a test run.
 //
 // The game thread marks pages from the recompiled store macros (MEM_*_STORE in
 // recomp.h) with a plain byte store; only the snapshot (same thread) clears the map.

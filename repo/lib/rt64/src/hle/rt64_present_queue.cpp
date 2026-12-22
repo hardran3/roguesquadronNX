@@ -6,6 +6,7 @@
 #include "common/rt64_rs64_env.h"
 #ifdef __SWITCH__
 #include "common/rt64_wait_prof.h"
+extern "C" void CvnxSaltyNxRendered(uint32_t width, uint32_t height);  // port/switch/switch_saltynx.cpp
 #endif
 #include "rt64_rs64_config.h"
 #include "shared/rt64_rs64_hdr.h"
@@ -652,21 +653,16 @@ namespace RT64 {
             }
             s.swapBuffer->unmap();
             s.swapQueued = false;
+#if !defined(__SWITCH__)
             if (!s.requested) {
-#ifdef __SWITCH__
-                std::error_code swapEc;
-                std::filesystem::create_directories("sdmc:/switch/rs64recomp/screenshots", swapEc);
-                char swapPath[160];
-                std::snprintf(swapPath, sizeof(swapPath), "sdmc:/switch/rs64recomp/screenshots/shot_%03d_swap.png", s.taken);
-#else
                 std::error_code swapEc;
                 std::filesystem::create_directories("screenshots", swapEc);
                 char swapPath[160];
                 std::snprintf(swapPath, sizeof(swapPath), "screenshots/shot_%03d_swap.png", s.taken);
-#endif
                 stbi_write_png(swapPath, int(s.swapWidth), int(s.swapHeight), 4, swapRgba.data(), int(s.swapWidth) * 4);
                 std::fprintf(stderr, "[screenshot] %s (%ux%u)\n", swapPath, s.swapWidth, s.swapHeight);
             }
+#endif
         }
 
         if (s.requested) {
@@ -697,20 +693,15 @@ namespace RT64 {
             return;
         }
 
-#ifdef __SWITCH__
-        std::error_code ec;
-        std::filesystem::create_directories("sdmc:/switch/rs64recomp/screenshots", ec);
-        char path[160];
-        std::snprintf(path, sizeof(path), "sdmc:/switch/rs64recomp/screenshots/shot_%03d.png", s.taken);
-#else
+#if !defined(__SWITCH__)
         std::error_code ec;
         std::filesystem::create_directories("screenshots", ec);
         char path[64];
         std::snprintf(path, sizeof(path), "screenshots/shot_%03d.png", s.taken);
-#endif
         stbi_write_png(path, int(ow), int(oh), 4, rgba.data(), int(ow) * 4);
         s.taken++;
         std::fprintf(stderr, "[screenshot] %s (%ux%u)\n", path, ow, oh);
+#endif
     }
 
     // PresentQueue
@@ -1340,6 +1331,9 @@ namespace RT64 {
                         renderParams.textureWidth = colorTarget->width;
                         renderParams.textureHeight = colorTarget->height;
                     }
+#ifdef __SWITCH__
+                    CvnxSaltyNxRendered(colorTarget->width, colorTarget->height);
+#endif
                 }
                 
                 // HDR output or an HDR debug view: the SDR picture and ImGui go to layers the encode pass reads; otherwise straight to the swap chain.

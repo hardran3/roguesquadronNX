@@ -465,7 +465,7 @@ a/ultramodern/src/events.cpp b/ultramodern/src/events.cpp
 +            for (; i < n; i++) dst[i] = src[i];
 +        };
 +        static const bool snapDirtyOn = [](){ const char* e = std::getenv("ROGUESQ_SNAP_DIRTY"); return !(e && *e && *e == '0'); }();
-+        static const int verifyInterval = [](){ const char* e = std::getenv("ROGUESQ_DIRTY_VERIFY"); return (e && *e) ? std::atoi(e) : 16; }();
++        static const int verifyInterval = [](){ const char* e = std::getenv("ROGUESQ_DIRTY_VERIFY"); return (e && *e) ? std::atoi(e) : 0; }();
 +        if (rs64_rdram_dirty_active()) {
 +            uint64_t snapDirty[RS64_RDRAM_DIRTY_WORDS];
 +            rs64_rdram_dirty_take(snapDirty);
@@ -969,3 +969,38 @@ diff --git a/ultramodern/src/timer.cpp b/ultramodern/src/timer.cpp
  
  double ultramodern::get_speed() {
      std::lock_guard<std::mutex> lock(game_clock_mutex);
+diff --git a/librecomp/src/overlays.cpp b/librecomp/src/overlays.cpp
+--- a/librecomp/src/overlays.cpp
++++ b/librecomp/src/overlays.cpp
+@@ -252,9 +252,11 @@
+ }
+ 
+ extern "C" void load_overlays(uint32_t rom, int32_t ram_addr, uint32_t size) {
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[overlay] load_overlays(rom=0x%08X, ram=0x%08X, size=0x%X)\n",
+         rom, (uint32_t)ram_addr, size);
+     fflush(stderr);
++#endif
+     // Search for the first section that's included in the loaded rom range
+     // Sections were sorted by `init_overlays` so we can use the bounds functions
+     auto lower = std::lower_bound(&sections_info.code_sections[0], &sections_info.code_sections[sections_info.num_code_sections], rom,
+@@ -274,15 +276,19 @@
+     // instead so inverted bounds become a no-op.
+     int matched = 0;
+     for (auto it = lower; it < upper; ++it) {
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[overlay]   matched section index=%u rom_addr=0x%08X size=0x%X\n",
+             (unsigned)it->index, it->rom_addr, it->size);
+         fflush(stderr);
++#endif
+         load_overlay(std::distance(&sections_info.code_sections[0], it), it->rom_addr - rom + ram_addr);
+         matched++;
+     }
+     if (matched == 0) {
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[overlay]   no section matched (rom=0x%08X size=0x%X)\n", rom, size);
+         fflush(stderr);
++#endif
+     }
+ }
+ 

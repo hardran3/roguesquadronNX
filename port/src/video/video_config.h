@@ -61,9 +61,10 @@ int frame_limit();
 void step_frame_limit();
 // Keeps a loaded Switch config at 30 or 60, with frame interpolation off and no DISPLAY target.
 void clamp_switch_frame_limit(RT64::UserConfiguration& uc);
-// Switch RESOLUTION: N64 (native 1X) or 720p (720 lines of the game's 448-line high-res screen).
-constexpr double kSwitch720pMultiplier = 720.0 / 448.0;
-// Maps a saved Switch resolution to N64 or 720p (AUTO and old 1X-4X values included).
+// Switch RESOLUTION: 1X (native N64), 1.5X, 1.75X, 2X, 2.25X of the game's 448-line high-res screen.
+constexpr int kSwitchResolutionCount = 5;
+constexpr double kSwitchResolutionMultipliers[kSwitchResolutionCount] = { 1.0, 1.5, 1.75, 2.0, 2.25 };
+// Maps a saved Switch resolution to one of the Switch choices (old 720p becomes 1.5X, AUTO becomes 1X).
 void normalize_switch_resolution(RT64::UserConfiguration& uc);
 #endif
 
@@ -189,7 +190,7 @@ bool frame_interpolation_on();
 // A setting read only at launch (renderer backend, VR mode) differs from the one running now.
 bool restart_required();
 
-// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X on PC; N64, 720p on Switch. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
+// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X on PC; 1X (N64), 1.5X, 1.75X, 2X, 2.25X on Switch. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
 int aa_preset(const RT64::UserConfiguration& uc);
 void apply_aa_preset(RT64::UserConfiguration& uc, int preset);
 int resolution_choice(const RT64::UserConfiguration& uc);

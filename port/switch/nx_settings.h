@@ -1,4 +1,4 @@
-// Options of the in-game "NX Options" menu (nx_menu.cpp), saved to sdmc:/switch/rs64recomp/nx_options.txt.
+// Options of the in-game "NX Options" menu (nx_menu.cpp), saved to sdmc:/switch/rs64recomp/config/nx_options.txt.
 // Most apply immediately; the display ones are read once at startup.
 #pragma once
 

@@ -15,6 +15,11 @@ set(ROOT ${CMAKE_CURRENT_SOURCE_DIR}/..)
 option(RS64_LTO "Enable LTO for the hot game, renderer and plume targets" OFF)
 option(RS64_HEAVY_DIAG "Heavy diagnostic build: detailed profiling switches and RAM-buffered app logs until 120 s" OFF)
 option(RS64_NO_RAM_LOG "Write app logs to the SD card at once (use for crash runs, not for performance runs)" OFF)
+option(RS64_RELEASE "Release build: quiet log, no frame profile, no heartbeat log lines (use with PGO + LTO)" OFF)
+if(RS64_RELEASE AND RS64_HEAVY_DIAG)
+    message(FATAL_ERROR "RS64_RELEASE and RS64_HEAVY_DIAG cannot be used together")
+endif()
+set(RS64_GIT_COMMIT "unknown" CACHE STRING "Git commit shown in the startup log")
 set(RS64_PGO "" CACHE STRING "PGO mode: empty, generate or use")
 set_property(CACHE RS64_PGO PROPERTY STRINGS "" generate use)
 set(RS64_PGO_DIR "${ROOT}/pgo" CACHE PATH "Directory for PGO profile data")
@@ -176,6 +181,7 @@ add_executable(rs64recomp
     window_switch.c
     jit_switch.c
     perf_switch.cpp
+    switch_saltynx.cpp
 )
 target_include_directories(rs64recomp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -201,6 +207,17 @@ if(RS64_HEAVY_DIAG)
         target_compile_definitions(rs64recomp PRIVATE RS64_RAM_LOG=1)
         target_link_options(rs64recomp PRIVATE -Wl,--wrap=_write_r)
     endif()
+endif()
+target_compile_definitions(rs64recomp PRIVATE RS64_GIT_COMMIT="${RS64_GIT_COMMIT}" RS64_PGO_MODE="${RS64_PGO}")
+if(RS64_LTO)
+    target_compile_definitions(rs64recomp PRIVATE RS64_LTO_ENABLED=1)
+endif()
+if(RS64_RELEASE)
+    foreach(_rs64_release_target rs64recomp rt64 plume librecomp ultramodern RecompiledFuncs PatchesLib)
+        if(TARGET ${_rs64_release_target})
+            target_compile_definitions(${_rs64_release_target} PRIVATE RS64_RELEASE=1)
+        endif()
+    endforeach()
 endif()
 
 # LTO/PGO: the same targets are instrumented and optimized so the profile and the optimized

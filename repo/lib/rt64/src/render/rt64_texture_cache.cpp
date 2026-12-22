@@ -589,10 +589,12 @@ namespace RT64 {
         static const bool forced = rs64env::on("ROGUESQ_UNPACK_BC_TEXTURES");
         const bool unpack = forced || !device->getCapabilities().textureCompressionBC;
 
+#ifndef RS64_RELEASE
         static std::once_flag logged;
         if (unpack) {
             std::call_once(logged, []() { fprintf(stderr, "[RT64] unpacking BC compressed replacement textures on the CPU\n"); });
         }
+#endif
 
         return unpack;
     }

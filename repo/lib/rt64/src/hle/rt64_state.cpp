@@ -863,7 +863,7 @@ namespace RT64 {
     void State::checkRDRAM() {
 #ifdef __SWITCH__
         // Accumulate the dirty pages of every task until a full sync actually runs the check.
-        static const bool s_dirtyOn = rs64env::on("ROGUESQ_RDRAM_DIRTY", false);
+        static const bool s_dirtyOn = rs64env::on("ROGUESQ_RDRAM_DIRTY", true);
         if (s_dirtyOn && (g_rs64_parse_dirty != nullptr) && (g_rs64_parse_dirty_seq != rs64DirtySeq)) {
             rs64DirtySeq = g_rs64_parse_dirty_seq;
             for (int i = 0; i < 32; ++i) {
@@ -920,7 +920,11 @@ namespace RT64 {
                 rs64TotalHashed += rs64Hashed;
                 rs64TotalSkipped += rs64Skipped;
                 rs64TotalMismatch += rs64Mismatch;
-                if ((rs64Mismatch != 0) || ((rs64DirtyChecks % 256) == 0)) {
+                if ((rs64Mismatch != 0)
+#ifndef RS64_RELEASE
+                    || ((rs64DirtyChecks % 256) == 0)
+#endif
+                ) {
                     std::fprintf(stderr, "[dirtychk] checks=%u hashed=%zu skipped=%zu mismatch=%zu verify=%d changed=%zu\n",
                         rs64DirtyChecks, rs64TotalHashed, rs64TotalSkipped, rs64TotalMismatch, (int)rs64Verify, differentFbs.size());
                 }

@@ -560,12 +560,14 @@ RspUcodeFunc* get_rsp_microcode(const OSTask* task) {
         {
             ++s_logged;
 
+#ifndef RS64_RELEASE
             fprintf(stderr, "[audio-ucode] ucode=0x%08X size=0x%X  ucode_data=0x%08X data_size=0x%X  boot=0x%08X boot_size=0x%X  data_ptr=0x%08X data_size=0x%X\n",
                 (uint32_t)task->t.ucode, (uint32_t)task->t.ucode_size,
                 (uint32_t)task->t.ucode_data, (uint32_t)task->t.ucode_data_size,
                 (uint32_t)task->t.ucode_boot, (uint32_t)task->t.ucode_boot_size,
                 (uint32_t)task->t.data_ptr, (uint32_t)task->t.data_size);
             fflush(stderr);
+#endif
         }
 
         g_audio_ucode_data_addr = (uint32_t)task->t.ucode_data;

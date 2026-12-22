@@ -2,7 +2,7 @@
 """Fetch Switch app logs and print quick frame-time summaries.
 
 The game writes one [frameprof] line per second plus [frameprof HITCH] lines to
-rs64recomp.err.log. This script reads an existing run directory, or fetches the
+logs/rs64recomp.err.log. This script reads an existing run directory, or fetches the
 current app logs over FTP into the next logs/switch-runNN directory and reads it.
 
 Usage:
@@ -504,10 +504,20 @@ def fetch_logs(host: str, port: int, remote_dir: str, clean_remote: bool,
     try:
         ftp.connect(host, port, timeout=15)
         ftp.login()
-        names = list_remote_files(ftp, remote_dir)
+        logs_dir = posixpath.join(remote_dir, "logs")
+        config_dir = posixpath.join(remote_dir, "config")
+        try:
+            names = list_remote_files(ftp, logs_dir)
+        except Exception:
+            names = []
+        using_logs_dir = bool(names)
+        if not using_logs_dir:
+            # Older builds kept the logs in the root folder.
+            logs_dir = remote_dir
+            names = list_remote_files(ftp, logs_dir)
         remote_logs = sorted(n for n in names if n.startswith("rs64recomp") and n.endswith(".log"))
         if not remote_logs:
-            print(f"No rs64recomp app logs found in {remote_dir} on {host}:{port}.")
+            print(f"No rs64recomp app logs found in {logs_dir} on {host}:{port}.")
             return None
 
         run_dir = dest if dest is not None else next_run_dir()
@@ -515,7 +525,7 @@ def fetch_logs(host: str, port: int, remote_dir: str, clean_remote: bool,
         fetched_logs: list[str] = []
         fetched_other: list[str] = []
         for name in remote_logs:
-            remote = posixpath.join(remote_dir, name)
+            remote = posixpath.join(logs_dir, name)
             dest_dir = run_dir / "prev" if ".prev." in name else run_dir
             raw_path = dest_dir / name
             save_file(ftp, remote, raw_path)
@@ -524,19 +534,25 @@ def fetch_logs(host: str, port: int, remote_dir: str, clean_remote: bool,
             fetched_logs.append(name)
             print(f"saved {remote} -> {raw_path.relative_to(ROOT)} (+ .txt)")
 
-        for name in ("roguesq_video.json", "missing_shader_combos.txt"):
-            if name in names:
-                remote = posixpath.join(remote_dir, name)
+        extra = [("roguesq_video.json", config_dir if using_logs_dir else remote_dir),
+                 ("missing_shader_combos.txt", logs_dir)]
+        for name, folder in extra:
+            try:
+                folder_names = list_remote_files(ftp, folder)
+            except Exception:
+                folder_names = []
+            if name in folder_names:
+                remote = posixpath.join(folder, name)
                 local = run_dir / name
                 save_file(ftp, remote, local)
                 fetched_other.append(name)
                 print(f"saved {remote} -> {local.relative_to(ROOT)}")
 
         if clean_remote:
-            ftp.cwd(remote_dir)
+            ftp.cwd(logs_dir)
             for name in fetched_logs:
                 ftp.delete(name)
-            print(f"deleted {len(fetched_logs)} app log(s) from {remote_dir}; other files left untouched.")
+            print(f"deleted {len(fetched_logs)} app log(s) from {logs_dir}; other files left untouched.")
         try:
             print(f"run dir: {run_dir.relative_to(ROOT)}")
         except ValueError:

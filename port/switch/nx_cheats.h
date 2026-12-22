@@ -1,4 +1,4 @@
-// GameShark cheats of the NX Options menu, read from sdmc:/switch/rs64recomp/cheats.cht (libretro's format, e.g.
+// GameShark cheats of the NX Options menu, read from sdmc:/switch/rs64recomp/config/cheats.cht (libretro's format, e.g.
 // libretro-database's "Donkey Kong 64 (U).cht"). Only codes that write data work: the game runs as recompiled
 // code, so a code that patches MIPS instructions changes nothing.
 #pragma once

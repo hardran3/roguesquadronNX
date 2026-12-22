@@ -466,7 +466,9 @@ namespace RT64 {
             if ((++s_n % 120) == 1) {
                 std::fprintf(stderr, "[rt-shadows] casters: ranges=%zu indices=%zu cutouts=%zu cutoutTris=%zu vertices=%u filled=%d sun=(%.3f,%.3f,%.3f)\n", rs64Shadow.ranges.size(), rs64Shadow.indices.size(), rs64Shadow.cutoutTable.size(), rs64Shadow.cutoutIndices.size() / 3, rs64Shadow.vertexCount, (int)shadowsFilled,
                     sun.dir[0], sun.dir[1], sun.dir[2]);
+#ifndef RS64_RELEASE
                 std::fprintf(stderr, "[rt-terrain] origin: noCast=%zu samples=%zu votes=%u ti=%u transforms=%zu mixed=%d origin=(%d,%d) active=%d lightsShadowed=%d\n", p.curWorkload->rs64NoCast.size(), tf.samples.size(), terrainVotes, tf.transformIndex, tf.transforms.size(), (int)tf.mixed, terrainOx, terrainOz, (int)rs64Shadow.terrainActive, (int)framebuffer.rs64.lightsShadowed);
+#endif
             }
         }
     }
@@ -2125,6 +2127,7 @@ namespace RT64 {
         g.set->setBuffer(g.set->gCellLayers, g.cellLayers.get(), g.cellLayersBytes, RenderBufferStructuredView(sizeof(uint32_t)));
         g.set->setBuffer(g.set->gTexels, g.texels.get(), g.texelsBytes, RenderBufferStructuredView(sizeof(uint32_t)));
         g.version = m.version;
+#ifndef RS64_RELEASE
         std::fprintf(stderr, "[static-terrain] gpu buffers: staging=0x%llx heights=0x%llx colors=0x%llx cellLayers=0x%llx texels=0x%llx\n",
             (unsigned long long)g.staging->getDeviceAddress(), (unsigned long long)g.heights->getDeviceAddress(),
             (unsigned long long)g.colors->getDeviceAddress(), (unsigned long long)g.cellLayers->getDeviceAddress(),
@@ -2134,6 +2137,7 @@ namespace RT64 {
             m.level, (unsigned long long)m.version, g.layers, g.anims.size(), waterCells, shoreCells);
         std::fprintf(stderr, "[static-terrain] buffers: heights=%llu colors=%llu cellLayers=%llu texels=%llu chunksCapacity=%u chunksWorstCase=%u\n",
             (unsigned long long)g.heightsBytes, (unsigned long long)g.colorsBytes, (unsigned long long)g.cellLayersBytes, (unsigned long long)g.texelsBytes, g.chunksCapacity, chunksX * chunksZ * 2 + ((m.width + 2 * rs64lights::TerrainWaterMargin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells) * ((m.height + 2 * rs64lights::TerrainWaterMargin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells));
+#endif
     }
 
     // Per frame: the map's lighting inputs and this frame's water surface (wave tiles, water level), as float4s for RS64TerrainVS gFrame.
@@ -2396,11 +2400,13 @@ namespace RT64 {
                 land += g.lodCount[l];
             }
 
+#ifndef RS64_RELEASE
             if (!rs64TerrainMap || (g.version != (rs64TerrainMap ? rs64TerrainMap->version : 0)) || (g.set == nullptr) || (g.chunks == nullptr) || anchor.triangles.scissor.isEmpty() || (land == 0)) {
                 std::fprintf(stderr, "[static-terrain] no land drawn: map=%d version gpu=%llu map=%llu set=%d chunks=%d scissorEmpty=%d landChunks=%u origin=%d,%d offset=%.0f,%.0f\n",
                     (int)(rs64TerrainMap != nullptr), (unsigned long long)g.version, (unsigned long long)(rs64TerrainMap ? rs64TerrainMap->version : 0), (int)(g.set != nullptr),
                     (int)(g.chunks != nullptr), (int)anchor.triangles.scissor.isEmpty(), land, rs64TerrainCB.originX, rs64TerrainCB.originZ, rs64TerrainCB.offsetX, rs64TerrainCB.offsetZ);
             }
+#endif
         }
 
         if (!rs64TerrainMap || (g.version != rs64TerrainMap->version) || (g.set == nullptr) || (g.chunks == nullptr) || anchor.triangles.scissor.isEmpty()) {
@@ -2637,7 +2643,9 @@ namespace RT64 {
             RenderBufferBarrier(s.terrainColorGpu.get(), RenderBufferAccess::READ) };
         worker->commandList->barriers(RenderBarrierStage::GRAPHICS, copyOut, uint32_t(std::size(copyOut)));
         if (rs64lights::config().log) {
+#ifndef RS64_RELEASE
             std::fprintf(stderr, "[rt-terrain] blas: map=%ux%u version=%llu tris=%zu bytes=%llu\n", s.terrainMap->width, s.terrainMap->height, (unsigned long long)s.terrainMap->version, idx.size() / 3, (unsigned long long)info.accelerationStructureSize);
+#endif
         }
     }
 

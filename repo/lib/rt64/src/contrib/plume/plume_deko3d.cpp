@@ -38,6 +38,19 @@ namespace plume {
         va_start(ap, fmt);
         vsnprintf(line, sizeof(line), fmt, ap);
         va_end(ap);
+#ifdef RS64_RELEASE
+        // Release: keep failures, GPU faults and their details; startup sizes are in the startup block.
+        static bool s_fault = false;
+        if (std::strstr(line, "GPU FAULT") != nullptr) s_fault = true;
+        const bool keep = s_fault || std::strstr(line, "deko3d says") != nullptr ||
+                          std::strstr(line, "failed") != nullptr || std::strstr(line, "no memory") != nullptr ||
+                          std::strstr(line, "not the expected") != nullptr || std::strstr(line, "not signalled") != nullptr ||
+                          std::strstr(line, " refused") != nullptr || std::strstr(line, "clamped") != nullptr ||
+                          std::strstr(line, "too large") != nullptr || std::strstr(line, "no deko3d format") != nullptr ||
+                          std::strstr(line, "no room") != nullptr || std::strstr(line, "window:") != nullptr ||
+                          std::strstr(line, "swapchain:") != nullptr;
+        if (!keep) return;
+#endif
         if (g_logCallback)
             g_logCallback(line);
         else

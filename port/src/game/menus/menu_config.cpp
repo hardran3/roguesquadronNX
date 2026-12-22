@@ -1029,13 +1029,10 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
 #ifdef __SWITCH__
         { "switch_resolution", { [] {
                                       const int v = rs64::video::display_value(rs64::video::Display::Resolution);
-                                      return (v >= 0 && v < 2) ? v : -1;
+                                      return (v >= 0 && v < rs64::video::kSwitchResolutionCount) ? v : -1;
                                   },
                                   [] { rs64::video::step_display(rs64::video::Display::Resolution); },
-                                  [](int i) {
-                                      static const char* const kText[2] = { "N64", "720p" };
-                                      return (i >= 0 && i < 2) ? std::string(kText[i]) : std::string("CUSTOM");
-                                  } } },
+                                  [](int i) { return rs64::video::display_label(rs64::video::Display::Resolution, i); } } },
         { "frame_limit", { [] { return rs64::video::frame_limit() == 30 ? 0 : 1; },
                            [] { rs64::video::step_frame_limit(); },
                            [](int i) { return std::string(i == 0 ? "30 FPS" : "60 FPS"); } } },
@@ -3574,7 +3571,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
     ctx->r22 = 1;
     s_page_parent_of[page_id(s_pilot_page)] = MENU_MAIN;
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[menu] pilot chosen: opening page %s\n", s_pilot_page.c_str());
+#endif
 }
 
 // A page with a shared row: the cursor moves by line (wrapping) and left/right within a line; the native list order would step through a row's entries one by one.
@@ -3759,7 +3758,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
     wr_b(rdram, sp + 0x9F, 1);
     wr_w(rdram, sp + 0x118, rd_w(rdram, 0x000A6760u));
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[menu] page %s done: on to mission select\n", s_pilot_page.c_str());
+#endif
     s_shown_page = 0xFF;
     s_pilot_page.clear();
     s_pilot_exit.clear();

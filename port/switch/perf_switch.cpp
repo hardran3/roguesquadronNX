@@ -15,6 +15,7 @@
 
 #include "librecomp/helpers.hpp"
 #include "nx_settings.h"
+#include "switch_saltynx.h"
 
 namespace {
     enum class Profile { ConsoleDefault, DockedGpu, HorizonOcDocked, CpuBoost };
@@ -71,7 +72,10 @@ namespace {
     }
 
     bool open_hoc(Service* service) {
-        return has_service(HOC_SERVICE) && R_SUCCEEDED(smGetService(service, HOC_SERVICE));
+        cvnx_sm_lock();
+        const bool ok = has_service(HOC_SERVICE) && R_SUCCEEDED(smGetService(service, HOC_SERVICE));
+        cvnx_sm_unlock();
+        return ok;
     }
 
     Result hoc_override(Service* service, u32 module, u32 hz) {
@@ -199,7 +203,8 @@ void cvnx_perf_start() {
 
 void cvnx_perf_update() {
     const Profile wanted = focused ? static_cast<Profile>(nx::get(nx::Setting::ClockProfile)) : Profile::ConsoleDefault;
-    const bool handheld = appletGetOperationMode() == AppletOperationMode_Handheld;
+    const bool real_docked = appletGetOperationMode() == AppletOperationMode_Console;
+    const bool handheld = !switch_saltynx::IsDocked(real_docked);
     if (wanted == applied && handheld == applied_in_handheld) {
         send_pending_cpu();
         return;

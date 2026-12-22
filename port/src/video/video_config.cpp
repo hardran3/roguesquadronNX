@@ -321,7 +321,7 @@ int count_of(const UC& uc, Display d)
 
     switch (d) {
 #ifdef __SWITCH__
-        case Display::Resolution:    return 2;
+        case Display::Resolution:    return kSwitchResolutionCount;
 #else
         case Display::Resolution:    return 5;
 #endif
@@ -716,9 +716,13 @@ int resolution_choice(const UC& uc)
 {
 
 #ifdef __SWITCH__
-    // N64 = native 1X; 720p = 720 / 448 lines. Switch shows no PC choices.
+    // 1X (N64) = native; the other choices are Manual multipliers. Switch shows no PC choices.
     if (uc.resolution == UC::Resolution::Original) return 0;
-    if (uc.resolution == UC::Resolution::Manual && std::fabs(uc.resolutionMultiplier - kSwitch720pMultiplier) < 0.001) return 1;
+    if (uc.resolution == UC::Resolution::Manual) {
+        for (int i = 1; i < kSwitchResolutionCount; ++i) {
+            if (std::fabs(uc.resolutionMultiplier - kSwitchResolutionMultipliers[i]) < 0.001) return i;
+        }
+    }
 
     return -1;
 #else
@@ -737,9 +741,10 @@ void apply_resolution_choice(UC& uc, int choice)
 #ifdef __SWITCH__
     if (choice <= 0) {
         uc.resolution = UC::Resolution::Original;
+        uc.resolutionMultiplier = 1.0;
     } else {
         uc.resolution = UC::Resolution::Manual;
-        uc.resolutionMultiplier = kSwitch720pMultiplier;
+        uc.resolutionMultiplier = kSwitchResolutionMultipliers[std::min(choice, kSwitchResolutionCount - 1)];
     }
 #else
     if (choice <= 0) {
@@ -800,7 +805,11 @@ std::string display_label(Display d, int choice)
 
     switch (d) {
 #ifdef __SWITCH__
-        case Display::Resolution:    return choice == 1 ? "720p" : "N64";
+        case Display::Resolution: {
+            static const char* const kSwitchResolutionNames[kSwitchResolutionCount] = {
+                "1X (N64)", "1.5X", "1.75X", "2X", "2.25X" };
+            return (choice >= 0 && choice < kSwitchResolutionCount) ? kSwitchResolutionNames[choice] : "CUSTOM";
+        }
 #else
         case Display::Resolution:    return kResolutionNames[std::min(choice, 4)];
 #endif
@@ -870,18 +879,48 @@ void clamp_switch_frame_limit(UC& uc)
 void normalize_switch_resolution(UC& uc)
 {
 
-    if (uc.resolution == UC::Resolution::Manual) {
-        // Old 1X becomes N64; old 2X/3X/4X (and other high multipliers) become 720p.
-        if (uc.resolutionMultiplier < 1.3) {
-            uc.resolution = UC::Resolution::Original;
-        } else {
-            uc.resolutionMultiplier = kSwitch720pMultiplier;
-        }
-    } else if (uc.resolution != UC::Resolution::Original) {
-        // AUTO and unknown modes become 720p, the Switch high option.
-        uc.resolution = UC::Resolution::Manual;
-        uc.resolutionMultiplier = kSwitch720pMultiplier;
+    if (uc.resolution == UC::Resolution::Original) {
+        uc.resolutionMultiplier = 1.0;
+        return;
     }
+
+    if (uc.resolution != UC::Resolution::Manual) {
+        // AUTO and unknown modes become 1X (N64), the Switch default.
+        uc.resolution = UC::Resolution::Original;
+        uc.resolutionMultiplier = 1.0;
+        return;
+    }
+
+    const double m = uc.resolutionMultiplier;
+
+    // Old 1X becomes 1X (N64); old 720p (720 / 448) becomes 1.5X.
+    if (m < 1.25) {
+        uc.resolution = UC::Resolution::Original;
+        uc.resolutionMultiplier = 1.0;
+        return;
+    }
+
+    constexpr double kLegacy720pMultiplier = 720.0 / 448.0;
+
+    if (std::fabs(m - kLegacy720pMultiplier) < 0.01) {
+        uc.resolutionMultiplier = kSwitchResolutionMultipliers[1];
+        return;
+    }
+
+    // Any other saved multiplier snaps to the nearest Switch choice (the top choice caps old 3X/4X).
+    int best = 1;
+    double best_diff = std::fabs(m - kSwitchResolutionMultipliers[1]);
+
+    for (int i = 2; i < kSwitchResolutionCount; ++i) {
+        const double diff = std::fabs(m - kSwitchResolutionMultipliers[i]);
+
+        if (diff < best_diff) {
+            best = i;
+            best_diff = diff;
+        }
+    }
+
+    uc.resolutionMultiplier = kSwitchResolutionMultipliers[best];
 }
 #endif
 
@@ -1252,7 +1291,7 @@ void apply_friendly(UC& uc, const json& j)
 #ifdef __SWITCH__
     // Switch offers 30 or 60 frames a second only: saved higher values and "display" become 60.
     clamp_switch_frame_limit(uc);
-    // Switch RESOLUTION offers N64 and 720p only: old 1X-4X values become one of them.
+    // Switch RESOLUTION offers 1X (N64) to 2.25X: saved values become one of the Switch choices.
     normalize_switch_resolution(uc);
 #endif
 }

@@ -365,7 +365,9 @@ namespace RT64 {
         skipUbershader = textureSlots || !rs64env::on("ROGUESQ_UBERSHADER", true);
 #endif
         if (skipUbershader) {
+#ifndef RS64_RELEASE
             fprintf(stderr, "[RT64] ubershader off%s: draws wait for their specialized shaders\n", textureSlots ? " (texture slots)" : "");
+#endif
         }
 
         // Detect if the application should use HDR framebuffers or not.

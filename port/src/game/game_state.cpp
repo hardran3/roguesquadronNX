@@ -134,7 +134,9 @@ void rs64_state_poll(const uint8_t* rdram)
     {
         g_cutscene_skips.fetch_add(1, std::memory_order_relaxed);
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[cutscene] skipped at frame %u of %u\n", s_gate, s_end);
+#endif
     }
 
     if (running && !was_running)
@@ -142,7 +144,9 @@ void rs64_state_poll(const uint8_t* rdram)
         // AT THE MOVIES runs its cutscenes on screen 0x0C (u16 at 0x800CFF50).
         g_cutscene_viewer.store(s_from_showroom && (rd_be(rdram, 0x800CFF50u) >> 16) == 0x0C, std::memory_order_relaxed);
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[cutscene] started at frame %u of %u (level %u %s)\n", gate, endFrame, rs64_state_cutscene_level(), rs64_state_cutscene_kind());
+#endif
     }
 
     s_gate = gate;

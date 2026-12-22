@@ -758,12 +758,14 @@ extern "C" void osDestroyThread_recomp(uint8_t* rdram, recomp_context* ctx) {
             }
         }
 
+#ifndef RS64_RELEASE
         if (recomp::dbg::log_threads() || !qok || !chain_ok)
         {
             fprintf(stderr, "[osDestroyThread] t=0x%08X id=%d pri=%d state=%u queue=0x%08X qok=%d chain_ok=%d hops=%d\n",
                     (uint32_t)t_, (int)t->id, (int)t->priority, (unsigned)t->state, (uint32_t)t->queue, (int)qok, (int)chain_ok, hops);
             fflush(stderr);
         }
+#endif
 
         if (!qok || !chain_ok) t->state = (uint16_t)OSThreadState::STOPPED;
     }

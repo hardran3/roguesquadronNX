@@ -1392,8 +1392,10 @@ namespace RT64 {
             return;
         }
 
+#ifndef RS64_RELEASE
         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
         std::fprintf(stderr, "[RT64] ray tracing shaders built in %.1f s\n", seconds);
+#endif
 
         {
             const std::scoped_lock lock(mutex);

@@ -18,8 +18,9 @@ std::mutex g_range_mutex;
 }
 
 extern "C" void rs64_rdram_dirty_init(void) {
+    // Default on; ROGUESQ_RDRAM_DIRTY=0 turns it off for a test run.
     const char* e = std::getenv("ROGUESQ_RDRAM_DIRTY");
-    const bool on = (e != nullptr) && (*e != '\0') && (*e != '0');
+    const bool on = (e == nullptr) || (*e != '\0' && *e != '0');
     g_rs64_rdram_mark = on ? 1u : 0u;
     std::memset(g_rs64_rdram_dirty_pages, on ? 1 : 0, sizeof(g_rs64_rdram_dirty_pages));
 }

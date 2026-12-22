@@ -54,7 +54,9 @@ extern SDL_Window* g_sdl_window;
 #include "nx_settings.h"
 #include "render/rt64_raster_shader.h"
 #include "common/rt64_wait_prof.h"
+#include "switch_saltynx.h"
 extern "C" void cvnx_thread_cpu_report(char* out, size_t size);
+extern "C" int rs64_switch_try_startup_report(const char* cfg_line);
 #endif
 #include "video/texture_packs.h"
 #include "game/banner.h"
@@ -192,14 +194,17 @@ void rs64_texture_pack_pick(const std::string& name)
     s_texture_pack_pending = name.empty() ? std::filesystem::path() : rs64_texture_packs_dir() / std::filesystem::u8path(name);
 }
 
-// --texture-pack (a pack, or a folder of packs and --texture-pack-index) for this run, else the saved pick from the texture packs folder.
+    // --texture-pack (a pack, or a folder of packs and --texture-pack-index) for this run, else the saved pick from the texture packs folder.
 static std::filesystem::path startup_texture_pack()
 {
 
     std::error_code ec;
 
+#ifndef __SWITCH__
+    // Switch: do not create the texture_packs folder for now (tested later).
     std::filesystem::create_directories(rs64_texture_packs_dir(), ec);
     std::filesystem::remove_all(rs64_texture_packs_dir() / kPackStaging, ec);
+#endif
 
     const char* tp = env_str("ROGUESQ_TEXTURE_PACK");
 
@@ -723,6 +728,33 @@ static void log_mission_frame_times(RT64::Application* app)
     app->presentQueue->takeFrameTimes(s_taken);
     RunStats& stats = run_stats();
 
+#ifdef __SWITCH__
+    // Optional live status: one compact line every 10 s when ROGUESQ_LIVE_STATUS=1.
+    static const bool s_live = env_on("ROGUESQ_LIVE_STATUS", false);
+    static clock::time_point s_live0 = clock::now();
+    static std::vector<float> s_live_ms;
+    if (s_live) {
+        s_live_ms.insert(s_live_ms.end(), s_taken.begin(), s_taken.end());
+        if (clock::now() - s_live0 >= std::chrono::seconds(10)) {
+            if (!s_live_ms.empty()) {
+                double live_total = 0.0;
+                float live_worst = 0.0f;
+                for (float ms : s_live_ms) {
+                    live_total += ms;
+                    if (ms > live_worst) live_worst = ms;
+                }
+                const switch_saltynx::Status sx = switch_saltynx::GetStatus();
+                fprintf(stderr, "[live] level %u (%s): %.1f fps, worst %.1f ms, %ux%u rendered, %ux%u output over %zu frames\n",
+                        rs64_state_level(), rs64_state_current_id(),
+                        live_total > 0.0 ? s_live_ms.size() * 1000.0 / live_total : 0.0, live_worst,
+                        sx.render_width, sx.render_height, sx.output_width, sx.output_height, s_live_ms.size());
+            }
+            s_live_ms.clear();
+            s_live0 = clock::now();
+        }
+    }
+#endif
+
     if (in_mission) {
         s_ms.insert(s_ms.end(), s_taken.begin(), s_taken.end());
     }
@@ -751,7 +783,9 @@ static void log_mission_frame_times(RT64::Application* app)
     const float worst = *std::max_element(s_ms.begin(), s_ms.end());
 
     if (in_mission) {
+#ifndef RS64_RELEASE
         fprintf(stderr, "[perf] level %u: %.1f fps, p99 %.1f ms, worst %.1f ms over %zu frames\n", level, frames * 1000.0 / total, p99, worst, frames);
+#endif
     }
 
     std::lock_guard<std::mutex> lk(stats.mtx);
@@ -1349,8 +1383,8 @@ public:
         // Switch baseline for the settings the GUI owns; saved values in roguesq_video.json override them.
         app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
         app->userConfig.aspectRatio = UC::AspectRatio::Expand;
-        app->userConfig.resolution = UC::Resolution::Manual;
-        app->userConfig.resolutionMultiplier = rs64::video::kSwitch720pMultiplier;
+        app->userConfig.resolution = UC::Resolution::Original;
+        app->userConfig.resolutionMultiplier = 1.0;
         app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
         app->userConfig.filtering = UC::Filtering::Linear;
         app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
@@ -1366,21 +1400,23 @@ public:
 
         // roguesq_video.json in the working directory overrides the baseline above (a default is written on first run); the ROGUESQ_* env vars below override the file.
 #ifdef __SWITCH__
-        std::string cfgPath = "sdmc:/switch/rs64recomp/roguesq_video.json";
+        std::string cfgPath = "sdmc:/switch/rs64recomp/config/roguesq_video.json";
 #else
         std::string cfgPath = rs64::video::config_path();
 #endif
         video_cfg_path_ = cfgPath;                           // enables F1-menu save-back
         rs64::video::LoadResult lr = rs64::video::load(app->userConfig, cfgPath);
 #ifdef __SWITCH__
-        // Switch RESOLUTION offers N64 and 720p only: map AUTO and old 1X-4X values.
+        // Switch RESOLUTION offers 1X (N64) to 2.25X: map AUTO and old saved values.
         rs64::video::normalize_switch_resolution(app->userConfig);
 #endif
 
+#ifndef RS64_RELEASE
         if (lr.loaded) {
             fprintf(stderr, "[RT64] loaded %s%s\n", cfgPath.c_str(),
                     lr.migrated ? " (migrated to friendly schema)" : "");
         }
+#endif
 
         if (!lr.loaded || lr.migrated) {
             std::error_code ec;
@@ -1392,8 +1428,10 @@ public:
             }
 
             if (rs64::settings::write_file(cfgPath, rs64::video::to_friendly(app->userConfig).dump(2) + "\n")) {
+#ifndef RS64_RELEASE
                 fprintf(stderr, "[RT64] wrote %s %s\n", cfgPath.c_str(),
                         lr.migrated ? "(migrated)" : first_run ? "(first run, defaults)" : "(default)");
+#endif
             }
         }
 
@@ -1412,10 +1450,10 @@ public:
 
         // Fixed Switch renderer values. Widescreen, resolution and HUD placement come from roguesq_video.json.
         app->userConfig.graphicsAPI = UC::GraphicsAPI::Deko3D;
-        // AUTO is not offered on Switch; use 720p if a copied config asks for it.
+        // AUTO is not offered on Switch; use 1X (N64) if a copied config asks for it.
         if (app->userConfig.resolution == UC::Resolution::WindowIntegerScale) {
-            app->userConfig.resolution = UC::Resolution::Manual;
-            app->userConfig.resolutionMultiplier = rs64::video::kSwitch720pMultiplier;
+            app->userConfig.resolution = UC::Resolution::Original;
+            app->userConfig.resolutionMultiplier = 1.0;
         }
         app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
         app->userConfig.filtering = UC::Filtering::Linear;
@@ -1432,10 +1470,12 @@ public:
         rs64::video::clamp_switch_frame_limit(app->userConfig);
         rs64::video::set_framebuffer_writeback(false);
 
+#ifndef RS64_RELEASE
         const double res_scale = app->userConfig.resolution == UC::Resolution::Manual ? app->userConfig.resolutionMultiplier : 1.0;
         fprintf(stderr, "[RT64] Switch: deko3d, resolution %gx, %s, hud=%g, threePoint=%d\n", res_scale,
                 app->userConfig.aspectRatio == UC::AspectRatio::Expand ? "16:9" : "4:3", rs64::video::hud_placement(),
                 app->userConfig.threePointFiltering ? 1 : 0);
+#endif
 
 #endif
 
@@ -1470,7 +1510,10 @@ public:
                 line += " " + key.substr(1) + "=" + (it.value().is_number_float() ? std::string(num) : it.value().dump());
             }
 
+            video_cfg_summary_ = line;
+#ifndef RS64_RELEASE
             fprintf(stderr, "[RT64] video settings:%s\n", line.c_str());
+#endif
         } catch (...) {}
 
         // PresentEarly (default on): the cinematic stays on one VI fb address, so RT64's
@@ -1544,11 +1587,13 @@ public:
             app->updateEnhancementConfig();
             rs64::video::set_ray_query_supported(app->device && app->device->getCapabilities().rayQuery);
 
+#ifndef RS64_RELEASE
             fprintf(stderr, "[RT64] enhancementConfig: presentMode=%d forceBranch=%d textureLOD.scale=%d\n",
                     (int)app->enhancementConfig.presentation.mode,
                     (int)app->enhancementConfig.f3dex.forceBranch,
                     (int)app->enhancementConfig.textureLOD.scale);
             fflush(stderr);
+#endif
 
             const std::filesystem::path pack = startup_texture_pack();
 
@@ -1570,6 +1615,7 @@ public:
 
         if (app && app->appWindow)
         {
+#ifndef RS64_RELEASE
             fprintf(stderr,
                 "[RT64] post-setup: sdlWindow=%p sdlEventFilterInstalled=%d windowHook=%p developerMode=%d usesWindowMessageFilter=%d\n",
                 (void*)app->appWindow->sdlWindow,
@@ -1584,6 +1630,7 @@ public:
                 (int)app->userConfig.developerMode,
                 (int)app->usesWindowMessageFilter());
             fflush(stderr);
+#endif
         }
 
         g_rt64_app.store(app.get());
@@ -1709,7 +1756,9 @@ public:
             if ((in_mission && !s_in_mission) || (in_menu && !s_in_menu))
             {
                 app->releaseRenderTargets();
+#ifndef RS64_RELEASE
                 fprintf(stderr, "[RT64] %s: released the earlier screens' render targets\n", rt_state);
+#endif
             }
 
             s_in_mission = in_mission;
@@ -1797,6 +1846,8 @@ private:
     std::string video_cfg_path_;      // roguesq_video.json next to the exe ("" = disabled)
     bool hdr_blocked_ = false;
     std::string video_cfg_snapshot_;  // last-persisted userConfig json; F1-menu edits rewrite the file
+    std::string video_cfg_summary_;   // effective config keys, for the one-time release startup block
+    bool startup_report_done_ = false;
 
     struct VideoCfgPin {
         json live;
@@ -1968,7 +2019,9 @@ private:
 
         if (rs64::settings::write_file(video_cfg_path_, text))
         {
+#ifndef RS64_RELEASE
             fprintf(stderr, "[RT64] saved %s (menu change)\n", video_cfg_path_.c_str());
+#endif
         }
     }
 
@@ -2336,6 +2389,11 @@ private:
         // Every present: the nav sequencer needs fresh state to catch fast menu screens.
         rs64_state_poll((const uint8_t*)app->core.RDRAM);
         rs64::discord::poll((const uint8_t*)app->core.RDRAM);
+#if defined(__SWITCH__) && defined(RS64_RELEASE)
+        if (!startup_report_done_ && !video_cfg_summary_.empty() && rs64_switch_try_startup_report(video_cfg_summary_.c_str())) {
+            startup_report_done_ = true;
+        }
+#endif
         log_mission_frame_times(app.get());
 
         diag().log_gamestate();

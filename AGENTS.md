@@ -16,6 +16,7 @@
 - `tools/` — important build tools: `build-tools/` (N64Recomp, RSPRecomp), `shader-tools/` (deko3d shader tools), and `mips-toolchain/` (MIPS compiler for patches).
 - `other-projects/` — unrelated reference projects and old files: `renut/`, `backup-1.0.1/`, `oldbuild/`.
 - `logs/` — Switch test run logs and build logs.
+- SD card layout: `sdmc:/switch/rs64recomp/` (NRO, ROM, `mods/`, `mod_config/`, `saves/`), `config/` (video config, env, NX options, cheats, `switch_state.json`), `logs/` (app logs and `missing_shader_combos.txt`). Touch only this folder.
 - `RogueSquadron.z64` — game ROM input.
 
 ## Goals
@@ -28,4 +29,4 @@
 
 - Do not push commits unless asked.
 - Do not delete Atmosphere logs. Only remove app logs from the FTP folder after fetching and stripping them into `logs/switch-runNN/`.
-- Keep 16:9 at 720p as the Switch default (RESOLUTION offers N64 and 720p only) and keep the 1.0.1 fallback available.
+- Keep 16:9 at 1X (N64) as the Switch default (RESOLUTION offers 1X (N64), 1.5X, 1.75X, 2X and 2.25X) and keep the 1.0.1 fallback available.

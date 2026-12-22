@@ -7,7 +7,7 @@
 #include <vector>
 
 #ifndef NX_CHEATS_DIR
-#define NX_CHEATS_DIR "sdmc:/switch/rs64recomp"
+#define NX_CHEATS_DIR "sdmc:/switch/rs64recomp/config"
 #endif
 
 namespace {

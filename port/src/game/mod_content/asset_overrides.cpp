@@ -302,7 +302,9 @@ void add_manifest_files(uint8_t* rdram, uint32_t idx, uint32_t block_rom, const 
         set_name(f);
         level->push_back(std::move(f));
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[assets] slot %u: adds %s -> rom 0x%X\n", idx, path.c_str(), ov.rom_off);
+#endif
     }
 
     std::vector<std::array<uint32_t, 8>> out;
@@ -480,7 +482,9 @@ extern "C" void rs64_asset_overrides_init()
             check_dat(d.mod_id, key, data);
             s_asset_overrides[key] = append(data);
 
+#ifndef RS64_RELEASE
             fprintf(stderr, "[assets] %s overrides %s (%zu bytes)\n", d.mod_id.c_str(), key.c_str(), data.size());
+#endif
         }
 
         for (const auto& [key, src] : read_from_map(dir))
@@ -528,7 +532,9 @@ extern "C" void rs64_asset_overrides_init()
             check_dat(mod_id, path, out);
             s_asset_overrides[path] = append(out);
 
+#ifndef RS64_RELEASE
             fprintf(stderr, "[assets] %s adds %s from %s (%zu bytes)\n", mod_id.c_str(), path.c_str(), src_path.c_str(), out.size());
+#endif
         }
     }
 
@@ -552,7 +558,9 @@ extern "C" void rs64_asset_overrides_init()
             check_dat(mod_id, path, out);
             s_asset_overrides[path] = append(out);
 
+#ifndef RS64_RELEASE
             fprintf(stderr, "[assets] %s patches %s (%zu bytes)\n", mod_id.c_str(), path.c_str(), out.size());
+#endif
         }
     }
 
@@ -597,7 +605,9 @@ extern "C" void rs64_asset_overrides_init()
             if (!variants[1].size) s_exhaust_variants.erase(path);
         }
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[assets] exhaust colours for %zu craft models\n", s_exhaust_variants.size());
+#endif
     }
 
     // Built up front like the colour variants, so the setting applies at the next level load.
@@ -716,7 +726,9 @@ extern "C" void rs64_asset_overrides_patch(uint8_t* rdram, uint32_t idx)
         ww(rdram, e + 0x08, 0xFFFFFFFFu);
         ww(rdram, e + 0x0C, w3 & 0xFFFFu);
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[assets] slot %u: %s -> rom 0x%X\n", idx, path.c_str(), ov.rom_off);
+#endif
     }
 
     std::vector<std::pair<std::string, AssetOverride>> added;
@@ -856,7 +868,9 @@ extern "C" int rs64_level_sun_color(uint32_t level, float* rgb)
 
         sun[3] = rs64env::hmpSunColor(hmp.data(), hmp.size(), sun.data()) ? 1.0f : 0.0f;
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[assets] %s sun colour (%.3f, %.3f, %.3f)%s\n", path.c_str(), sun[0], sun[1], sun[2], sun[3] > 0.0f ? "" : " not found");
+#endif
 
         it = s_suns.emplace(level, sun).first;
     }
@@ -937,7 +951,9 @@ extern "C" void rs64_paint_open(uint8_t* rdram, recomp_context* ctx)
     s_paint_count = o->size / rs64::terrain_paint::kEntryBytes;
     s_paint_handle = handle;
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[assets] %s: %u painted textures\n", name.c_str(), s_paint_count.load());
+#endif
 }
 
 // teardownGridLayerWorker entry: closes the painted textures with level/tex.

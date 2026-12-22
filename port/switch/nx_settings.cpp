@@ -10,7 +10,7 @@
 
 namespace {
 #ifndef NX_SETTINGS_PATH
-#define NX_SETTINGS_PATH "sdmc:/switch/rs64recomp/nx_options.txt"
+#define NX_SETTINGS_PATH "sdmc:/switch/rs64recomp/config/nx_options.txt"
 #endif
     constexpr const char* SETTINGS_PATH = NX_SETTINGS_PATH;
     constexpr int COUNT = static_cast<int>(nx::Setting::Count);

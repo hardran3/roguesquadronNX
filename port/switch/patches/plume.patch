@@ -328,10 +328,10 @@ index 704b355..b999d77 100644
          capabilities.maxTextureSize = physicalDeviceProperties.limits.maxImageDimension2D;
 diff --git a/plume_deko3d.cpp b/plume_deko3d.cpp
 new file mode 100644
-index 0000000..bcc2624
+index 0000000..112a4e1
 --- /dev/null
 +++ b/plume_deko3d.cpp
-@@ -0,0 +1,3838 @@
+@@ -0,0 +1,3851 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): device, memory, resources, shaders and pipelines. The command lists,
 +// the queue and the swapchain are in plume_deko3d_commands.cpp. docs/deko3d-renderer.md is the design; the facts about
@@ -372,6 +372,19 @@ index 0000000..bcc2624
 +        va_start(ap, fmt);
 +        vsnprintf(line, sizeof(line), fmt, ap);
 +        va_end(ap);
++#ifdef RS64_RELEASE
++        // Release: keep failures, GPU faults and their details; startup sizes are in the startup block.
++        static bool s_fault = false;
++        if (std::strstr(line, "GPU FAULT") != nullptr) s_fault = true;
++        const bool keep = s_fault || std::strstr(line, "deko3d says") != nullptr ||
++                          std::strstr(line, "failed") != nullptr || std::strstr(line, "no memory") != nullptr ||
++                          std::strstr(line, "not the expected") != nullptr || std::strstr(line, "not signalled") != nullptr ||
++                          std::strstr(line, " refused") != nullptr || std::strstr(line, "clamped") != nullptr ||
++                          std::strstr(line, "too large") != nullptr || std::strstr(line, "no deko3d format") != nullptr ||
++                          std::strstr(line, "no room") != nullptr || std::strstr(line, "window:") != nullptr ||
++                          std::strstr(line, "swapchain:") != nullptr;
++        if (!keep) return;
++#endif
 +        if (g_logCallback)
 +            g_logCallback(line);
 +        else
@@ -5638,10 +5651,10 @@ index 0000000..885f06e
 +};
 diff --git a/plume_deko3d_commands.cpp b/plume_deko3d_commands.cpp
 new file mode 100644
-index 0000000..a3166fa
+index 0000000..edfcaf8
 --- /dev/null
 +++ b/plume_deko3d_commands.cpp
-@@ -0,0 +1,2729 @@
+@@ -0,0 +1,2739 @@
 +//
 +// plume deko3d back end (banjo-nx, 2026-10-17): command lists, the queue and the swapchain (plume_deko3d.cpp has the
 +// device). docs/deko3d-renderer.md section 4 maps each plume call to deko3d.
@@ -8215,6 +8228,7 @@ index 0000000..a3166fa
 +
 +    }  // namespace plume
 +    extern "C" void RexSwitchPerfPresentQuiesce(NWindow *nw);  // sdk/src/ui/switch_perf.cpp (port 145)
++    extern "C" void CvnxSaltyNxPresent(uint32_t width, uint32_t height);  // port/switch/switch_saltynx.cpp
 +    namespace plume {
 +
 +    void Deko3DSwapChain::destroy() {
@@ -8348,7 +8362,11 @@ index 0000000..a3166fa
 +            return false;
 +        dkQueuePresentImage(device->queue, swapchain, int(textureIndex));
 +        checkQueue(device, "after presenting a swapchain image");
-+        return !dkQueueIsInErrorState(device->queue);
++        const bool presented = !dkQueueIsInErrorState(device->queue);
++        if (presented) {
++            CvnxSaltyNxPresent(width, height);  // NX-FPS shared block: once per presented frame
++        }
++        return presented;
 +    }
 +
 +    void Deko3DSwapChain::wait() {}
@@ -8360,6 +8378,11 @@ index 0000000..a3166fa
 +// again in parts first; what fails here failed that too.
 +extern "C" void RexSwitchGpuKickoffFailed(NvGpuChannel *channel, uint32_t rc) {
 +    plume::reportChannel(channel, "a kickoff failed", rc);
++}
++
++// port/switch/switch_saltynx.cpp: asks the plume swapchain for a size (0 x 0 lets the window decide).
++extern "C" void CvnxSetSwapChainSize(uint32_t width, uint32_t height) {
++    plume::Deko3DSetSwapChainSize(width, height);
 +}
 +
 +// The link wrap (port/switch/CMakeLists.txt --wrap=nvGpuChannelKickoff): a failed kickoff reports the fault at once,

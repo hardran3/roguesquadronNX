@@ -2,6 +2,7 @@
 """Upload the Switch app and the run env file to the SD card by FTP.
 
 Default host: 192.168.0.78:5000, anonymous, folder /switch/rs64recomp.
+The app goes to the root; the env file goes to config/roguesq_env.txt.
 Retries when the Switch is asleep or the network is busy. Checks the size on the SD card after each file.
 
 Examples:
@@ -48,7 +49,7 @@ def main():
     if not args.only_nro:
         if not env:
             ap.error("give --run N or --env PATH (or use --only-nro)")
-        files.append((env, "roguesq_env.txt"))
+        files.append((env, "config/roguesq_env.txt"))
 
     for src, _ in files:
         if not os.path.isfile(src):
@@ -62,13 +63,22 @@ def main():
             ftp.login("anonymous", "anonymous")
             ftp.cwd(REMOTE_DIR)
             for src, name in files:
+                parts = name.split("/")
+                for part in parts[:-1]:
+                    try:
+                        ftp.cwd(part)
+                    except ftplib.error_perm:
+                        ftp.mkd(part)
+                        ftp.cwd(part)
+                leaf = parts[-1]
                 with open(src, "rb") as f:
-                    ftp.storbinary("STOR " + name, f)
-                remote = ftp.size(name)
+                    ftp.storbinary("STOR " + leaf, f)
+                remote = ftp.size(leaf)
                 local = os.path.getsize(src)
                 if remote != local:
                     raise RuntimeError(f"{name}: remote size {remote} != local size {local}")
                 print(f"sent {name}: {local} bytes, sha256 {sha256(src)}")
+                ftp.cwd(REMOTE_DIR)
             ftp.quit()
             return 0
         except Exception as e:

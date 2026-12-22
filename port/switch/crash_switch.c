@@ -1,4 +1,4 @@
-// libnx user exception handler: on a crash, write the faulting context to sdmc:/switch/rs64recomp/rs64recomp.crash.log
+// libnx user exception handler: on a crash, write the faulting context to sdmc:/switch/rs64recomp/logs/rs64recomp.crash.log
 // as offsets from the module start, which are ELF addresses: `aarch64-none-elf-addr2line -fCe rs64recomp.elf <offset>`.
 // It writes through the file system service directly, with no malloc and no stdio locks: a crash inside malloc or
 // while a thread held the stdout lock would otherwise crash or hang the handler too (an Atmosphère fatal).

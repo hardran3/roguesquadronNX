@@ -36,6 +36,16 @@ EXTRA_ARGS=""
 if [ "${CVNX_DEV:-0}" = 1 ]; then
     BUILD_DIR=build-dev
 fi
+# RS64_RELEASE=1: quiet log (startup block, errors and one exit summary), with PGO + LTO on by default.
+if [ "${RS64_RELEASE:-0}" = 1 ]; then
+    RS64_PGO="${RS64_PGO:-use}"
+    RS64_LTO="${RS64_LTO:-1}"
+fi
+GIT_COMMIT="unknown"
+if command -v git >/dev/null 2>&1; then
+    GIT_COMMIT="$(git -C .. rev-parse --short HEAD 2>/dev/null || echo unknown)"
+fi
+EXTRA_ARGS="$EXTRA_ARGS -DRS64_GIT_COMMIT=${GIT_COMMIT}"
 if [ "${RS64_PGO:-}" = generate ]; then
     BUILD_DIR=build-pgo-gen
     EXTRA_ARGS="$EXTRA_ARGS -DRS64_PGO=generate"
@@ -58,6 +68,13 @@ if [ "${RS64_NO_RAM_LOG:-0}" = 1 ]; then
 else
     # Pass OFF explicitly: the CMake cache keeps an earlier ON otherwise.
     EXTRA_ARGS="$EXTRA_ARGS -DRS64_NO_RAM_LOG=OFF"
+fi
+if [ "${RS64_RELEASE:-0}" = 1 ]; then
+    # Release has its own tree, even when PGO/LTO are on. Pass OFF explicitly so a reused cache clears it.
+    BUILD_DIR=build-release
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_RELEASE=ON"
+else
+    EXTRA_ARGS="$EXTRA_ARGS -DRS64_RELEASE=OFF"
 fi
 
 # Uses the devkitPro install in $DEVKITPRO (default /opt/devkitpro) with switch-sdl2 and deko3d

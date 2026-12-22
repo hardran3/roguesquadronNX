@@ -26,9 +26,9 @@ stock.
 Known issues:
 - The old NX Options menu (ImGui/OpenGL) is not built on the deko3d path. The game's GAME SETTINGS menu now has
   DISPLAY SETTINGS, EXTRA and FLIGHT SETTINGS pages. DISPLAY SETTINGS includes FRAME LIMIT (30 or 60 FPS, default
-  60). Display settings save to `roguesq_video.json`; button mapping, right stick, clock profile and texture filter
-  still come from `nx_options.txt`.
-- 16:9 at 720p resolution with HUD to edges (FULL) is the default. RESOLUTION offers N64 (native 512×448) and 720p (720 lines), with no PC 1X-4X choices. Widescreen shows glitches at the edges of the
+  60). Display settings save to `config/roguesq_video.json`; button mapping, right stick, clock profile and texture filter
+  still come from `config/nx_options.txt`.
+- 16:9 at 1X (N64) resolution with HUD to edges (FULL) is the default. RESOLUTION offers 1X (N64), 1.5X, 1.75X, 2X and 2.25X of the game's 448-line high-res screen, with no PC 1X-4X choices. 1X is the lightest; 2.25X is the top for now. Widescreen shows glitches at the edges of the
   terrain, because the game only draws the terrain a 4:3 view can see. You can choose 4:3 in DISPLAY SETTINGS.
 - Title takeover only: launch through a game, not the Album applet.
 
@@ -45,13 +45,20 @@ included and is needed to play.
 3. Launch from the Homebrew Menu through title takeover (hold R while opening a game), not the Album applet.
 
 The old NX Options menu is not available in this build. Change Display, Extra and Flight options from GAME SETTINGS
-in the game. The first run of this build clears old display values from `roguesq_video.json` once and starts at
-16:9, 720p and HUD to edges.
+in the game. The first run of this build clears old display values from `config/roguesq_video.json` once and starts at
+16:9, 1X (N64) and HUD to edges. An old saved 720p value becomes 1.5X.
+
+Files on the SD card: the NRO and ROM stay in `sdmc:/switch/rs64recomp/`; `config/` holds `roguesq_video.json`,
+`roguesq_env.txt`, `nx_options.txt`, cheats and `switch_state.json`; `logs/` holds `rs64recomp.log`,
+`rs64recomp.err.log`, their `.prev.log` copies, `rs64recomp.crash.log` and `missing_shader_combos.txt`. The first
+run of this layout moves old root files into `config/` and `logs/`.
 
 ## Reporting problems
 
 Open an issue with the console model, Atmosphère version, where in the game it happened and the logs from
-`sdmc:/switch/rs64recomp/`: `rs64recomp.log`, `rs64recomp.err.log`, and `rs64recomp.crash.log` if there is one.
+`sdmc:/switch/rs64recomp/logs/`: `rs64recomp.log`, `rs64recomp.err.log`, and `rs64recomp.crash.log` if there is one.
+Release builds write a single startup block, errors and one exit summary. Set `ROGUESQ_LIVE_STATUS=1` in
+`config/roguesq_env.txt` to add one status line every 10 seconds.
 
 ## Build
 

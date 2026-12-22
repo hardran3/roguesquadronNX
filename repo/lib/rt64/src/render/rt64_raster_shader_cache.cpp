@@ -137,11 +137,13 @@ namespace RT64 {
                     shaderCache->device->savePipelineCache();
                 }
 
+#ifndef RS64_RELEASE
                 constexpr int64_t StatsIntervalMs = 30000;
                 int64_t statsMs = shaderCache->statsLoggedMs.load();
                 if (idle && ((nowMs - statsMs) >= StatsIntervalMs) && shaderCache->statsLoggedMs.compare_exchange_strong(statsMs, nowMs)) {
                     fprintf(stderr, "[shader-cache] %u compiled, longest %.1f ms\n", shaderCache->compiledCount.load(), shaderCache->longestCompileUs.load() / 1000.0);
                 }
+#endif
             }
 
             if (fromWarmup) {
@@ -278,7 +280,9 @@ namespace RT64 {
         RasterShaderCache *self = this;
         activeShaderCache.compare_exchange_strong(self, nullptr);
         compilationThreads.clear();
+#ifndef RS64_RELEASE
         fprintf(stderr, "[shader-cache] %u compiled this run, longest %.1f ms\n", compiledCount.load(), longestCompileUs.load() / 1000.0);
+#endif
     }
 
     void RasterShaderCache::getCompileStatus(uint32_t &pending, uint32_t &compiled) {

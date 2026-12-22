@@ -1192,7 +1192,7 @@ index 2f02243..e0e3735 100644
              case UserConfiguration::GraphicsAPI::Metal: {
                  NS::AutoreleasePool *pool = NS::AutoreleasePool::alloc()->init();
 diff --git a/src/hle/rt64_application.cpp b/src/hle/rt64_application.cpp
-index 39cf040..d610d34 100644
+index 39cf040..79fdb97 100644
 --- a/src/hle/rt64_application.cpp
 +++ b/src/hle/rt64_application.cpp
 @@ -14,6 +14,9 @@
@@ -1243,7 +1243,7 @@ index 39cf040..d610d34 100644
  
          // Driver workarounds.
          bool automaticGraphicsAPI = (userConfig.graphicsAPI == UserConfiguration::GraphicsAPI::Automatic);
-@@ -339,8 +357,13 @@ namespace RT64 {
+@@ -339,10 +357,17 @@ namespace RT64 {
          fprintf(stderr, "[gfx] graphics API: %s -> %s (%s), GPU \"%s\", driver 0x%" PRIx64 "\n", nlohmann::json(userConfig.graphicsAPI).get<std::string>().c_str(), nlohmann::json(chosenGraphicsAPI).get<std::string>().c_str(), apiReason, deviceDescription.name.c_str(), deviceDescription.driverVersion);
  
          // Without the ubershader draws wait for their specialized shaders; texture slots imply it, ROGUESQ_UBERSHADER=0 forces it for testing.
@@ -1255,9 +1255,13 @@ index 39cf040..d610d34 100644
          skipUbershader = textureSlots || !rs64env::on("ROGUESQ_UBERSHADER", true);
 +#endif
          if (skipUbershader) {
++#ifndef RS64_RELEASE
              fprintf(stderr, "[RT64] ubershader off%s: draws wait for their specialized shaders\n", textureSlots ? " (texture slots)" : "");
++#endif
          }
-@@ -359,6 +382,9 @@ namespace RT64 {
+ 
+         // Detect if the application should use HDR framebuffers or not.
+@@ -359,6 +384,9 @@ namespace RT64 {
              usesHDR = false;
              break;
          }
@@ -1762,20 +1766,21 @@ index 55d4fc9..891ddbe 100644
          }
  
 diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
-index 0b33350..1ada0a4 100644
+index 0b33350..87f3da8 100644
 --- a/src/hle/rt64_present_queue.cpp
 +++ b/src/hle/rt64_present_queue.cpp
-@@ -4,6 +4,9 @@
+@@ -4,6 +4,10 @@
  
  #include "rt64_present_queue.h"
  #include "common/rt64_rs64_env.h"
 +#ifdef __SWITCH__
 +#include "common/rt64_wait_prof.h"
++extern "C" void CvnxSaltyNxRendered(uint32_t width, uint32_t height);  // port/switch/switch_saltynx.cpp
 +#endif
  #include "rt64_rs64_config.h"
  #include "shared/rt64_rs64_hdr.h"
  
-@@ -61,6 +64,12 @@ namespace RT64 {
+@@ -61,6 +65,12 @@ namespace RT64 {
          bool requested = false;
          int taken = 0;
          std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
@@ -1788,7 +1793,7 @@ index 0b33350..1ada0a4 100644
      };
  
      static RS64Screenshot rs64Screenshot;
-@@ -86,7 +95,8 @@ namespace RT64 {
+@@ -86,7 +96,8 @@ namespace RT64 {
          return std::move(rs64CaptureLast);
      }
  
@@ -1798,7 +1803,7 @@ index 0b33350..1ada0a4 100644
          static const double every = rs64env::number("ROGUESQ_SCREENSHOT_EVERY");
          static const int maxShots = std::max(rs64env::integer("ROGUESQ_SCREENSHOT_MAX", 20), 1);
          RS64Screenshot &s = rs64Screenshot;
-@@ -136,6 +146,22 @@ namespace RT64 {
+@@ -136,6 +147,22 @@ namespace RT64 {
          commandList->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(params.texture, RenderTextureLayout::COPY_SOURCE));
          commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(s.buffer.get(), params.textureFormat, s.width, s.height, 1, s.rowWidth), RenderTextureCopyLocation::Subresource(params.texture));
          commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(params.texture, RenderTextureLayout::SHADER_READ));
@@ -1821,7 +1826,7 @@ index 0b33350..1ada0a4 100644
          return true;
      }
  
-@@ -611,6 +637,38 @@ namespace RT64 {
+@@ -611,6 +638,33 @@ namespace RT64 {
  
          s.buffer->unmap();
  
@@ -1840,45 +1845,38 @@ index 0b33350..1ada0a4 100644
 +            }
 +            s.swapBuffer->unmap();
 +            s.swapQueued = false;
++#if !defined(__SWITCH__)
 +            if (!s.requested) {
-+#ifdef __SWITCH__
-+                std::error_code swapEc;
-+                std::filesystem::create_directories("sdmc:/switch/rs64recomp/screenshots", swapEc);
-+                char swapPath[160];
-+                std::snprintf(swapPath, sizeof(swapPath), "sdmc:/switch/rs64recomp/screenshots/shot_%03d_swap.png", s.taken);
-+#else
 +                std::error_code swapEc;
 +                std::filesystem::create_directories("screenshots", swapEc);
 +                char swapPath[160];
 +                std::snprintf(swapPath, sizeof(swapPath), "screenshots/shot_%03d_swap.png", s.taken);
-+#endif
 +                stbi_write_png(swapPath, int(s.swapWidth), int(s.swapHeight), 4, swapRgba.data(), int(s.swapWidth) * 4);
 +                std::fprintf(stderr, "[screenshot] %s (%ux%u)\n", swapPath, s.swapWidth, s.swapHeight);
 +            }
++#endif
 +        }
 +
          if (s.requested) {
              std::unordered_set<uint32_t> colours;
              for (size_t i = 0; (i < rgba.size()) && (colours.size() < 65536); i += 4 * 7) {
-@@ -639,10 +697,17 @@ namespace RT64 {
+@@ -639,6 +693,7 @@ namespace RT64 {
              return;
          }
  
-+#ifdef __SWITCH__
-+        std::error_code ec;
-+        std::filesystem::create_directories("sdmc:/switch/rs64recomp/screenshots", ec);
-+        char path[160];
-+        std::snprintf(path, sizeof(path), "sdmc:/switch/rs64recomp/screenshots/shot_%03d.png", s.taken);
-+#else
++#if !defined(__SWITCH__)
          std::error_code ec;
          std::filesystem::create_directories("screenshots", ec);
          char path[64];
-         std::snprintf(path, sizeof(path), "screenshots/shot_%03d.png", s.taken);
-+#endif
+@@ -646,6 +701,7 @@ namespace RT64 {
          stbi_write_png(path, int(ow), int(oh), 4, rgba.data(), int(ow) * 4);
          s.taken++;
          std::fprintf(stderr, "[screenshot] %s (%ux%u)\n", path, ow, oh);
-@@ -715,6 +780,9 @@ namespace RT64 {
++#endif
+     }
+ 
+     // PresentQueue
+@@ -715,6 +771,9 @@ namespace RT64 {
      }
  
      void PresentQueue::waitForPresentId(uint64_t waitId) {
@@ -1888,7 +1886,17 @@ index 0b33350..1ada0a4 100644
          std::unique_lock<std::mutex> presentLock(presentIdMutex);
          presentIdCondition.wait(presentLock, [&]() {
              return (waitId <= presentId) || !presentThreadRunning;
-@@ -1423,7 +1491,8 @@ namespace RT64 {
+@@ -1272,6 +1331,9 @@ namespace RT64 {
+                         renderParams.textureWidth = colorTarget->width;
+                         renderParams.textureHeight = colorTarget->height;
+                     }
++#ifdef __SWITCH__
++                    CvnxSaltyNxRendered(colorTarget->width, colorTarget->height);
++#endif
+                 }
+                 
+                 // HDR output or an HDR debug view: the SDR picture and ImGui go to layers the encode pass reads; otherwise straight to the swap chain.
+@@ -1423,7 +1485,8 @@ namespace RT64 {
  
                      // After every draw: the copy ends the render pass, and ImGui records into it directly.
                      if (renderParams.texture != nullptr) {
@@ -3485,7 +3493,7 @@ index f1bdbb2..b71bd1c 100644
  
  #   if RT_ENABLED
 diff --git a/src/hle/rt64_state.cpp b/src/hle/rt64_state.cpp
-index f3e044d..7498230 100644
+index f3e044d..250f281 100644
 --- a/src/hle/rt64_state.cpp
 +++ b/src/hle/rt64_state.cpp
 @@ -14,6 +14,14 @@
@@ -3523,7 +3531,7 @@ index f3e044d..7498230 100644
          workloadCounter = 0;
          lastScreenHash = 0;
          lastScreenFactorCounter = 0;
-@@ -827,20 +841,93 @@ namespace RT64 {
+@@ -827,20 +841,97 @@ namespace RT64 {
          }
      }
  
@@ -3549,7 +3557,7 @@ index f3e044d..7498230 100644
      void State::checkRDRAM() {
 +#ifdef __SWITCH__
 +        // Accumulate the dirty pages of every task until a full sync actually runs the check.
-+        static const bool s_dirtyOn = rs64env::on("ROGUESQ_RDRAM_DIRTY", false);
++        static const bool s_dirtyOn = rs64env::on("ROGUESQ_RDRAM_DIRTY", true);
 +        if (s_dirtyOn && (g_rs64_parse_dirty != nullptr) && (g_rs64_parse_dirty_seq != rs64DirtySeq)) {
 +            rs64DirtySeq = g_rs64_parse_dirty_seq;
 +            for (int i = 0; i < 32; ++i) {
@@ -3608,7 +3616,11 @@ index f3e044d..7498230 100644
 +                rs64TotalHashed += rs64Hashed;
 +                rs64TotalSkipped += rs64Skipped;
 +                rs64TotalMismatch += rs64Mismatch;
-+                if ((rs64Mismatch != 0) || ((rs64DirtyChecks % 256) == 0)) {
++                if ((rs64Mismatch != 0)
++#ifndef RS64_RELEASE
++                    || ((rs64DirtyChecks % 256) == 0)
++#endif
++                ) {
 +                    std::fprintf(stderr, "[dirtychk] checks=%u hashed=%zu skipped=%zu mismatch=%zu verify=%d changed=%zu\n",
 +                        rs64DirtyChecks, rs64TotalHashed, rs64TotalSkipped, rs64TotalMismatch, (int)rs64Verify, differentFbs.size());
 +                }
@@ -3619,7 +3631,7 @@ index f3e044d..7498230 100644
              if (!differentFbs.empty()) {
                  // No wait for the fence: on a single GPU queue it sits behind the previous frame's whole render, and the upload is queued ahead of anything that uses it.
                  finishRDRAMUpload();
-@@ -851,8 +938,26 @@ namespace RT64 {
+@@ -851,8 +942,26 @@ namespace RT64 {
                  rdramUploadPending = true;
              }
  
@@ -3646,7 +3658,7 @@ index f3e044d..7498230 100644
          }
  
          rdramCheckPending = false;
-@@ -926,10 +1031,10 @@ namespace RT64 {
+@@ -926,10 +1035,10 @@ namespace RT64 {
          }
      }
  
@@ -3659,7 +3671,7 @@ index f3e044d..7498230 100644
          };
  
          for (uint32_t f = 0; f < workload.fbPairCount; f++) {
-@@ -1042,12 +1147,26 @@ namespace RT64 {
+@@ -1042,12 +1151,26 @@ namespace RT64 {
      }
  
      void State::fullSyncFramebufferPairTiles(Workload &workload, FramebufferPair &fbPair, uint32_t &loadOpCursor, uint32_t &rdpTileCursor) {
@@ -3686,7 +3698,7 @@ index f3e044d..7498230 100644
              switch (loadOp.type) {
              case LoadOperation::Type::Block:
                  rdp->loadBlockOperation(loadOp.tile, loadOp.texture, false);
-@@ -1059,6 +1178,12 @@ namespace RT64 {
+@@ -1059,6 +1182,12 @@ namespace RT64 {
                  rdp->loadTLUTOperation(loadOp.tile, loadOp.texture, false);
                  break;
              };
@@ -3699,7 +3711,7 @@ index f3e044d..7498230 100644
          };
  
          auto uploadTile = [&](uint32_t rdpTileIndex, FramebufferPair &fbPair, const DrawCall &drawCall) {
-@@ -1183,11 +1308,13 @@ namespace RT64 {
+@@ -1183,11 +1312,13 @@ namespace RT64 {
                  rs64ApplySpriteEmissions(workload, loadOpCursor);
                  if (gameCall.callDesc.loadCount > 0) {
                      const uint32_t loadOpLimit = gameCall.callDesc.loadIndex + gameCall.callDesc.loadCount;
@@ -3713,7 +3725,7 @@ index f3e044d..7498230 100644
                  }
  
                  rs64CallTextureAverage(workload, gameCall.callDesc.callIndex);
-@@ -1195,14 +1322,51 @@ namespace RT64 {
+@@ -1195,14 +1326,51 @@ namespace RT64 {
                  // Perform all tile sampling operations.
                  if (gameCall.callDesc.tileCount > 0) {
                      const uint32_t rdpTileLimit = gameCall.callDesc.tileIndex + gameCall.callDesc.tileCount;
@@ -3766,7 +3778,7 @@ index f3e044d..7498230 100644
      }
      
      void State::listProcessBegin() {
-@@ -1296,7 +1460,28 @@ namespace RT64 {
+@@ -1296,7 +1464,28 @@ namespace RT64 {
          }
      }
  
@@ -3795,7 +3807,7 @@ index f3e044d..7498230 100644
          flush();
          submitFramebufferPair(FramebufferPair::FlushReason::ProcessDisplayListsEnd);
  
-@@ -1449,6 +1634,9 @@ namespace RT64 {
+@@ -1449,6 +1638,9 @@ namespace RT64 {
              }
          }
  
@@ -3805,7 +3817,7 @@ index f3e044d..7498230 100644
          // Fill out all the rendering data for the framebuffer pairs that will be uploaded.
          const UserConfiguration::Upscale2D upscale2D = ext.userConfig->upscale2D;
          const bool scaleLOD = ext.enhancementConfig->textureLOD.scale;
-@@ -1647,6 +1835,9 @@ namespace RT64 {
+@@ -1647,6 +1839,9 @@ namespace RT64 {
              }
          }
  
@@ -3815,7 +3827,7 @@ index f3e044d..7498230 100644
          // Ensure there's as many GPU tiles as call tiles available in the vector.
          workload.drawData.gpuTiles.resize(workload.drawData.callTiles.size());
  
-@@ -1682,7 +1873,16 @@ namespace RT64 {
+@@ -1682,7 +1877,16 @@ namespace RT64 {
  
          // Make sure pipelines for the ubershader have been created before rendering. This condition is executed regardless
          // of whether rendering to RAM is active so the workload queue is guaranteed to have the pipelines ready as well.
@@ -3832,7 +3844,7 @@ index f3e044d..7498230 100644
  
          if (renderToRDRAM) {
              const hlslpp::float2 resolutionScale(1.0f, 1.0f);
-@@ -1797,6 +1997,9 @@ namespace RT64 {
+@@ -1797,6 +2001,9 @@ namespace RT64 {
              };
  
              auto renderAndSynchronize = [&](uint32_t maxFramebufferPair) {
@@ -3842,7 +3854,7 @@ index f3e044d..7498230 100644
                  // Preprocess all the framebuffer operations.
                  uint32_t pairCursor = framebufferPairCursor;
                  while (pairCursor < maxFramebufferPair) {
-@@ -1807,6 +2010,9 @@ namespace RT64 {
+@@ -1807,6 +2014,9 @@ namespace RT64 {
                  }
  
                  checkRenderTargetSafety(!resizedTargets.empty());
@@ -3852,7 +3864,7 @@ index f3e044d..7498230 100644
  
                  // Add all framebuffers for rendering.
                  pairCursor = framebufferPairCursor;
-@@ -1842,9 +2048,15 @@ namespace RT64 {
+@@ -1842,9 +2052,15 @@ namespace RT64 {
                      pairCursor++;
                  }
  
@@ -3868,7 +3880,7 @@ index f3e044d..7498230 100644
  
                  thread_local std::vector<BufferUploader *> bufferUploaders;
                  bufferUploaders.clear();
-@@ -1871,6 +2083,9 @@ namespace RT64 {
+@@ -1871,6 +2087,9 @@ namespace RT64 {
                      bufferUploaders.emplace_back(ext.tilesUploader);
                  }
  
@@ -3878,7 +3890,7 @@ index f3e044d..7498230 100644
                  // Synchronize the draw data uploaders and the processors the first time.
                  RSPProcessor *queuedProcessor = nullptr;
                  if (!firstSynchronizationPerformed) {
-@@ -2009,7 +2224,13 @@ namespace RT64 {
+@@ -2009,7 +2228,13 @@ namespace RT64 {
                  }
  
                  ext.framebufferGraphicsWorker->commandList->end();
@@ -3892,7 +3904,7 @@ index f3e044d..7498230 100644
                  // ROGUESQ_LOG_GPU_WAIT=1: per second, how long the DL walk blocks on the framebuffer GPU work it just submitted.
                  static const bool logGpuWait = rs64env::on("ROGUESQ_LOG_GPU_WAIT");
                  const auto gpuWaitStart = std::chrono::steady_clock::now();
-@@ -2025,6 +2246,9 @@ namespace RT64 {
+@@ -2025,6 +2250,9 @@ namespace RT64 {
                      static rt64diag::PerSecondLog s_waitLog;
                      s_waitLog.add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gpuWaitStart).count(), "[gpu-wait] %.1f ms/s over %d submits (avg %.1f ms)\n");
                  }
@@ -3902,7 +3914,7 @@ index f3e044d..7498230 100644
  
                  pairCursor = framebufferPairCursor;
                  while (pairCursor < maxFramebufferPair) {
-@@ -2058,7 +2282,9 @@ namespace RT64 {
+@@ -2058,7 +2286,9 @@ namespace RT64 {
  
                      pairCursor++;
                  }
@@ -3913,7 +3925,7 @@ index f3e044d..7498230 100644
                  framebufferPairCursor = maxFramebufferPair;
              };
  
-@@ -2108,11 +2334,17 @@ namespace RT64 {
+@@ -2108,11 +2338,17 @@ namespace RT64 {
  
              checkRenderTargetSafety(true);
  
@@ -3931,7 +3943,7 @@ index f3e044d..7498230 100644
  
              // Start loading tiles, sampling tiles and drawing the framebuffer pairs as required.
              for (uint32_t f = 0; f < workload.fbPairCount; f++) {
-@@ -2128,13 +2360,30 @@ namespace RT64 {
+@@ -2128,13 +2364,30 @@ namespace RT64 {
                  if (fbPair.syncRequired) {
                      renderAndSynchronize(f);
                      renderSetup();
@@ -3963,7 +3975,7 @@ index f3e044d..7498230 100644
          }
          else {
              // Process all tiles.
-@@ -2160,21 +2409,35 @@ namespace RT64 {
+@@ -2160,21 +2413,35 @@ namespace RT64 {
          }
  
          // Sprites drawn after the last call's loads take the final TMEM.
@@ -4000,7 +4012,7 @@ index f3e044d..7498230 100644
  
              // Indicate the next time a display list is parsed, RDRAM should be checked.
              rdramCheckPending = true;
-@@ -2229,6 +2492,9 @@ namespace RT64 {
+@@ -2229,6 +2496,9 @@ namespace RT64 {
          }
  
          rs64SyncLightPresets(workload, presetLevel);
@@ -4010,7 +4022,7 @@ index f3e044d..7498230 100644
  
          // Add any lights to the workload from the presets that are activated.
          for (const auto &it : lightsLibrary.presetMap) {
-@@ -2373,9 +2639,15 @@ namespace RT64 {
+@@ -2373,9 +2643,15 @@ namespace RT64 {
              }
          }
          
@@ -4026,7 +4038,7 @@ index f3e044d..7498230 100644
  
          // Make sure the profiler starts after the workload is advanced to ignore any waiting time.
          dlCpuProfiler.reset();
-@@ -2419,6 +2691,9 @@ namespace RT64 {
+@@ -2419,6 +2695,9 @@ namespace RT64 {
              }
          }
  
@@ -4036,7 +4048,7 @@ index f3e044d..7498230 100644
          // Reset the next workload.
          workloadCursor = ext.workloadQueue->writeCursor;
          Workload &nextWorkload = ext.workloadQueue->workloads[workloadCursor];
-@@ -2433,6 +2708,26 @@ namespace RT64 {
+@@ -2433,6 +2712,26 @@ namespace RT64 {
          // Extended GBI must be enabled again when the display list starts.
          disableExtendedGBI();
          clearExtended();
@@ -4063,7 +4075,7 @@ index f3e044d..7498230 100644
      }
      
      void State::updateScreen(const VI &newVI, bool fromEarlyPresent) {
-@@ -2534,6 +2829,7 @@ namespace RT64 {
+@@ -2534,6 +2833,7 @@ namespace RT64 {
                          // Only update the hash if it's not a discard.
                          if (present.fbOperations.front().type == FramebufferOperation::Type::WriteChanges) {
                              screenFb->RAMHash = currentHash;
@@ -4832,7 +4844,7 @@ index 4354326..63e2e82 100644
          void rs64TimingBegin(RenderWorker *worker);
          void rs64TimingMark(RenderWorker *worker, uint8_t pass);
 diff --git a/src/render/rt64_framebuffer_renderer_rs64.cpp b/src/render/rt64_framebuffer_renderer_rs64.cpp
-index 1aa20db..f5e44c1 100644
+index 1aa20db..d5cc600 100644
 --- a/src/render/rt64_framebuffer_renderer_rs64.cpp
 +++ b/src/render/rt64_framebuffer_renderer_rs64.cpp
 @@ -39,11 +39,16 @@
@@ -4852,7 +4864,17 @@ index 1aa20db..f5e44c1 100644
  
  namespace RT64 {
      static rs64lights::Mat4 rs64ToMat4(const interop::float4x4 &m) {
-@@ -567,6 +572,9 @@ namespace RT64 {
+@@ -461,7 +466,9 @@ namespace RT64 {
+             if ((++s_n % 120) == 1) {
+                 std::fprintf(stderr, "[rt-shadows] casters: ranges=%zu indices=%zu cutouts=%zu cutoutTris=%zu vertices=%u filled=%d sun=(%.3f,%.3f,%.3f)\n", rs64Shadow.ranges.size(), rs64Shadow.indices.size(), rs64Shadow.cutoutTable.size(), rs64Shadow.cutoutIndices.size() / 3, rs64Shadow.vertexCount, (int)shadowsFilled,
+                     sun.dir[0], sun.dir[1], sun.dir[2]);
++#ifndef RS64_RELEASE
+                 std::fprintf(stderr, "[rt-terrain] origin: noCast=%zu samples=%zu votes=%u ti=%u transforms=%zu mixed=%d origin=(%d,%d) active=%d lightsShadowed=%d\n", p.curWorkload->rs64NoCast.size(), tf.samples.size(), terrainVotes, tf.transformIndex, tf.transforms.size(), (int)tf.mixed, terrainOx, terrainOz, (int)rs64Shadow.terrainActive, (int)framebuffer.rs64.lightsShadowed);
++#endif
+             }
+         }
+     }
+@@ -567,6 +574,9 @@ namespace RT64 {
          const uint32_t v = drawData.faceIndices[call.meshDesc.faceIndicesStart];
          rs64TerrainMap = tp.map;
          rs64TerrainFrame = tp;
@@ -4862,7 +4884,7 @@ index 1aa20db..f5e44c1 100644
          rs64TerrainCB.worldIndex = drawData.worldIndices[v];
          rs64TerrainCB.viewProjIndex = drawData.viewProjIndices[v];
  
-@@ -1036,6 +1044,8 @@ namespace RT64 {
+@@ -1036,6 +1046,8 @@ namespace RT64 {
          cb.skyHorizon = { (float)skyH.x, (float)skyH.y, (float)skyH.z, cfg.waterShadow };
          cb.skyZenith = { (float)skyZ.x, (float)skyZ.y, (float)skyZ.z, ((float)skyZ.w > 0.0f) ? cfg.reflSky : 0.0f };
          cb.skyDome = { (float)rs64Shadow.skyDome.x, (float)rs64Shadow.skyDome.y, (float)rs64Shadow.skyDome.z, (float)rs64Shadow.skyDome.w };
@@ -4871,7 +4893,7 @@ index 1aa20db..f5e44c1 100644
          cb.featureMask |= (soft && (cb.waterPrim > 0)) ? 16u : 0u;
          cb.featureMask |= cfg.modelTerminator ? 32u : 0u;
          if (framebuffer.rs64.newView) {
-@@ -2042,6 +2052,30 @@ namespace RT64 {
+@@ -2042,6 +2054,30 @@ namespace RT64 {
  
          rs64lights::terrainWaterLayers(cellLayers, m.waterKind, int32_t(m.width), int32_t(m.height));
  
@@ -4902,10 +4924,11 @@ index 1aa20db..f5e44c1 100644
          if (texels.empty()) {
              texels.assign(4096, 0xFFFFFFFFu);
          }
-@@ -2091,9 +2125,15 @@ namespace RT64 {
+@@ -2091,9 +2127,17 @@ namespace RT64 {
          g.set->setBuffer(g.set->gCellLayers, g.cellLayers.get(), g.cellLayersBytes, RenderBufferStructuredView(sizeof(uint32_t)));
          g.set->setBuffer(g.set->gTexels, g.texels.get(), g.texelsBytes, RenderBufferStructuredView(sizeof(uint32_t)));
          g.version = m.version;
++#ifndef RS64_RELEASE
 +        std::fprintf(stderr, "[static-terrain] gpu buffers: staging=0x%llx heights=0x%llx colors=0x%llx cellLayers=0x%llx texels=0x%llx\n",
 +            (unsigned long long)g.staging->getDeviceAddress(), (unsigned long long)g.heights->getDeviceAddress(),
 +            (unsigned long long)g.colors->getDeviceAddress(), (unsigned long long)g.cellLayers->getDeviceAddress(),
@@ -4915,10 +4938,11 @@ index 1aa20db..f5e44c1 100644
              m.level, (unsigned long long)m.version, g.layers, g.anims.size(), waterCells, shoreCells);
 +        std::fprintf(stderr, "[static-terrain] buffers: heights=%llu colors=%llu cellLayers=%llu texels=%llu chunksCapacity=%u chunksWorstCase=%u\n",
 +            (unsigned long long)g.heightsBytes, (unsigned long long)g.colorsBytes, (unsigned long long)g.cellLayersBytes, (unsigned long long)g.texelsBytes, g.chunksCapacity, chunksX * chunksZ * 2 + ((m.width + 2 * rs64lights::TerrainWaterMargin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells) * ((m.height + 2 * rs64lights::TerrainWaterMargin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells));
++#endif
      }
  
      // Per frame: the map's lighting inputs and this frame's water surface (wave tiles, water level), as float4s for RS64TerrainVS gFrame.
-@@ -2228,6 +2268,18 @@ namespace RT64 {
+@@ -2228,6 +2272,18 @@ namespace RT64 {
              }
          }
  
@@ -4937,7 +4961,7 @@ index 1aa20db..f5e44c1 100644
          thread_local std::vector<uint32_t> packed;
          packed.assign(lods.begin(), lods.end());
          for (uint32_t l = 0; l < RS64TerrainGPU::MaxLods; ++l) {
-@@ -2237,13 +2289,24 @@ namespace RT64 {
+@@ -2237,13 +2293,24 @@ namespace RT64 {
          }
  
          // The water draw in chunk-sized blocks over the map plus its margin. A block inside the map with no water draws nothing; the perimeter reaches past any far plane, so it always stays.
@@ -4963,7 +4987,7 @@ index 1aa20db..f5e44c1 100644
          for (uint32_t bz = 0; bz < blocksZ; ++bz) {
              for (uint32_t bx = 0; bx < blocksX; ++bx) {
                  const int32_t col = int32_t(bx * RS64TerrainChunkCells) - margin, row = int32_t(bz * RS64TerrainChunkCells) - margin;
-@@ -2264,23 +2327,61 @@ namespace RT64 {
+@@ -2264,23 +2331,61 @@ namespace RT64 {
                  const float blockX = (float(col) - rs64TerrainCB.originX) * 512.0f + rs64TerrainCB.offsetX;
                  const float blockZ = (float(row) - rs64TerrainCB.originZ) * 512.0f + rs64TerrainCB.offsetZ;
                  if (perimeter || !boxCulled(blockX, blockZ, float(RS64TerrainChunkCells) * 512.0f, waterY0, waterY1)) {
@@ -5030,7 +5054,20 @@ index 1aa20db..f5e44c1 100644
      }
  
      // The visible chunks, one instanced draw per LOD (chunkCells * 4 * sub >> lod quads per chunk edge), at the anchor call's place in the scene
-@@ -2306,6 +2407,49 @@ namespace RT64 {
+@@ -2295,17 +2400,62 @@ namespace RT64 {
+                 land += g.lodCount[l];
+             }
+ 
++#ifndef RS64_RELEASE
+             if (!rs64TerrainMap || (g.version != (rs64TerrainMap ? rs64TerrainMap->version : 0)) || (g.set == nullptr) || (g.chunks == nullptr) || anchor.triangles.scissor.isEmpty() || (land == 0)) {
+                 std::fprintf(stderr, "[static-terrain] no land drawn: map=%d version gpu=%llu map=%llu set=%d chunks=%d scissorEmpty=%d landChunks=%u origin=%d,%d offset=%.0f,%.0f\n",
+                     (int)(rs64TerrainMap != nullptr), (unsigned long long)g.version, (unsigned long long)(rs64TerrainMap ? rs64TerrainMap->version : 0), (int)(g.set != nullptr),
+                     (int)(g.chunks != nullptr), (int)anchor.triangles.scissor.isEmpty(), land, rs64TerrainCB.originX, rs64TerrainCB.originZ, rs64TerrainCB.offsetX, rs64TerrainCB.offsetZ);
+             }
++#endif
+         }
+ 
+         if (!rs64TerrainMap || (g.version != rs64TerrainMap->version) || (g.set == nullptr) || (g.chunks == nullptr) || anchor.triangles.scissor.isEmpty()) {
              return;
          }
  
@@ -5080,7 +5117,7 @@ index 1aa20db..f5e44c1 100644
          interop::RS64TerrainCB cb = rs64TerrainCB;
          cb.screenScale = anchor.triangles.screenScale;
          cb.screenOffset = anchor.triangles.screenOffset;
-@@ -2313,6 +2457,18 @@ namespace RT64 {
+@@ -2313,6 +2463,18 @@ namespace RT64 {
          const bool packs = g.anyReplaced && (shaderLibrary->rs64TerrainPacks.pipeline != nullptr) && (descTextureSet != nullptr);
          const ShaderRecord &record = packs ? shaderLibrary->rs64TerrainPacks : shaderLibrary->rs64Terrain;
          const ShaderRecord &blended = packs ? shaderLibrary->rs64TerrainWaterPacks : shaderLibrary->rs64TerrainWater;
@@ -5099,7 +5136,7 @@ index 1aa20db..f5e44c1 100644
          worker->commandList->setPipeline((cb.fogClip ? blended : record).pipeline.get());
          worker->commandList->setGraphicsPipelineLayout(record.pipelineLayout.get());
          worker->commandList->setGraphicsDescriptorSet(g.set->get(), 0);
-@@ -2320,8 +2476,8 @@ namespace RT64 {
+@@ -2320,8 +2482,8 @@ namespace RT64 {
              worker->commandList->setGraphicsDescriptorSet(descTextureSet->get(), 1);
          }
  
@@ -5110,7 +5147,7 @@ index 1aa20db..f5e44c1 100644
          if (anchor.rs64TerrainClearDepth) {
              worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
          }
-@@ -2338,6 +2494,13 @@ namespace RT64 {
+@@ -2338,6 +2500,13 @@ namespace RT64 {
  
              cb.lod = l;
              cb.chunkListBase = g.lodBase[l];
@@ -5124,7 +5161,7 @@ index 1aa20db..f5e44c1 100644
              worker->commandList->setGraphicsPushConstants(0, &cb);
              worker->commandList->drawInstanced(quads * quads * 6, g.lodCount[l], 0, 0);
          }
-@@ -2346,9 +2509,29 @@ namespace RT64 {
+@@ -2346,9 +2515,29 @@ namespace RT64 {
          cb.water = 1;
          cb.waterMargin = uint32_t(rs64lights::TerrainWaterMargin);
          cb.chunkListBase = g.waterBase;
@@ -5154,7 +5191,17 @@ index 1aa20db..f5e44c1 100644
      }
  
      void FramebufferRenderer::recordRS64TerrainBLAS(RenderWorker *worker) {
-@@ -2683,23 +2866,68 @@ namespace RT64 {
+@@ -2454,7 +2643,9 @@ namespace RT64 {
+             RenderBufferBarrier(s.terrainColorGpu.get(), RenderBufferAccess::READ) };
+         worker->commandList->barriers(RenderBarrierStage::GRAPHICS, copyOut, uint32_t(std::size(copyOut)));
+         if (rs64lights::config().log) {
++#ifndef RS64_RELEASE
+             std::fprintf(stderr, "[rt-terrain] blas: map=%ux%u version=%llu tris=%zu bytes=%llu\n", s.terrainMap->width, s.terrainMap->height, (unsigned long long)s.terrainMap->version, idx.size() / 3, (unsigned long long)info.accelerationStructureSize);
++#endif
+         }
+     }
+ 
+@@ -2683,23 +2874,68 @@ namespace RT64 {
  
      void FramebufferRenderer::rs64TimingBegin(RenderWorker *worker) {
          rs64TimingMarks = 0;
@@ -5230,7 +5277,7 @@ index 1aa20db..f5e44c1 100644
      }
  
      // After the workload's command list has executed and been waited on.
-@@ -2707,23 +2935,50 @@ namespace RT64 {
+@@ -2707,23 +2943,50 @@ namespace RT64 {
          if (!rs64TimingPool) {
              return;
          }
@@ -5304,7 +5351,7 @@ index 2df19b5..6b2859f 100644
  
  #include "rt64_native_target.h"
 diff --git a/src/render/rt64_raster_shader.cpp b/src/render/rt64_raster_shader.cpp
-index f61a34d..c4117b4 100644
+index f61a34d..0128879 100644
 --- a/src/render/rt64_raster_shader.cpp
 +++ b/src/render/rt64_raster_shader.cpp
 @@ -6,6 +6,16 @@
@@ -5611,7 +5658,7 @@ index f61a34d..c4117b4 100644
  #   ifdef __APPLE__
          case RenderShaderFormat::METAL:
              postBlendAddPixelShader = device->createShader(PostBlendDitherNoiseAddPSBlobMSL, std::size(PostBlendDitherNoiseAddPSBlobMSL), "PSMain", shaderFormat);
-@@ -665,4 +780,110 @@ namespace RT64 {
+@@ -665,4 +780,112 @@ namespace RT64 {
      const RenderPipeline *RasterShaderUber::getPipeline(bool zCmp, bool zUpd, bool cvgAdd) const {
          return pipelines[pipelineStateIndex(zCmp, zUpd, cvgAdd)].get();
      }
@@ -5682,12 +5729,14 @@ index f61a34d..c4117b4 100644
 +        plume::SetDeko3DShaderCache(&rs64Deko3DCacheLookup, &rs64Deko3DCacheStore);
 +        const size_t comboCount = sizeof(rs64RasterVariantCombos) / sizeof(rs64RasterVariantCombos[0]);
 +        const size_t entryCount = sizeof(rs64RasterVariantEntries) / sizeof(rs64RasterVariantEntries[0]);
++#ifndef RS64_RELEASE
 +        std::fprintf(stderr, "[shader-spec] embedded DKSH cache: %zu combos, %zu variants, %zu bytes; uamFlags=1471\n",
 +            comboCount, entryCount, sizeof(rs64RasterVariantData));
 +        std::fprintf(stderr, "[deko3d] test options: cachedCommands=%d tiledCache=%d mergeBarriers=%d leanBarriers=%d depthCompression=%d zcull=%d\n",
 +            options.cachedCommands, options.tiledCache, options.mergeBarriers, options.leanBarriers,
 +            options.depthCompression, options.zcull);
 +        std::fflush(stderr);
++#endif
 +    }
 +
 +    bool rs64PrecompiledRasterCombo(const ShaderDescription &desc) {
@@ -5708,7 +5757,7 @@ index f61a34d..c4117b4 100644
 +            unsigned(desc.otherMode.L), unsigned(desc.otherMode.H),
 +            unsigned(desc.colorCombiner.L), unsigned(desc.colorCombiner.H), unsigned(desc.flags.value));
 +        if (file == nullptr) {
-+            file = std::fopen("sdmc:/switch/rs64recomp/missing_shader_combos.txt", "a");
++            file = std::fopen("sdmc:/switch/rs64recomp/logs/missing_shader_combos.txt", "a");
 +        }
 +        if (file != nullptr) {
 +            std::fputs(line, file);
@@ -5775,7 +5824,7 @@ index 6ba4c62..3f53ab7 100644
 +#endif
  };
 diff --git a/src/render/rt64_raster_shader_cache.cpp b/src/render/rt64_raster_shader_cache.cpp
-index b3a4f94..c044fe2 100644
+index b3a4f94..7eb291f 100644
 --- a/src/render/rt64_raster_shader_cache.cpp
 +++ b/src/render/rt64_raster_shader_cache.cpp
 @@ -30,8 +30,9 @@ namespace RT64 {
@@ -5789,7 +5838,21 @@ index b3a4f94..c044fe2 100644
      }
  
      RasterShaderCache::CompilationThread::~CompilationThread() {
-@@ -214,7 +215,7 @@ namespace RT64 {
+@@ -136,11 +137,13 @@ namespace RT64 {
+                     shaderCache->device->savePipelineCache();
+                 }
+ 
++#ifndef RS64_RELEASE
+                 constexpr int64_t StatsIntervalMs = 30000;
+                 int64_t statsMs = shaderCache->statsLoggedMs.load();
+                 if (idle && ((nowMs - statsMs) >= StatsIntervalMs) && shaderCache->statsLoggedMs.compare_exchange_strong(statsMs, nowMs)) {
+                     fprintf(stderr, "[shader-cache] %u compiled, longest %.1f ms\n", shaderCache->compiledCount.load(), shaderCache->longestCompileUs.load() / 1000.0);
+                 }
++#endif
+             }
+ 
+             if (fromWarmup) {
+@@ -214,7 +217,7 @@ namespace RT64 {
          // The cache key covers the shader code, spec constants and register base only, so an empty layout gives the same entries the game uses.
          std::unique_ptr<RenderPipelineLayout> pipelineLayout = device->createPipelineLayout(RenderPipelineLayoutDesc());
          OptimizerCacheSPIRV optimizerCache;
@@ -5798,7 +5861,17 @@ index b3a4f94..c044fe2 100644
  
          std::atomic<uint32_t> nextIndex = 0;
          std::atomic<uint32_t> doneCount = 0;
-@@ -307,14 +308,20 @@ namespace RT64 {
+@@ -277,7 +280,9 @@ namespace RT64 {
+         RasterShaderCache *self = this;
+         activeShaderCache.compare_exchange_strong(self, nullptr);
+         compilationThreads.clear();
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[shader-cache] %u compiled this run, longest %.1f ms\n", compiledCount.load(), longestCompileUs.load() / 1000.0);
++#endif
+     }
+ 
+     void RasterShaderCache::getCompileStatus(uint32_t &pending, uint32_t &compiled) {
+@@ -307,14 +312,20 @@ namespace RT64 {
          this->shaderFormat = shaderFormat;
          this->multisampling = multisampling;
  
@@ -5821,7 +5894,7 @@ index b3a4f94..c044fe2 100644
          }
  
          // Combinations are recorded as otherMode L/H, combiner L/H, flags. Without an ubershader the lists seen in earlier sessions are
-@@ -324,11 +331,11 @@ namespace RT64 {
+@@ -324,11 +335,11 @@ namespace RT64 {
          if (const char *recordPath = std::getenv("ROGUESQ_RECORD_SHADER_COMBOS")) {
              comboPath = recordPath;
          }
@@ -5835,7 +5908,7 @@ index b3a4f94..c044fe2 100644
              const char *cacheDirectory = (shaderFormat == RenderShaderFormat::SPIRV) ? "vulkan_shader_cache" : "d3d12_shader_cache";
              std::error_code ec;
              std::filesystem::create_directories(cacheDirectory, ec);
-@@ -376,6 +383,16 @@ namespace RT64 {
+@@ -376,6 +387,16 @@ namespace RT64 {
      }
  
      void RasterShaderCache::submit(const ShaderDescription &desc, bool warmup) {
@@ -5904,7 +5977,7 @@ index 297e1b5..5d21982 100644
  
      RSPProcessor::~RSPProcessor() { }
 diff --git a/src/render/rt64_shader_library.cpp b/src/render/rt64_shader_library.cpp
-index e5536f3..9ee9399 100644
+index e5536f3..c79ad8a 100644
 --- a/src/render/rt64_shader_library.cpp
 +++ b/src/render/rt64_shader_library.cpp
 @@ -10,6 +10,9 @@
@@ -6374,7 +6447,18 @@ index e5536f3..9ee9399 100644
          inputs.fullScreenVertexShader = fullScreenVertexShader.get();
  
          // Smallest shaders first: the sun shadows are the ones a slow driver can spend minutes on.
-@@ -1381,7 +1434,7 @@ namespace RT64 {
+@@ -1339,8 +1392,10 @@ namespace RT64 {
+             return;
+         }
+ 
++#ifndef RS64_RELEASE
+         const double seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startTime).count();
+         std::fprintf(stderr, "[RT64] ray tracing shaders built in %.1f s\n", seconds);
++#endif
+ 
+         {
+             const std::scoped_lock lock(mutex);
+@@ -1381,7 +1436,7 @@ namespace RT64 {
      }
  
      void RS64TracedShadows::build(const RS64TracedInputs &inputs) {
@@ -6383,7 +6467,7 @@ index e5536f3..9ee9399 100644
          RenderDevice *device = inputs.device;
          const RenderShaderFormat shaderFormat = inputs.shaderFormat;
          RenderPipelineLayoutBuilder layoutBuilder;
-@@ -1518,7 +1571,7 @@ namespace RT64 {
+@@ -1518,7 +1573,7 @@ namespace RT64 {
  
      // Shadowed point lights: the light pass with one RayQuery per ranked light, same blends as rs64Lights.
      void RS64TracedLights::build(const RS64TracedInputs &inputs) {
@@ -6392,7 +6476,7 @@ index e5536f3..9ee9399 100644
          RenderDevice *device = inputs.device;
          const RenderShaderFormat shaderFormat = inputs.shaderFormat;
          rs64LightsShadowed.pipelineLayout = inputs.createLayout();
-@@ -1560,7 +1613,7 @@ namespace RT64 {
+@@ -1560,7 +1615,7 @@ namespace RT64 {
      }
  
      void RS64TracedFog::build(const RS64TracedInputs &inputs) {
@@ -6402,7 +6486,7 @@ index e5536f3..9ee9399 100644
          const RenderShaderFormat shaderFormat = inputs.shaderFormat;
  
 diff --git a/src/render/rt64_texture_cache.cpp b/src/render/rt64_texture_cache.cpp
-index 5ff6ff3..05edc4d 100644
+index 5ff6ff3..19a2cab 100644
 --- a/src/render/rt64_texture_cache.cpp
 +++ b/src/render/rt64_texture_cache.cpp
 @@ -18,6 +18,9 @@
@@ -6433,7 +6517,20 @@ index 5ff6ff3..05edc4d 100644
          auto it = accessList.rbegin();
          while (it != accessList.rend()) {
              assert(submissionFrame >= it->second);
-@@ -1330,6 +1344,9 @@ namespace RT64 {
+@@ -575,10 +589,12 @@ namespace RT64 {
+         static const bool forced = rs64env::on("ROGUESQ_UNPACK_BC_TEXTURES");
+         const bool unpack = forced || !device->getCapabilities().textureCompressionBC;
+ 
++#ifndef RS64_RELEASE
+         static std::once_flag logged;
+         if (unpack) {
+             std::call_once(logged, []() { fprintf(stderr, "[RT64] unpacking BC compressed replacement textures on the CPU\n"); });
+         }
++#endif
+ 
+         return unpack;
+     }
+@@ -1330,6 +1346,9 @@ namespace RT64 {
      }
  
      void TextureCache::waitForGPUUploads() {

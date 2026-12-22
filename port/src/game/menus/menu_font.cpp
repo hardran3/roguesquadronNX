@@ -378,6 +378,8 @@ void ensure_menu_period(uint8_t* rdram)
         s_made.push_back(std::move(made));
     }
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[menu] italic font: period, period-wide blank, caret, arrows and lock made\n");
+#endif
 }
 }

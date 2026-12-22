@@ -847,12 +847,14 @@ namespace RT64 {
         plume::SetDeko3DShaderCache(&rs64Deko3DCacheLookup, &rs64Deko3DCacheStore);
         const size_t comboCount = sizeof(rs64RasterVariantCombos) / sizeof(rs64RasterVariantCombos[0]);
         const size_t entryCount = sizeof(rs64RasterVariantEntries) / sizeof(rs64RasterVariantEntries[0]);
+#ifndef RS64_RELEASE
         std::fprintf(stderr, "[shader-spec] embedded DKSH cache: %zu combos, %zu variants, %zu bytes; uamFlags=1471\n",
             comboCount, entryCount, sizeof(rs64RasterVariantData));
         std::fprintf(stderr, "[deko3d] test options: cachedCommands=%d tiledCache=%d mergeBarriers=%d leanBarriers=%d depthCompression=%d zcull=%d\n",
             options.cachedCommands, options.tiledCache, options.mergeBarriers, options.leanBarriers,
             options.depthCompression, options.zcull);
         std::fflush(stderr);
+#endif
     }
 
     bool rs64PrecompiledRasterCombo(const ShaderDescription &desc) {
@@ -873,7 +875,7 @@ namespace RT64 {
             unsigned(desc.otherMode.L), unsigned(desc.otherMode.H),
             unsigned(desc.colorCombiner.L), unsigned(desc.colorCombiner.H), unsigned(desc.flags.value));
         if (file == nullptr) {
-            file = std::fopen("sdmc:/switch/rs64recomp/missing_shader_combos.txt", "a");
+            file = std::fopen("sdmc:/switch/rs64recomp/logs/missing_shader_combos.txt", "a");
         }
         if (file != nullptr) {
             std::fputs(line, file);
