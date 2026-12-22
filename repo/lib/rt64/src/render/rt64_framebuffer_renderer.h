@@ -399,8 +399,8 @@ namespace RT64 {
             bool chunksWordsPending = true;
             static constexpr uint32_t MaxLods = 8;
             uint32_t lodBase[MaxLods] = {}, lodCount[MaxLods] = {};
-            // The water draw's visible blocks in gChunks.
-            uint32_t waterBase = 0, waterCount = 0;
+            // The water draw's visible blocks in gChunks: near blocks (per-cell quads), then far blocks (one quad per block, fog colour only).
+            uint32_t waterBase = 0, waterCount = 0, waterFarBase = 0, waterFarCount = 0;
             // Per chunk: ground height range (record units), for frustum culling.
             std::vector<int32_t> chunkMinH, chunkMaxH;
             std::unique_ptr<RS64TerrainDescriptorSet> set;

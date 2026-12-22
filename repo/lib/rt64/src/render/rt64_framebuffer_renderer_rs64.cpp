@@ -2289,13 +2289,24 @@ namespace RT64 {
         }
 
         // The water draw in chunk-sized blocks over the map plus its margin. A block inside the map with no water draws nothing; the perimeter reaches past any far plane, so it always stays.
+        // Near blocks (any cell less than 16 cells past the map edge) keep the per-cell quads. Far blocks (every cell 16+ cells past the edge) list after them
+        // and draw one quad per block: there the water pixel shader's fog is 1, so the colour is exactly the fog colour (RS64TerrainVS/PS far ring, run 170).
         const int32_t margin = rs64lights::TerrainWaterMargin;
         const uint32_t blocksX = (m.width + 2 * margin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells;
         const uint32_t blocksZ = (m.height + 2 * margin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells;
         const float waterH = float(rs64TerrainFrame.waterLevel) * 16.0f;
         const float groundMin = float(*std::min_element(g.chunkMinH.begin(), g.chunkMinH.end())), groundMax = float(*std::max_element(g.chunkMaxH.begin(), g.chunkMaxH.end()));
         const float waterY0 = (std::min(groundMin, waterH) - 16.0f) * hs, waterY1 = (std::max(groundMax, waterH) + 16.0f) * hs;
-        g.waterBase = uint32_t(packed.size());
+        // Smallest distance (cells) past the map edge of any point of a block on one axis: the block covers [col, col + chunkCells].
+        const auto minPast = [](int32_t col, int32_t mapSize) {
+            if ((col + int32_t(RS64TerrainChunkCells)) <= 0) {
+                return -(col + int32_t(RS64TerrainChunkCells));
+            }
+            return (col >= mapSize) ? (col - mapSize) : 0;
+        };
+        thread_local std::vector<uint32_t> waterNear, waterFar;
+        waterNear.clear();
+        waterFar.clear();
         for (uint32_t bz = 0; bz < blocksZ; ++bz) {
             for (uint32_t bx = 0; bx < blocksX; ++bx) {
                 const int32_t col = int32_t(bx * RS64TerrainChunkCells) - margin, row = int32_t(bz * RS64TerrainChunkCells) - margin;
@@ -2316,12 +2327,18 @@ namespace RT64 {
                 const float blockX = (float(col) - rs64TerrainCB.originX) * 512.0f + rs64TerrainCB.offsetX;
                 const float blockZ = (float(row) - rs64TerrainCB.originZ) * 512.0f + rs64TerrainCB.offsetZ;
                 if (perimeter || !boxCulled(blockX, blockZ, float(RS64TerrainChunkCells) * 512.0f, waterY0, waterY1)) {
-                    packed.push_back(bz * blocksX + bx);
+                    const int32_t past = std::max(minPast(col, int32_t(m.width)), minPast(row, int32_t(m.height)));
+                    ((past >= 16) ? waterFar : waterNear).push_back(bz * blocksX + bx);
                 }
             }
         }
 
+        g.waterBase = uint32_t(packed.size());
+        packed.insert(packed.end(), waterNear.begin(), waterNear.end());
         g.waterCount = uint32_t(packed.size()) - g.waterBase;
+        g.waterFarBase = uint32_t(packed.size());
+        packed.insert(packed.end(), waterFar.begin(), waterFar.end());
+        g.waterFarCount = uint32_t(packed.size()) - g.waterFarBase;
 
         // Sized for the most any frame can list, so the buffer is not replaced while earlier frames still read it. The skirt draw's block cell
         // words live after the lists at RS64TerrainCellWordsBase and are written only when the map or the buffer changes.
@@ -2502,6 +2519,19 @@ namespace RT64 {
         worker->commandList->setPipeline((packs ? shaderLibrary->rs64TerrainWaterPacks : shaderLibrary->rs64TerrainWater).pipeline.get());
         worker->commandList->setGraphicsPushConstants(0, &cb);
         worker->commandList->drawInstanced(RS64TerrainChunkCells * RS64TerrainChunkCells * 6, g.waterCount, 0, 0);
+
+        // The far outer ring: one quad per block at the water level. The pixel shader returns the fog colour, which is what the per-cell water is 16 cells
+        // past the map edge. With fogClip the per-cell water there is discarded, so the far ring is not drawn either.
+        if ((g.waterFarCount > 0) && (cb.fogClip == 0)) {
+            cb.water = 3; // bit 0: water draw, bit 1: far ring quad per block (RS64TerrainVS/PS)
+            cb.chunkListBase = g.waterFarBase;
+            if (s_log) {
+                std::fprintf(stderr, "[terrain-sub] #%u waterFar chunkListBase=%u instances=%u verts=6 waterMargin=%u\n",
+                    s_logCount - 1, cb.chunkListBase, g.waterFarCount, uint32_t(rs64lights::TerrainWaterMargin));
+            }
+            worker->commandList->setGraphicsPushConstants(0, &cb);
+            worker->commandList->drawInstanced(6, g.waterFarCount, 0, 0);
+        }
     }
 
     void FramebufferRenderer::recordRS64TerrainBLAS(RenderWorker *worker) {

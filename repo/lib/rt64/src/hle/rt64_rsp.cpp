@@ -26,6 +26,18 @@ namespace RT64 {
 
     constexpr float DepthRange = 1024.0f;
 
+    // Run 162/163: face draw-push (`drawIndexedTriPair`) profile accumulators. Log only, on with ROGUESQ_LOG_FACE_PROF=1.
+    // begin/clip/chk/emit/fall are the run 162 parts; bfb..btail split beginTriBatch; the r* fields count the first
+    // pairFast failure reason per call (noclip = clipFast or flags pointer, tile = tileCount>1, scis = no scissor,
+    // far/near/guard = clip flag bit, world = worldIndices differ, wrap = wrap-drop bound).
+    struct TriPairAcc {
+        uint64_t n = 0, fast = 0, fall = 0, wide = 0, begin = 0, clip = 0, chk = 0, emit = 0, fallNs = 0;
+        uint64_t bfb = 0, bproj = 0, btex = 0, bds = 0, btail = 0, bflush = 0, bdsload = 0;
+        uint64_t rNoClipFast = 0, rTile = 0, rScis = 0, rFlagFar = 0, rFlagNear = 0, rFlagGuard = 0, rWorld = 0, rWrap = 0;
+    };
+    static TriPairAcc g_tpAcc;
+    static bool g_tpInPair = false;
+
     RSP::RSP(State *state) {
         this->state = state;
 
@@ -1447,7 +1459,11 @@ namespace RT64 {
         batch.doubleSided = !f5Cull && (batch.geometryMode & cullBothMask) == cullBothMask;
         batch.cullTestMask = f5Cull ? (cullBothMask & ~cullFrontMask) : cullBothMask;
 
+        static const bool s_tpOn = rs64env::on("ROGUESQ_LOG_FACE_PROF", false);
+        const bool tp = s_tpOn && g_tpInPair;
+        const auto tb0 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         state->rdp->checkFramebufferPair();
+        const auto tb1 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         // We must add the current projection again if we're not in the right state.
         const int workloadCursor = state->ext.workloadQueue->writeCursor;
@@ -1455,9 +1471,11 @@ namespace RT64 {
         FramebufferPair &fbPair = workload.fbPairs[workload.currentFramebufferPairIndex()];
         const Projection::Type projType = getCurrentProjectionType();
         if (!fbPair.inProjection(curViewProjIndex, projType)) {
+            if (tp) g_tpAcc.bflush++;
             state->flush();
             addCurrentProjection(projType);
         }
+        const auto tb2 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         // Check if the texture needs to be updated.
         auto &drawCall = state->drawCall;
@@ -1467,16 +1485,27 @@ namespace RT64 {
             drawCall.textureLevels = textureState.levels;
             state->updateDrawStatusAttribute(DrawAttribute::Texture);
         }
+        const auto tb3 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         if (state->checkDrawState()) {
+            if (tp) g_tpAcc.bdsload++;
             state->loadDrawState();
         }
+        const auto tb4 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         batch.workload = &workload;
         batch.fbPair = &fbPair;
         batch.swapIndices = !f5Cull && (batch.geometryMode & cullBothMask) == cullFrontMask;
         batch.usesCulling = !batch.doubleSided && (batch.geometryMode & batch.cullTestMask) != 0;
         batch.zUpd = otherModeStack[otherModeStackSize - 1].zUpd();
+        if (tp) {
+            const auto tb5 = std::chrono::steady_clock::now();
+            auto bns = [](const std::chrono::steady_clock::time_point &a, const std::chrono::steady_clock::time_point &b) {
+                return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
+            };
+            g_tpAcc.bfb += bns(tb0, tb1); g_tpAcc.bproj += bns(tb1, tb2); g_tpAcc.btex += bns(tb2, tb3);
+            g_tpAcc.bds += bns(tb3, tb4); g_tpAcc.btail += bns(tb4, tb5);
+        }
         return batch;
     }
 
@@ -1754,6 +1783,32 @@ namespace RT64 {
     }
 
     void RSP::drawIndexedTriPair(uint32_t a0, uint32_t b0, uint32_t c0, int32_t a1, int32_t b1, int32_t c1) {
+        // Run 162: split the draw-push cost (tri part of [faceprof]) into beginTriBatch, clip setup, pairFast checks,
+        // fast emit and the fallback path. Requires ROGUESQ_LOG_FACE_PROF=1. Log only.
+        static const bool s_tpOn = rs64env::on("ROGUESQ_LOG_FACE_PROF", false);
+        TriPairAcc &s_tp = g_tpAcc;
+        auto tpNs = [](const std::chrono::steady_clock::time_point &a, const std::chrono::steady_clock::time_point &b) {
+            return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
+        };
+        auto tpReport = []() {
+            if (g_tpAcc.n >= 3000) {
+                const TriPairAcc &a = g_tpAcc;
+                const double dn = double(a.n);
+                std::fprintf(stderr, "[tripair] n=%llu avg=%.2fus begin=%.2f clip=%.2f chk=%.2f emit=%.2f fall=%.2f | fast=%llu fallN=%llu wide=%llu | bfb=%.2f bproj=%.2f btex=%.2f bds=%.2f btail=%.2f | bflush=%llu bdsload=%llu | fail: noclip=%llu tile=%llu scis=%llu far=%llu near=%llu guard=%llu world=%llu wrap=%llu\n",
+                    (unsigned long long)a.n, double(a.begin + a.clip + a.chk + a.emit + a.fallNs) / dn / 1000.0,
+                    double(a.begin) / dn / 1000.0, double(a.clip) / dn / 1000.0, double(a.chk) / dn / 1000.0,
+                    double(a.emit) / dn / 1000.0, double(a.fallNs) / dn / 1000.0,
+                    (unsigned long long)a.fast, (unsigned long long)a.fall, (unsigned long long)a.wide,
+                    double(a.bfb) / dn / 1000.0, double(a.bproj) / dn / 1000.0, double(a.btex) / dn / 1000.0,
+                    double(a.bds) / dn / 1000.0, double(a.btail) / dn / 1000.0,
+                    (unsigned long long)a.bflush, (unsigned long long)a.bdsload,
+                    (unsigned long long)a.rNoClipFast, (unsigned long long)a.rTile, (unsigned long long)a.rScis,
+                    (unsigned long long)a.rFlagFar, (unsigned long long)a.rFlagNear, (unsigned long long)a.rFlagGuard,
+                    (unsigned long long)a.rWorld, (unsigned long long)a.rWrap);
+                g_tpAcc = TriPairAcc{};
+            }
+        };
+        const auto tp0 = s_tpOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         const bool two = (a1 >= 0);
         uint32_t lo = std::min(a0, std::min(b0, c0));
         uint32_t hi = std::max(a0, std::max(b0, c0));
@@ -1762,15 +1817,20 @@ namespace RT64 {
             hi = std::max(hi, uint32_t(std::max(a1, std::max(b1, c1))));
         }
         if ((hi - lo) >= 8) {
+            if (s_tpOn) s_tp.wide++;
             drawIndexedTri(a0, b0, c0);
             if (two) {
                 drawIndexedTri(uint32_t(a1), uint32_t(b1), uint32_t(c1));
             }
             return;
         }
+        g_tpInPair = s_tpOn;
         TriBatch batch = beginTriBatch();
+        g_tpInPair = false;
+        const auto tp1 = s_tpOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         uint8_t clipFlags[8] = {};
         setupTriBatchClip(batch, lo, hi - lo + 1, clipFlags);
+        const auto tp2 = s_tpOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 
         // Run 113: one or two quads whose vertices have no clip flags and share one world matrix use the same
         // lean triangle emit as the terrain grid (no wrap/clip-cache/texcoord-tile loop per triangle).
@@ -1780,10 +1840,20 @@ namespace RT64 {
         auto &drawCall = state->drawCall;
         auto &worldIndices = workload.drawData.worldIndices;
         bool pairFast = batch.clipFast && (batch.clipFlags != nullptr) && (span <= 8) && (drawCall.tileCount <= 1) && (state->rdp->scissorStackSize > 0);
+        if (s_tpOn && !pairFast) {
+            if (!batch.clipFast || (batch.clipFlags == nullptr)) s_tp.rNoClipFast++;
+            else if (drawCall.tileCount > 1) s_tp.rTile++;
+            else s_tp.rScis++;
+        }
         if (pairFast) {
             for (uint32_t k = 0; k < span; ++k) {
                 if (clipFlags[k] != 0) {
                     pairFast = false;
+                    if (s_tpOn) {
+                        if (clipFlags[k] & 1u) s_tp.rFlagFar++;
+                        if (clipFlags[k] & 2u) s_tp.rFlagNear++;
+                        if (clipFlags[k] & 4u) s_tp.rFlagGuard++;
+                    }
                     break;
                 }
             }
@@ -1796,6 +1866,7 @@ namespace RT64 {
             for (uint32_t k = 1; k < span; ++k) {
                 if (worldIndices[pairGlobal[k]] != sharedWorld) {
                     pairFast = false;
+                    if (s_tpOn) s_tp.rWorld++;
                     break;
                 }
             }
@@ -1817,9 +1888,11 @@ namespace RT64 {
                 }
                 if (((mx0 - mn0) > 49152.0f) || ((mx1 - mn1) > 49152.0f) || ((mx2 - mn2) > 49152.0f)) {
                     pairFast = false;
+                    if (s_tpOn) s_tp.rWrap++;
                 }
             }
         }
+        const auto tp3 = s_tpOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         if (pairFast) {
             auto &posScreen = workload.drawData.posScreen;
             auto &tcFloats = workload.drawData.tcFloats;
@@ -1900,11 +1973,23 @@ namespace RT64 {
                 tile0->maxTexcoord.x = std::max(tile0->maxTexcoord.x, tileMaxX);
                 tile0->maxTexcoord.y = std::max(tile0->maxTexcoord.y, tileMaxY);
             }
+            if (s_tpOn) {
+                const auto tpE = std::chrono::steady_clock::now();
+                s_tp.n++; s_tp.fast++;
+                s_tp.begin += tpNs(tp0, tp1); s_tp.clip += tpNs(tp1, tp2); s_tp.chk += tpNs(tp2, tp3); s_tp.emit += tpNs(tp3, tpE);
+                tpReport();
+            }
             return;
         }
         drawPreparedTri(batch, a0, b0, c0, false, nullptr);
         if (two) {
             drawPreparedTri(batch, uint32_t(a1), uint32_t(b1), uint32_t(c1), false, nullptr);
+        }
+        if (s_tpOn) {
+            const auto tpE = std::chrono::steady_clock::now();
+            s_tp.n++; s_tp.fall++;
+            s_tp.begin += tpNs(tp0, tp1); s_tp.clip += tpNs(tp1, tp2); s_tp.chk += tpNs(tp2, tp3); s_tp.fallNs += tpNs(tp3, tpE);
+            tpReport();
         }
     }
 

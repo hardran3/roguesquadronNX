@@ -43,6 +43,11 @@ static const float kFogClipFadeStart = 0.75f;
 // The water draw also tints toward the sky at grazing angles and adds the sun's glint, in camera space.
 float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in float2 vUV : TEXCOORD0, nointerpolation in uint vLayer : LAYER,
     in float3 vViewPos : TEXCOORD1, nointerpolation in float3 vNormal : TEXCOORD2, nointerpolation in float3 vSunDir : TEXCOORD3, in float2 vLattice : TEXCOORD4, in float2 vEdge : TEXCOORD5) : SV_TARGET {
+    // Far outer-ring water (RS64TerrainCB.water bit 1): every pixel is 16+ cells past the map edge, where the water below fades to fog = 1.
+    if ((gTerrain.water & 2u) != 0) {
+        return float4(gTerrain.fogColor.rgb, 1.0f);
+    }
+
     const float2 st = vUV * 64.0f - 0.5f;
     const int2 p0 = int2(floor(st));
     const float2 t = st - float2(p0);

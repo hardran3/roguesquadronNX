@@ -660,7 +660,7 @@ index 7066f3c..44be353 100644
      });
  
 diff --git a/src/gbi/rt64_gbi_f3dfactor5.cpp b/src/gbi/rt64_gbi_f3dfactor5.cpp
-index 764bcd4..b5afb2b 100644
+index 764bcd4..39d1852 100644
 --- a/src/gbi/rt64_gbi_f3dfactor5.cpp
 +++ b/src/gbi/rt64_gbi_f3dfactor5.cpp
 @@ -2393,29 +2393,55 @@ namespace RT64 {
@@ -994,43 +994,56 @@ index 764bcd4..b5afb2b 100644
                  f5_count_auto(state, 3);
                  if (f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) > 1 || f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) < 0) {
                      f5_hud_probe_slot(state, (f5_ring_buffer(s_mv_last_w1 & 0x00FFFFFFu) < 0) ? "face-fixedmtx" : "face-ring2", F5_FACE_SLOT, n);
-@@ -4662,8 +4751,12 @@ namespace RT64 {
+@@ -4661,10 +4750,18 @@ namespace RT64 {
+                 if (backdropTile) {
                      state->rdp->setTile(rtile, savedTile.fmt, savedTile.siz, savedTile.line, savedTile.tmem, savedTile.palette, savedTile.cmt | G_TX_CLAMP, savedTile.cms | G_TX_CLAMP, savedTile.maskt, savedTile.masks, savedTile.shiftt, savedTile.shifts);
                  }
++                const auto fpD1 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                  f5_flipbook_mark(state, flipId);
 -                state->rsp->drawIndexedTri(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2);
 -                if (n == 4) state->rsp->drawIndexedTri(F5_FACE_SLOT, F5_FACE_SLOT + 2, F5_FACE_SLOT + 3);
++                const auto fpD2 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +                if (n == 4) {
 +                    state->rsp->drawIndexedTriPair(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2, F5_FACE_SLOT, F5_FACE_SLOT + 2, F5_FACE_SLOT + 3);
 +                }
 +                else {
 +                    state->rsp->drawIndexedTriPair(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2, -1, -1, -1);
 +                }
++                const auto fpD3 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                  f5_flipbook_mark(state, 0);
++                const auto fpD4 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                  if (backdropTile) {
                      state->rdp->setTile(rtile, savedTile.fmt, savedTile.siz, savedTile.line, savedTile.tmem, savedTile.palette, savedTile.cmt, savedTile.cms, savedTile.maskt, savedTile.masks, savedTile.shiftt, savedTile.shifts);
-@@ -4688,6 +4781,26 @@ namespace RT64 {
+                 }
+@@ -4688,6 +4785,33 @@ namespace RT64 {
                      state->rsp->fog = savedFog;
                      state->rsp->fogChanged = true;
                  }
 +                if (s_fprofOn) {
 +                    const auto fpE = std::chrono::steady_clock::now();
 +                    static uint64_t s_n = 0, s_prep = 0, s_sv = 0, s_widen = 0, s_flat = 0, s_draw = 0, s_flatN = 0, s_flatGroupN = 0;
++                    static uint64_t s_dprep = 0, s_flip = 0, s_tri = 0, s_flip0 = 0, s_dpost = 0;
 +                    auto fpNs = [](const std::chrono::steady_clock::time_point &a, const std::chrono::steady_clock::time_point &b) {
 +                        return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
 +                    };
 +                    s_prep += fpNs(fp0, fpA); s_sv += fpNs(fpA, fpB); s_widen += fpNs(fpB, fpC); s_flat += fpNs(fpC, fpD); s_draw += fpNs(fpD, fpE);
++                    // draw split: dprep = housekeeping before the mark, flip = flipbook mark(flipId), tri = drawIndexedTriPair,
++                    // flip0 = flipbook mark(0), dpost = tile/otherMode/matrix restore.
++                    s_dprep += fpNs(fpD, fpD1); s_flip += fpNs(fpD1, fpD2); s_tri += fpNs(fpD2, fpD3); s_flip0 += fpNs(fpD3, fpD4); s_dpost += fpNs(fpD4, fpE);
 +                    s_n++;
 +                    if (flattened) s_flatN++;
 +                    if (flatGroup) s_flatGroupN++;
 +                    if (s_n >= 3000) {
 +                        const double dn = double(s_n);
-+                        std::fprintf(stderr, "[faceprof] n=%llu avg=%.2fus prep=%.2f setv=%.2f widen=%.2f flat=%.2f draw=%.2f | flattened=%llu flatGroup=%llu\n",
++                        std::fprintf(stderr, "[faceprof] n=%llu avg=%.2fus prep=%.2f setv=%.2f widen=%.2f flat=%.2f draw=%.2f | dprep=%.2f flip=%.2f tri=%.2f flip0=%.2f dpost=%.2f | flattened=%llu flatGroup=%llu\n",
 +                            (unsigned long long)s_n, double(s_prep + s_sv + s_widen + s_flat + s_draw) / dn / 1000.0,
 +                            double(s_prep) / dn / 1000.0, double(s_sv) / dn / 1000.0, double(s_widen) / dn / 1000.0,
 +                            double(s_flat) / dn / 1000.0, double(s_draw) / dn / 1000.0,
++                            double(s_dprep) / dn / 1000.0, double(s_flip) / dn / 1000.0, double(s_tri) / dn / 1000.0,
++                            double(s_flip0) / dn / 1000.0, double(s_dpost) / dn / 1000.0,
 +                            (unsigned long long)s_flatN, (unsigned long long)s_flatGroupN);
 +                        s_n = s_prep = s_sv = s_widen = s_flat = s_draw = s_flatN = s_flatGroupN = 0;
++                        s_dprep = s_flip = s_tri = s_flip0 = s_dpost = 0;
 +                    }
 +                }
              }
@@ -2464,7 +2477,7 @@ index 2b77f8f..72da12d 100644
  
      // Where the game's terrain map is (tile-index array, tile table, packed size) and the level it is for.
 diff --git a/src/hle/rt64_rsp.cpp b/src/hle/rt64_rsp.cpp
-index 9d87e76..93f4e32 100644
+index 9d87e76..7e14038 100644
 --- a/src/hle/rt64_rsp.cpp
 +++ b/src/hle/rt64_rsp.cpp
 @@ -6,7 +6,9 @@
@@ -2477,7 +2490,26 @@ index 9d87e76..93f4e32 100644
  
  #include "../include/rt64_extended_gbi.h"
  #include "common/rt64_common.h"
-@@ -376,6 +378,18 @@ namespace RT64 {
+@@ -24,6 +26,18 @@ namespace RT64 {
+ 
+     constexpr float DepthRange = 1024.0f;
+ 
++    // Run 162/163: face draw-push (`drawIndexedTriPair`) profile accumulators. Log only, on with ROGUESQ_LOG_FACE_PROF=1.
++    // begin/clip/chk/emit/fall are the run 162 parts; bfb..btail split beginTriBatch; the r* fields count the first
++    // pairFast failure reason per call (noclip = clipFast or flags pointer, tile = tileCount>1, scis = no scissor,
++    // far/near/guard = clip flag bit, world = worldIndices differ, wrap = wrap-drop bound).
++    struct TriPairAcc {
++        uint64_t n = 0, fast = 0, fall = 0, wide = 0, begin = 0, clip = 0, chk = 0, emit = 0, fallNs = 0;
++        uint64_t bfb = 0, bproj = 0, btex = 0, bds = 0, btail = 0, bflush = 0, bdsload = 0;
++        uint64_t rNoClipFast = 0, rTile = 0, rScis = 0, rFlagFar = 0, rFlagNear = 0, rFlagGuard = 0, rWorld = 0, rWrap = 0;
++    };
++    static TriPairAcc g_tpAcc;
++    static bool g_tpInPair = false;
++
+     RSP::RSP(State *state) {
+         this->state = state;
+ 
+@@ -376,6 +390,18 @@ namespace RT64 {
          memcpy(&vertices[dstIndex], dlVerts, sizeof(Vertex) * vtxCount);
          setVertexCommon<true, sizeof(Vertex)>(rdramAddress, dstIndex, dstIndex + vtxCount);
      }
@@ -2496,7 +2528,7 @@ index 9d87e76..93f4e32 100644
      
      void RSP::setVertexPD(uint32_t address, uint32_t vtxCount, uint32_t dstIndex) {
          if ((dstIndex >= RSP_MAX_VERTICES) || ((dstIndex + vtxCount) > RSP_MAX_VERTICES)) {
-@@ -676,62 +690,84 @@ namespace RT64 {
+@@ -676,62 +702,84 @@ namespace RT64 {
          auto &posTransformed = workload.drawData.posTransformed;
          auto &posScreen = workload.drawData.posScreen;
          const auto &mvp = modelViewProjMatrix;
@@ -2614,7 +2646,7 @@ index 9d87e76..93f4e32 100644
              }
          }
      }
-@@ -1173,6 +1209,33 @@ namespace RT64 {
+@@ -1173,6 +1221,33 @@ namespace RT64 {
      // normal on-screen geometry keeps its exact prior path and the GPU guard band handles mild
      // edge-straddling. The far plane z <= w is clipped too, as the F5 ucode does (trivial reject + clipper overlay);
      // the GPU's own depth clip sits at ndc 513/511 with the 1/1024 depth mapping, so geometry past the far plane survived. ROGUESQ_F5_FAR_CLIP=0 disables.
@@ -2648,7 +2680,7 @@ index 9d87e76..93f4e32 100644
      bool RSP::clipTriangle(Workload &workload, FramebufferPair &fbPair, const uint32_t globalIndices[3], uint32_t geometryMode, bool doubleSided, uint32_t cullTestMask) {
          auto &drawCall = state->drawCall;
          auto &minMatrix = drawCall.minWorldMatrix;
-@@ -1249,6 +1312,9 @@ namespace RT64 {
+@@ -1249,6 +1324,9 @@ namespace RT64 {
          static const bool s_domeNearDrop = rs64env::on("ROGUESQ_F5_DOME_NEAR_DROP", true);
          if (anyNear && isDomeTri && s_domeNearDrop) return true;
  
@@ -2658,7 +2690,7 @@ index 9d87e76..93f4e32 100644
          if (extreme) {
              // Signed distance to near and the guard-band lateral planes; clipping at |x| = w cut the sky at the 4:3 edge once widescreen widens the view.
              auto planeDist = [guardX, farDepth, perspective, nearW, &vrFarPlane](const hlslpp::float4 &p, int plane) -> float {
-@@ -1365,23 +1431,24 @@ namespace RT64 {
+@@ -1365,32 +1443,39 @@ namespace RT64 {
          return false;
      }
  
@@ -2682,28 +2714,59 @@ index 9d87e76..93f4e32 100644
 +        batch.doubleSided = !f5Cull && (batch.geometryMode & cullBothMask) == cullBothMask;
 +        batch.cullTestMask = f5Cull ? (cullBothMask & ~cullFrontMask) : cullBothMask;
  
++        static const bool s_tpOn = rs64env::on("ROGUESQ_LOG_FACE_PROF", false);
++        const bool tp = s_tpOn && g_tpInPair;
++        const auto tb0 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
          state->rdp->checkFramebufferPair();
 -        
++        const auto tb1 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +
          // We must add the current projection again if we're not in the right state.
          const int workloadCursor = state->ext.workloadQueue->writeCursor;
          Workload &workload = state->ext.workloadQueue->workloads[workloadCursor];
-@@ -1405,14 +1472,29 @@ namespace RT64 {
+         FramebufferPair &fbPair = workload.fbPairs[workload.currentFramebufferPairIndex()];
+         const Projection::Type projType = getCurrentProjectionType();
+         if (!fbPair.inProjection(curViewProjIndex, projType)) {
++            if (tp) g_tpAcc.bflush++;
+             state->flush();
+             addCurrentProjection(projType);
+         }
++        const auto tb2 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+ 
+         // Check if the texture needs to be updated.
+         auto &drawCall = state->drawCall;
+@@ -1400,19 +1485,45 @@ namespace RT64 {
+             drawCall.textureLevels = textureState.levels;
+             state->updateDrawStatusAttribute(DrawAttribute::Texture);
+         }
++        const auto tb3 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+ 
+         if (state->checkDrawState()) {
++            if (tp) g_tpAcc.bdsload++;
              state->loadDrawState();
          }
- 
--        const bool usesShade = geometryMode & G_SHADE;
--        const bool usesLighting = geometryMode & G_LIGHTING;
--        const bool usesFog = geometryMode & G_FOG;
--        const bool computeSmoothNormals = !usesLighting;
++        const auto tb4 = tp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
++
 +        batch.workload = &workload;
 +        batch.fbPair = &fbPair;
 +        batch.swapIndices = !f5Cull && (batch.geometryMode & cullBothMask) == cullFrontMask;
 +        batch.usesCulling = !batch.doubleSided && (batch.geometryMode & batch.cullTestMask) != 0;
 +        batch.zUpd = otherModeStack[otherModeStackSize - 1].zUpd();
++        if (tp) {
++            const auto tb5 = std::chrono::steady_clock::now();
++            auto bns = [](const std::chrono::steady_clock::time_point &a, const std::chrono::steady_clock::time_point &b) {
++                return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
++            };
++            g_tpAcc.bfb += bns(tb0, tb1); g_tpAcc.bproj += bns(tb1, tb2); g_tpAcc.btex += bns(tb2, tb3);
++            g_tpAcc.bds += bns(tb3, tb4); g_tpAcc.btail += bns(tb4, tb5);
++        }
 +        return batch;
 +    }
-+
+ 
+-        const bool usesShade = geometryMode & G_SHADE;
+-        const bool usesLighting = geometryMode & G_LIGHTING;
+-        const bool usesFog = geometryMode & G_FOG;
+-        const bool computeSmoothNormals = !usesLighting;
 +    // Integer ceiling for texcoord/screen bounds: replaces the float ceilf call in the per-triangle path.
 +    static inline int32_t riCeilToInt(float v) {
 +        const int32_t i = int32_t(v);
@@ -2724,7 +2787,7 @@ index 9d87e76..93f4e32 100644
              c = a;
              a = swap;
          }
-@@ -1451,22 +1533,76 @@ namespace RT64 {
+@@ -1451,22 +1562,76 @@ namespace RT64 {
                  const float p2 = pf[globalIndices[2] * 3 + k];
                  const float span = std::max({ p0, p1, p2 }) - std::min({ p0, p1, p2 });
                  if (span > 49152.0f) {
@@ -2811,7 +2874,7 @@ index 9d87e76..93f4e32 100644
          }
  
          // A vertex with clip-space w <= 0 (at/behind the camera) makes its perspective-divided
-@@ -1485,12 +1621,15 @@ namespace RT64 {
+@@ -1485,12 +1650,15 @@ namespace RT64 {
          const bool nearCrossing = (w0 <= 0.0f) || (w1 <= 0.0f) || (w2 <= 0.0f);
  
          bool visibleTri = true;
@@ -2833,7 +2896,7 @@ index 9d87e76..93f4e32 100644
          }
  
          const FixedRect &scissorRect = state->rdp->scissorRectStack[state->rdp->scissorStackSize - 1];
-@@ -1505,22 +1644,442 @@ namespace RT64 {
+@@ -1505,22 +1673,498 @@ namespace RT64 {
              else {
                  for (int i = 0; i < 3; i++) {
                      const hlslpp::float3 &v = posScreen[globalIndices[i]];
@@ -2952,6 +3015,32 @@ index 9d87e76..93f4e32 100644
 +    }
 +
 +    void RSP::drawIndexedTriPair(uint32_t a0, uint32_t b0, uint32_t c0, int32_t a1, int32_t b1, int32_t c1) {
++        // Run 162: split the draw-push cost (tri part of [faceprof]) into beginTriBatch, clip setup, pairFast checks,
++        // fast emit and the fallback path. Requires ROGUESQ_LOG_FACE_PROF=1. Log only.
++        static const bool s_tpOn = rs64env::on("ROGUESQ_LOG_FACE_PROF", false);
++        TriPairAcc &s_tp = g_tpAcc;
++        auto tpNs = [](const std::chrono::steady_clock::time_point &a, const std::chrono::steady_clock::time_point &b) {
++            return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
++        };
++        auto tpReport = []() {
++            if (g_tpAcc.n >= 3000) {
++                const TriPairAcc &a = g_tpAcc;
++                const double dn = double(a.n);
++                std::fprintf(stderr, "[tripair] n=%llu avg=%.2fus begin=%.2f clip=%.2f chk=%.2f emit=%.2f fall=%.2f | fast=%llu fallN=%llu wide=%llu | bfb=%.2f bproj=%.2f btex=%.2f bds=%.2f btail=%.2f | bflush=%llu bdsload=%llu | fail: noclip=%llu tile=%llu scis=%llu far=%llu near=%llu guard=%llu world=%llu wrap=%llu\n",
++                    (unsigned long long)a.n, double(a.begin + a.clip + a.chk + a.emit + a.fallNs) / dn / 1000.0,
++                    double(a.begin) / dn / 1000.0, double(a.clip) / dn / 1000.0, double(a.chk) / dn / 1000.0,
++                    double(a.emit) / dn / 1000.0, double(a.fallNs) / dn / 1000.0,
++                    (unsigned long long)a.fast, (unsigned long long)a.fall, (unsigned long long)a.wide,
++                    double(a.bfb) / dn / 1000.0, double(a.bproj) / dn / 1000.0, double(a.btex) / dn / 1000.0,
++                    double(a.bds) / dn / 1000.0, double(a.btail) / dn / 1000.0,
++                    (unsigned long long)a.bflush, (unsigned long long)a.bdsload,
++                    (unsigned long long)a.rNoClipFast, (unsigned long long)a.rTile, (unsigned long long)a.rScis,
++                    (unsigned long long)a.rFlagFar, (unsigned long long)a.rFlagNear, (unsigned long long)a.rFlagGuard,
++                    (unsigned long long)a.rWorld, (unsigned long long)a.rWrap);
++                g_tpAcc = TriPairAcc{};
++            }
++        };
++        const auto tp0 = s_tpOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +        const bool two = (a1 >= 0);
 +        uint32_t lo = std::min(a0, std::min(b0, c0));
 +        uint32_t hi = std::max(a0, std::max(b0, c0));
@@ -2960,15 +3049,20 @@ index 9d87e76..93f4e32 100644
 +            hi = std::max(hi, uint32_t(std::max(a1, std::max(b1, c1))));
 +        }
 +        if ((hi - lo) >= 8) {
++            if (s_tpOn) s_tp.wide++;
 +            drawIndexedTri(a0, b0, c0);
 +            if (two) {
 +                drawIndexedTri(uint32_t(a1), uint32_t(b1), uint32_t(c1));
 +            }
 +            return;
 +        }
++        g_tpInPair = s_tpOn;
 +        TriBatch batch = beginTriBatch();
++        g_tpInPair = false;
++        const auto tp1 = s_tpOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +        uint8_t clipFlags[8] = {};
 +        setupTriBatchClip(batch, lo, hi - lo + 1, clipFlags);
++        const auto tp2 = s_tpOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +
 +        // Run 113: one or two quads whose vertices have no clip flags and share one world matrix use the same
 +        // lean triangle emit as the terrain grid (no wrap/clip-cache/texcoord-tile loop per triangle).
@@ -2978,10 +3072,20 @@ index 9d87e76..93f4e32 100644
 +        auto &drawCall = state->drawCall;
 +        auto &worldIndices = workload.drawData.worldIndices;
 +        bool pairFast = batch.clipFast && (batch.clipFlags != nullptr) && (span <= 8) && (drawCall.tileCount <= 1) && (state->rdp->scissorStackSize > 0);
++        if (s_tpOn && !pairFast) {
++            if (!batch.clipFast || (batch.clipFlags == nullptr)) s_tp.rNoClipFast++;
++            else if (drawCall.tileCount > 1) s_tp.rTile++;
++            else s_tp.rScis++;
++        }
 +        if (pairFast) {
 +            for (uint32_t k = 0; k < span; ++k) {
 +                if (clipFlags[k] != 0) {
 +                    pairFast = false;
++                    if (s_tpOn) {
++                        if (clipFlags[k] & 1u) s_tp.rFlagFar++;
++                        if (clipFlags[k] & 2u) s_tp.rFlagNear++;
++                        if (clipFlags[k] & 4u) s_tp.rFlagGuard++;
++                    }
 +                    break;
 +                }
 +            }
@@ -2994,6 +3098,7 @@ index 9d87e76..93f4e32 100644
 +            for (uint32_t k = 1; k < span; ++k) {
 +                if (worldIndices[pairGlobal[k]] != sharedWorld) {
 +                    pairFast = false;
++                    if (s_tpOn) s_tp.rWorld++;
 +                    break;
 +                }
 +            }
@@ -3015,9 +3120,11 @@ index 9d87e76..93f4e32 100644
 +                }
 +                if (((mx0 - mn0) > 49152.0f) || ((mx1 - mn1) > 49152.0f) || ((mx2 - mn2) > 49152.0f)) {
 +                    pairFast = false;
++                    if (s_tpOn) s_tp.rWrap++;
 +                }
 +            }
 +        }
++        const auto tp3 = s_tpOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
 +        if (pairFast) {
 +            auto &posScreen = workload.drawData.posScreen;
 +            auto &tcFloats = workload.drawData.tcFloats;
@@ -3098,11 +3205,23 @@ index 9d87e76..93f4e32 100644
 +                tile0->maxTexcoord.x = std::max(tile0->maxTexcoord.x, tileMaxX);
 +                tile0->maxTexcoord.y = std::max(tile0->maxTexcoord.y, tileMaxY);
 +            }
++            if (s_tpOn) {
++                const auto tpE = std::chrono::steady_clock::now();
++                s_tp.n++; s_tp.fast++;
++                s_tp.begin += tpNs(tp0, tp1); s_tp.clip += tpNs(tp1, tp2); s_tp.chk += tpNs(tp2, tp3); s_tp.emit += tpNs(tp3, tpE);
++                tpReport();
++            }
 +            return;
 +        }
 +        drawPreparedTri(batch, a0, b0, c0, false, nullptr);
 +        if (two) {
 +            drawPreparedTri(batch, uint32_t(a1), uint32_t(b1), uint32_t(c1), false, nullptr);
++        }
++        if (s_tpOn) {
++            const auto tpE = std::chrono::steady_clock::now();
++            s_tp.n++; s_tp.fall++;
++            s_tp.begin += tpNs(tp0, tp1); s_tp.clip += tpNs(tp1, tp2); s_tp.chk += tpNs(tp2, tp3); s_tp.fallNs += tpNs(tp3, tpE);
++            tpReport();
 +        }
 +    }
 +
@@ -4625,7 +4744,7 @@ index ef651c3..3127d9d 100644
          // Store ubershader and other effect pipelines.
          const RasterShaderUber *rasterShaderUber = p.rasterShaderCache->getGPUShaderUber();
 diff --git a/src/render/rt64_framebuffer_renderer.h b/src/render/rt64_framebuffer_renderer.h
-index 4354326..5c10e5b 100644
+index 4354326..63e2e82 100644
 --- a/src/render/rt64_framebuffer_renderer.h
 +++ b/src/render/rt64_framebuffer_renderer.h
 @@ -131,6 +131,7 @@ namespace RT64 {
@@ -4652,7 +4771,7 @@ index 4354326..5c10e5b 100644
              std::set<RenderTarget *> transitionRenderTargetSet;
              RenderTargetDrawCall renderTargetDrawCall;
              RenderViewport viewport;
-@@ -383,6 +393,10 @@ namespace RT64 {
+@@ -383,10 +393,14 @@ namespace RT64 {
              // Per frame: each chunk's LOD (0xFF culled) then the per-LOD chunk lists (gChunks); lodBase/lodCount index the lists.
              std::unique_ptr<RenderBuffer> chunks;
              uint32_t chunksCapacity = 0;
@@ -4662,7 +4781,13 @@ index 4354326..5c10e5b 100644
 +            bool chunksWordsPending = true;
              static constexpr uint32_t MaxLods = 8;
              uint32_t lodBase[MaxLods] = {}, lodCount[MaxLods] = {};
-             // The water draw's visible blocks in gChunks.
+-            // The water draw's visible blocks in gChunks.
+-            uint32_t waterBase = 0, waterCount = 0;
++            // The water draw's visible blocks in gChunks: near blocks (per-cell quads), then far blocks (one quad per block, fog colour only).
++            uint32_t waterBase = 0, waterCount = 0, waterFarBase = 0, waterFarCount = 0;
+             // Per chunk: ground height range (record units), for frustum culling.
+             std::vector<int32_t> chunkMinH, chunkMaxH;
+             std::unique_ptr<RS64TerrainDescriptorSet> set;
 @@ -395,6 +409,8 @@ namespace RT64 {
          std::shared_ptr<const rs64lights::TerrainMap> rs64TerrainMap;
          rs64lights::TerrainPassFrame rs64TerrainFrame;
@@ -4707,7 +4832,7 @@ index 4354326..5c10e5b 100644
          void rs64TimingBegin(RenderWorker *worker);
          void rs64TimingMark(RenderWorker *worker, uint8_t pass);
 diff --git a/src/render/rt64_framebuffer_renderer_rs64.cpp b/src/render/rt64_framebuffer_renderer_rs64.cpp
-index 1aa20db..a245073 100644
+index 1aa20db..f5e44c1 100644
 --- a/src/render/rt64_framebuffer_renderer_rs64.cpp
 +++ b/src/render/rt64_framebuffer_renderer_rs64.cpp
 @@ -39,11 +39,16 @@
@@ -4812,9 +4937,49 @@ index 1aa20db..a245073 100644
          thread_local std::vector<uint32_t> packed;
          packed.assign(lods.begin(), lods.end());
          for (uint32_t l = 0; l < RS64TerrainGPU::MaxLods; ++l) {
-@@ -2271,16 +2323,48 @@ namespace RT64 {
+@@ -2237,13 +2289,24 @@ namespace RT64 {
+         }
  
+         // The water draw in chunk-sized blocks over the map plus its margin. A block inside the map with no water draws nothing; the perimeter reaches past any far plane, so it always stays.
++        // Near blocks (any cell less than 16 cells past the map edge) keep the per-cell quads. Far blocks (every cell 16+ cells past the edge) list after them
++        // and draw one quad per block: there the water pixel shader's fog is 1, so the colour is exactly the fog colour (RS64TerrainVS/PS far ring, run 170).
+         const int32_t margin = rs64lights::TerrainWaterMargin;
+         const uint32_t blocksX = (m.width + 2 * margin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells;
+         const uint32_t blocksZ = (m.height + 2 * margin + RS64TerrainChunkCells - 1) / RS64TerrainChunkCells;
+         const float waterH = float(rs64TerrainFrame.waterLevel) * 16.0f;
+         const float groundMin = float(*std::min_element(g.chunkMinH.begin(), g.chunkMinH.end())), groundMax = float(*std::max_element(g.chunkMaxH.begin(), g.chunkMaxH.end()));
+         const float waterY0 = (std::min(groundMin, waterH) - 16.0f) * hs, waterY1 = (std::max(groundMax, waterH) + 16.0f) * hs;
+-        g.waterBase = uint32_t(packed.size());
++        // Smallest distance (cells) past the map edge of any point of a block on one axis: the block covers [col, col + chunkCells].
++        const auto minPast = [](int32_t col, int32_t mapSize) {
++            if ((col + int32_t(RS64TerrainChunkCells)) <= 0) {
++                return -(col + int32_t(RS64TerrainChunkCells));
++            }
++            return (col >= mapSize) ? (col - mapSize) : 0;
++        };
++        thread_local std::vector<uint32_t> waterNear, waterFar;
++        waterNear.clear();
++        waterFar.clear();
+         for (uint32_t bz = 0; bz < blocksZ; ++bz) {
+             for (uint32_t bx = 0; bx < blocksX; ++bx) {
+                 const int32_t col = int32_t(bx * RS64TerrainChunkCells) - margin, row = int32_t(bz * RS64TerrainChunkCells) - margin;
+@@ -2264,23 +2327,61 @@ namespace RT64 {
+                 const float blockX = (float(col) - rs64TerrainCB.originX) * 512.0f + rs64TerrainCB.offsetX;
+                 const float blockZ = (float(row) - rs64TerrainCB.originZ) * 512.0f + rs64TerrainCB.offsetZ;
+                 if (perimeter || !boxCulled(blockX, blockZ, float(RS64TerrainChunkCells) * 512.0f, waterY0, waterY1)) {
+-                    packed.push_back(bz * blocksX + bx);
++                    const int32_t past = std::max(minPast(col, int32_t(m.width)), minPast(row, int32_t(m.height)));
++                    ((past >= 16) ? waterFar : waterNear).push_back(bz * blocksX + bx);
+                 }
+             }
+         }
+ 
++        g.waterBase = uint32_t(packed.size());
++        packed.insert(packed.end(), waterNear.begin(), waterNear.end());
          g.waterCount = uint32_t(packed.size()) - g.waterBase;
++        g.waterFarBase = uint32_t(packed.size());
++        packed.insert(packed.end(), waterFar.begin(), waterFar.end());
++        g.waterFarCount = uint32_t(packed.size()) - g.waterFarBase;
  
 -        // Sized for the most any frame can list, so the buffer is not replaced while earlier frames still read it.
 +        // Sized for the most any frame can list, so the buffer is not replaced while earlier frames still read it. The skirt draw's block cell
@@ -4865,7 +5030,7 @@ index 1aa20db..a245073 100644
      }
  
      // The visible chunks, one instanced draw per LOD (chunkCells * 4 * sub >> lod quads per chunk edge), at the anchor call's place in the scene
-@@ -2306,6 +2390,49 @@ namespace RT64 {
+@@ -2306,6 +2407,49 @@ namespace RT64 {
              return;
          }
  
@@ -4915,7 +5080,7 @@ index 1aa20db..a245073 100644
          interop::RS64TerrainCB cb = rs64TerrainCB;
          cb.screenScale = anchor.triangles.screenScale;
          cb.screenOffset = anchor.triangles.screenOffset;
-@@ -2313,6 +2440,18 @@ namespace RT64 {
+@@ -2313,6 +2457,18 @@ namespace RT64 {
          const bool packs = g.anyReplaced && (shaderLibrary->rs64TerrainPacks.pipeline != nullptr) && (descTextureSet != nullptr);
          const ShaderRecord &record = packs ? shaderLibrary->rs64TerrainPacks : shaderLibrary->rs64Terrain;
          const ShaderRecord &blended = packs ? shaderLibrary->rs64TerrainWaterPacks : shaderLibrary->rs64TerrainWater;
@@ -4934,7 +5099,7 @@ index 1aa20db..a245073 100644
          worker->commandList->setPipeline((cb.fogClip ? blended : record).pipeline.get());
          worker->commandList->setGraphicsPipelineLayout(record.pipelineLayout.get());
          worker->commandList->setGraphicsDescriptorSet(g.set->get(), 0);
-@@ -2320,8 +2459,8 @@ namespace RT64 {
+@@ -2320,8 +2476,8 @@ namespace RT64 {
              worker->commandList->setGraphicsDescriptorSet(descTextureSet->get(), 1);
          }
  
@@ -4945,7 +5110,7 @@ index 1aa20db..a245073 100644
          if (anchor.rs64TerrainClearDepth) {
              worker->commandList->clearDepth(true, 1.0f, &anchor.triangles.scissor, 1);
          }
-@@ -2338,6 +2477,13 @@ namespace RT64 {
+@@ -2338,6 +2494,13 @@ namespace RT64 {
  
              cb.lod = l;
              cb.chunkListBase = g.lodBase[l];
@@ -4959,7 +5124,7 @@ index 1aa20db..a245073 100644
              worker->commandList->setGraphicsPushConstants(0, &cb);
              worker->commandList->drawInstanced(quads * quads * 6, g.lodCount[l], 0, 0);
          }
-@@ -2346,6 +2492,13 @@ namespace RT64 {
+@@ -2346,9 +2509,29 @@ namespace RT64 {
          cb.water = 1;
          cb.waterMargin = uint32_t(rs64lights::TerrainWaterMargin);
          cb.chunkListBase = g.waterBase;
@@ -4973,7 +5138,23 @@ index 1aa20db..a245073 100644
          worker->commandList->setPipeline((packs ? shaderLibrary->rs64TerrainWaterPacks : shaderLibrary->rs64TerrainWater).pipeline.get());
          worker->commandList->setGraphicsPushConstants(0, &cb);
          worker->commandList->drawInstanced(RS64TerrainChunkCells * RS64TerrainChunkCells * 6, g.waterCount, 0, 0);
-@@ -2683,23 +2836,68 @@ namespace RT64 {
++
++        // The far outer ring: one quad per block at the water level. The pixel shader returns the fog colour, which is what the per-cell water is 16 cells
++        // past the map edge. With fogClip the per-cell water there is discarded, so the far ring is not drawn either.
++        if ((g.waterFarCount > 0) && (cb.fogClip == 0)) {
++            cb.water = 3; // bit 0: water draw, bit 1: far ring quad per block (RS64TerrainVS/PS)
++            cb.chunkListBase = g.waterFarBase;
++            if (s_log) {
++                std::fprintf(stderr, "[terrain-sub] #%u waterFar chunkListBase=%u instances=%u verts=6 waterMargin=%u\n",
++                    s_logCount - 1, cb.chunkListBase, g.waterFarCount, uint32_t(rs64lights::TerrainWaterMargin));
++            }
++            worker->commandList->setGraphicsPushConstants(0, &cb);
++            worker->commandList->drawInstanced(6, g.waterFarCount, 0, 0);
++        }
+     }
+ 
+     void FramebufferRenderer::recordRS64TerrainBLAS(RenderWorker *worker) {
+@@ -2683,23 +2866,68 @@ namespace RT64 {
  
      void FramebufferRenderer::rs64TimingBegin(RenderWorker *worker) {
          rs64TimingMarks = 0;
@@ -5049,7 +5230,7 @@ index 1aa20db..a245073 100644
      }
  
      // After the workload's command list has executed and been waited on.
-@@ -2707,23 +2905,50 @@ namespace RT64 {
+@@ -2707,23 +2935,50 @@ namespace RT64 {
          if (!rs64TimingPool) {
              return;
          }
@@ -6290,10 +6471,22 @@ index aa229a8..6eeff98 100644
          radius = max(radius, gShadows.giParams.w);
      }
 diff --git a/src/shaders/RS64TerrainPS.hlsl b/src/shaders/RS64TerrainPS.hlsl
-index f798422..4705677 100644
+index f798422..527df55 100644
 --- a/src/shaders/RS64TerrainPS.hlsl
 +++ b/src/shaders/RS64TerrainPS.hlsl
-@@ -122,6 +122,12 @@ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in f
+@@ -43,6 +43,11 @@ static const float kFogClipFadeStart = 0.75f;
+ // The water draw also tints toward the sky at grazing angles and adds the sun's glint, in camera space.
+ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in float2 vUV : TEXCOORD0, nointerpolation in uint vLayer : LAYER,
+     in float3 vViewPos : TEXCOORD1, nointerpolation in float3 vNormal : TEXCOORD2, nointerpolation in float3 vSunDir : TEXCOORD3, in float2 vLattice : TEXCOORD4, in float2 vEdge : TEXCOORD5) : SV_TARGET {
++    // Far outer-ring water (RS64TerrainCB.water bit 1): every pixel is 16+ cells past the map edge, where the water below fades to fog = 1.
++    if ((gTerrain.water & 2u) != 0) {
++        return float4(gTerrain.fogColor.rgb, 1.0f);
++    }
++
+     const float2 st = vUV * 64.0f - 0.5f;
+     const int2 p0 = int2(floor(st));
+     const float2 t = st - float2(p0);
+@@ -122,6 +127,12 @@ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in f
          color = lerp(color, gTerrain.fogColor.rgb, fresnel * kWaterFresnel * vEdge.y);
      }
  
@@ -6306,7 +6499,7 @@ index f798422..4705677 100644
      if (gTerrain.fogClip) {
          alpha *= 1.0f - smoothstep(kFogClipFadeStart, 1.0f, fog);
          if (alpha <= 0.0f) {
-@@ -129,9 +135,5 @@ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in f
+@@ -129,9 +140,5 @@ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in f
          }
      }
  
@@ -6317,7 +6510,7 @@ index f798422..4705677 100644
      return float4(lerp(color, gTerrain.fogColor.rgb, fog), alpha);
  }
 diff --git a/src/shaders/RS64TerrainVS.hlsl b/src/shaders/RS64TerrainVS.hlsl
-index 6e03665..a032000 100644
+index 6e03665..f127a6f 100644
 --- a/src/shaders/RS64TerrainVS.hlsl
 +++ b/src/shaders/RS64TerrainVS.hlsl
 @@ -4,6 +4,27 @@
@@ -6357,12 +6550,35 @@ index 6e03665..a032000 100644
      if ((c.x < 0) || (c.y < 0) || (uint(c.x) >= gTerrain.chunksX) || (uint(c.y) >= chunksZ)) {
          return 0xFF;
      }
-@@ -79,23 +100,28 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+@@ -79,23 +100,51 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
      bool outside = false;
      float edgeWater = 1.0f;
      bool2 mirror = bool2(false, false);
 +    uint cellWord;
      if (gTerrain.water) {
++      if ((gTerrain.water & 2u) != 0) {
++        // Far outer ring (RS64TerrainCB.water bit 1): one quad per block of chunkCells square. Every cell of such a block is 16+ cells past the map
++        // edge, where the pixel shader's fog is 1, so the colour is exactly fogColor. Same plane, reach and transforms as the per-cell water, without
++        // reading the block's cell words or the edge lattice.
++        const int margin = int(gTerrain.waterMargin);
++        const uint blocksX = udiv(gTerrain.mapWidth + 2 * gTerrain.waterMargin + gTerrain.chunkCells - 1, gTerrain.chunkCells);
++        const uint block = gChunks[gTerrain.chunkListBase + instanceId];
++        const int cells = int(gTerrain.chunkCells);
++        const int2 blockCell = int2(umod(block, blocksX), udiv(block, blocksX)) * cells - margin;
++        const int2 k = int2(kCorners[corner]);
++        const int lastX = int(gTerrain.mapWidth) + margin - 1, lastZ = int(gTerrain.mapHeight) + margin - 1;
++        const int2 reach = int2((blockCell.x == -margin) && (k.x == 0) ? -1 : (((blockCell.x + cells - 1) == lastX) && (k.x == 1) ? 1 : 0),
++                                (blockCell.y == -margin) && (k.y == 0) ? -1 : (((blockCell.y + cells - 1) == lastZ) && (k.y == 1) ? 1 : 0));
++        f = float2(blockCell * 4 + k * cells * 4 + reach * int(kWaterFarCells * 4));
++        h = gFrame[1].w * 16.0f - kWaterLift;
++        cellOrigin = float2(0.0f, 0.0f);
++        c = float3(0.0f, 0.0f, 0.0f);
++        outside = true;
++        edgeWater = 0.0f;
++        mirror = bool2(false, false);
++        cellWord = 0;
++      }
++      else {
          // Past the map edge every cell is drawn, so the map never ends in a void.
          const int margin = int(gTerrain.waterMargin);
          const uint spanW = gTerrain.mapWidth + 2 * gTerrain.waterMargin;
@@ -6389,7 +6605,12 @@ index 6e03665..a032000 100644
          outside = any(signedCell != int2(cell));
  
          // Every other cell out from the edge shows the edge cell's texture mirrored, so a tile that does not repeat with itself leaves no line per cell.
-@@ -128,14 +154,16 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+@@ -124,18 +173,21 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+             h = (kind == 0) ? edge.x : min(h, edge.x);
+             c = lerp(edge.yzw, c, edgeWater);
+         }
++      }
+     }
      else {
          const uint step = 1u << gTerrain.lod;
          const uint chunkFine = gTerrain.chunkCells * 4 * gTerrain.sub;
@@ -6411,7 +6632,7 @@ index 6e03665..a032000 100644
          cellOrigin = float2(cell);
          if ((cell.x >= gTerrain.mapWidth) || (cell.y >= gTerrain.mapHeight)) {
              oPosition = float4(2.0f, 2.0f, 2.0f, 1.0f);
-@@ -144,14 +172,14 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+@@ -144,14 +196,14 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
  
          const uint2 local = F - chunkBase;
          uint2 S = F;
@@ -6428,7 +6649,7 @@ index 6e03665..a032000 100644
              const uint nl = chunkLod(int2(chunk) + int2(0, (local.y == 0) ? -1 : 1));
              if ((nl != 0xFF) && (nl > gTerrain.lod)) {
                  S.x = (F.x >> nl) << nl;
-@@ -162,24 +190,37 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
+@@ -162,24 +214,37 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
          // These take the corner's texture coordinate too (it stays in the cell): a whole cell edge collapses, and the original ones smeared a texel-thin slice along the border.
          const uint cellFine = 4 * gTerrain.sub;
          uint2 T = F;
@@ -6531,6 +6752,21 @@ index 87e386c..1eb709d 100644
      };
  #ifdef HLSL_CPU
  };
+diff --git a/src/shared/rt64_rs64_terrain_cb.h b/src/shared/rt64_rs64_terrain_cb.h
+index 780d00a..f1f4925 100644
+--- a/src/shared/rt64_rs64_terrain_cb.h
++++ b/src/shared/rt64_rs64_terrain_cb.h
+@@ -32,8 +32,9 @@ namespace interop {
+         // This draw's LOD (quad size (1 << lod) / sub lattice steps) and where its chunk list starts in gChunks.
+         uint lod;
+         uint chunkListBase;
+-        // 1: the water draw, one flat quad per water or shore cell at the water level (one instance per visible block of chunkCells square), over the map
++        // Bit 0: the water draw, one flat quad per water or shore cell at the water level (one instance per visible block of chunkCells square), over the map
+         // plus waterMargin cells each side, where the edge cell carries on outward and the outer ring reaches past any far plane.
++        // Bit 1 (with bit 0): the far outer ring, one quad per block, every cell 16+ cells past the map edge where the fog is 1 (fog colour only).
+         uint water;
+         uint waterMargin;
+         // 1: land fades out toward the fog end so the sky shows there as with the game's own terrain.
 diff --git a/src/common/rt64_wait_prof.h b/src/common/rt64_wait_prof.h
 new file mode 100644
 index 0000000..f98d8e9

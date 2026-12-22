@@ -102,6 +102,29 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
     bool2 mirror = bool2(false, false);
     uint cellWord;
     if (gTerrain.water) {
+      if ((gTerrain.water & 2u) != 0) {
+        // Far outer ring (RS64TerrainCB.water bit 1): one quad per block of chunkCells square. Every cell of such a block is 16+ cells past the map
+        // edge, where the pixel shader's fog is 1, so the colour is exactly fogColor. Same plane, reach and transforms as the per-cell water, without
+        // reading the block's cell words or the edge lattice.
+        const int margin = int(gTerrain.waterMargin);
+        const uint blocksX = udiv(gTerrain.mapWidth + 2 * gTerrain.waterMargin + gTerrain.chunkCells - 1, gTerrain.chunkCells);
+        const uint block = gChunks[gTerrain.chunkListBase + instanceId];
+        const int cells = int(gTerrain.chunkCells);
+        const int2 blockCell = int2(umod(block, blocksX), udiv(block, blocksX)) * cells - margin;
+        const int2 k = int2(kCorners[corner]);
+        const int lastX = int(gTerrain.mapWidth) + margin - 1, lastZ = int(gTerrain.mapHeight) + margin - 1;
+        const int2 reach = int2((blockCell.x == -margin) && (k.x == 0) ? -1 : (((blockCell.x + cells - 1) == lastX) && (k.x == 1) ? 1 : 0),
+                                (blockCell.y == -margin) && (k.y == 0) ? -1 : (((blockCell.y + cells - 1) == lastZ) && (k.y == 1) ? 1 : 0));
+        f = float2(blockCell * 4 + k * cells * 4 + reach * int(kWaterFarCells * 4));
+        h = gFrame[1].w * 16.0f - kWaterLift;
+        cellOrigin = float2(0.0f, 0.0f);
+        c = float3(0.0f, 0.0f, 0.0f);
+        outside = true;
+        edgeWater = 0.0f;
+        mirror = bool2(false, false);
+        cellWord = 0;
+      }
+      else {
         // Past the map edge every cell is drawn, so the map never ends in a void.
         const int margin = int(gTerrain.waterMargin);
         const uint spanW = gTerrain.mapWidth + 2 * gTerrain.waterMargin;
@@ -150,6 +173,7 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
             h = (kind == 0) ? edge.x : min(h, edge.x);
             c = lerp(edge.yzw, c, edgeWater);
         }
+      }
     }
     else {
         const uint step = 1u << gTerrain.lod;

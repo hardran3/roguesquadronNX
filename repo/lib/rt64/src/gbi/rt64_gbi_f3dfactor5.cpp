@@ -4750,14 +4750,18 @@ namespace RT64 {
                 if (backdropTile) {
                     state->rdp->setTile(rtile, savedTile.fmt, savedTile.siz, savedTile.line, savedTile.tmem, savedTile.palette, savedTile.cmt | G_TX_CLAMP, savedTile.cms | G_TX_CLAMP, savedTile.maskt, savedTile.masks, savedTile.shiftt, savedTile.shifts);
                 }
+                const auto fpD1 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 f5_flipbook_mark(state, flipId);
+                const auto fpD2 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (n == 4) {
                     state->rsp->drawIndexedTriPair(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2, F5_FACE_SLOT, F5_FACE_SLOT + 2, F5_FACE_SLOT + 3);
                 }
                 else {
                     state->rsp->drawIndexedTriPair(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2, -1, -1, -1);
                 }
+                const auto fpD3 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 f5_flipbook_mark(state, 0);
+                const auto fpD4 = s_fprofOn ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 if (backdropTile) {
                     state->rdp->setTile(rtile, savedTile.fmt, savedTile.siz, savedTile.line, savedTile.tmem, savedTile.palette, savedTile.cmt, savedTile.cms, savedTile.maskt, savedTile.masks, savedTile.shiftt, savedTile.shifts);
                 }
@@ -4784,21 +4788,28 @@ namespace RT64 {
                 if (s_fprofOn) {
                     const auto fpE = std::chrono::steady_clock::now();
                     static uint64_t s_n = 0, s_prep = 0, s_sv = 0, s_widen = 0, s_flat = 0, s_draw = 0, s_flatN = 0, s_flatGroupN = 0;
+                    static uint64_t s_dprep = 0, s_flip = 0, s_tri = 0, s_flip0 = 0, s_dpost = 0;
                     auto fpNs = [](const std::chrono::steady_clock::time_point &a, const std::chrono::steady_clock::time_point &b) {
                         return (uint64_t)std::chrono::duration_cast<std::chrono::nanoseconds>(b - a).count();
                     };
                     s_prep += fpNs(fp0, fpA); s_sv += fpNs(fpA, fpB); s_widen += fpNs(fpB, fpC); s_flat += fpNs(fpC, fpD); s_draw += fpNs(fpD, fpE);
+                    // draw split: dprep = housekeeping before the mark, flip = flipbook mark(flipId), tri = drawIndexedTriPair,
+                    // flip0 = flipbook mark(0), dpost = tile/otherMode/matrix restore.
+                    s_dprep += fpNs(fpD, fpD1); s_flip += fpNs(fpD1, fpD2); s_tri += fpNs(fpD2, fpD3); s_flip0 += fpNs(fpD3, fpD4); s_dpost += fpNs(fpD4, fpE);
                     s_n++;
                     if (flattened) s_flatN++;
                     if (flatGroup) s_flatGroupN++;
                     if (s_n >= 3000) {
                         const double dn = double(s_n);
-                        std::fprintf(stderr, "[faceprof] n=%llu avg=%.2fus prep=%.2f setv=%.2f widen=%.2f flat=%.2f draw=%.2f | flattened=%llu flatGroup=%llu\n",
+                        std::fprintf(stderr, "[faceprof] n=%llu avg=%.2fus prep=%.2f setv=%.2f widen=%.2f flat=%.2f draw=%.2f | dprep=%.2f flip=%.2f tri=%.2f flip0=%.2f dpost=%.2f | flattened=%llu flatGroup=%llu\n",
                             (unsigned long long)s_n, double(s_prep + s_sv + s_widen + s_flat + s_draw) / dn / 1000.0,
                             double(s_prep) / dn / 1000.0, double(s_sv) / dn / 1000.0, double(s_widen) / dn / 1000.0,
                             double(s_flat) / dn / 1000.0, double(s_draw) / dn / 1000.0,
+                            double(s_dprep) / dn / 1000.0, double(s_flip) / dn / 1000.0, double(s_tri) / dn / 1000.0,
+                            double(s_flip0) / dn / 1000.0, double(s_dpost) / dn / 1000.0,
                             (unsigned long long)s_flatN, (unsigned long long)s_flatGroupN);
                         s_n = s_prep = s_sv = s_widen = s_flat = s_draw = s_flatN = s_flatGroupN = 0;
+                        s_dprep = s_flip = s_tri = s_flip0 = s_dpost = 0;
                     }
                 }
             }

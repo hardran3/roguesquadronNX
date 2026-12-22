@@ -32,8 +32,9 @@ namespace interop {
         // This draw's LOD (quad size (1 << lod) / sub lattice steps) and where its chunk list starts in gChunks.
         uint lod;
         uint chunkListBase;
-        // 1: the water draw, one flat quad per water or shore cell at the water level (one instance per visible block of chunkCells square), over the map
+        // Bit 0: the water draw, one flat quad per water or shore cell at the water level (one instance per visible block of chunkCells square), over the map
         // plus waterMargin cells each side, where the edge cell carries on outward and the outer ring reaches past any far plane.
+        // Bit 1 (with bit 0): the far outer ring, one quad per block, every cell 16+ cells past the map edge where the fog is 1 (fog colour only).
         uint water;
         uint waterMargin;
         // 1: land fades out toward the fog end so the sky shows there as with the game's own terrain.
