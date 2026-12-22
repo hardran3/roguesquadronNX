@@ -456,7 +456,12 @@ extern "C" void rs64_asset_overrides_init()
 
             if (data.empty()) continue;
 
+#ifdef __SWITCH__
+            // libstdc++ relative() calls canonical() (realpath), which rejects sdmc: paths on Switch.
+            std::string key = f.path().lexically_relative(dir).generic_string();
+#else
             std::string key = std::filesystem::relative(f.path(), dir).generic_string();
+#endif
 
             if (key == kFromMap) continue;
 

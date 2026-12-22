@@ -179,7 +179,21 @@ diff --git a/librecomp/src/mods.cpp b/librecomp/src/mods.cpp
 diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
 --- a/librecomp/src/recomp.cpp
 +++ b/librecomp/src/recomp.cpp
-@@ -655,8 +655,13 @@
+@@ -95,7 +95,13 @@
+     N64Recomp::live_recompiler_init();
+     std::filesystem::create_directories(config_path / mods_directory);
+     std::filesystem::create_directories(config_path / mod_config_directory);
++#ifdef __SWITCH__
++    // Switch keeps mods.json with the other settings in config/.
++    std::filesystem::create_directories(config_path / "config");
++    mod_context->set_mods_config_path(config_path / "config" / "mods.json");
++#else
+     mod_context->set_mods_config_path(config_path / "mods.json");
++#endif
+     mod_context->set_mod_config_directory(config_path / mod_config_directory);
+ }
+ 
+@@ -655,8 +661,13 @@
      if (!completed) {
          s_faults_caught.fetch_add(1, std::memory_order_relaxed);
          // pc_off is the offset into the faulting library, for addr2line on its unstripped build.
@@ -193,7 +207,7 @@ diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
          fprintf(stderr, "[recomp] fault caught: thread_entry=0x%08X sig=%d addr=0x%p pc=0x%p pc_off=0x%llX lib=%s sym=%s\n", (uint32_t)addr, fault.signo, (void*)fault.addr, (void*)fault.pc,
                  have_dl ? (unsigned long long)(fault.pc - (uintptr_t)dl.dli_fbase) : 0ull, (have_dl && dl.dli_fname) ? dl.dli_fname : "?", (have_dl && dl.dli_sname) ? dl.dli_sname : "?");
          fflush(stderr);
-@@ -853,9 +858,44 @@
+@@ -853,9 +864,44 @@
                  uint32_t mod_ram_used = 0;
                  if (!game_entry.mod_game_id.empty()) {
                      std::vector<recomp::mods::ModLoadErrorDetails> mod_load_errors;
@@ -241,7 +255,7 @@ diff --git a/librecomp/src/recomp.cpp b/librecomp/src/recomp.cpp
                      }
  
                      if (!mod_load_errors.empty()) {
-@@ -1048,6 +1088,11 @@
+@@ -1048,6 +1094,11 @@
      ultramodern::join_event_threads();
      ultramodern::join_thread_cleaner_thread();
      ultramodern::join_saving_thread();

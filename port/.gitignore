@@ -136,6 +136,9 @@ src/game/state_table.inl
 mods/*.nrm
 mods/*/build/
 
+# Switch staged SD card mods (switch/tools stage step)
+switch/stage/
+
 # Steamworks runtime for the steam-relay mod: players supply it, never committed or shipped (*.dll is covered above)
 libsteam_api.so
 libsteam_api.dylib

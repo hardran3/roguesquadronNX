@@ -380,6 +380,18 @@ void apply_json_text(MenuConfig& m, const std::string& text, const std::string& 
     }
 
     try {
+        // "remove": button ids to drop before this file's buttons are added (used by the Switch override).
+        if (j.contains("remove") && j["remove"].is_array())
+        {
+            for (const auto& a : j["remove"])
+            {
+                if (!a.is_string()) continue;
+                const std::string id = a.get<std::string>();
+                m.buttons.erase(std::remove_if(m.buttons.begin(), m.buttons.end(), [&](const Button& b) { return b.id == id; }),
+                                m.buttons.end());
+            }
+        }
+
         if (j.contains("buttons") && j["buttons"].is_array())
         {
             for (const auto& e : j["buttons"]) parse_button(e, mod_id, m.buttons, lang);
@@ -625,6 +637,7 @@ std::vector<std::pair<std::string, std::string>> menu_files()
 
 #ifdef __SWITCH__
 extern "C" const char* rs64_switch_menu_json(void);
+extern "C" const char* rs64_switch_override_json(void);
 #endif
 
 MenuConfig build_config(const std::vector<std::pair<std::string, std::string>>& files, int lang)
@@ -637,6 +650,11 @@ MenuConfig build_config(const std::vector<std::pair<std::string, std::string>>& 
 #endif
 
     for (const auto& [text, mod_id] : files) apply_json_text(m, text, mod_id, lang);
+
+#ifdef __SWITCH__
+    // Applied last: switches the mod pages to the Switch rows and hides rows that do nothing on Switch.
+    apply_json_text(m, rs64_switch_override_json(), "switch", lang);
+#endif
 
     // A later button with the same id replaces the earlier one in place; id-less buttons are always kept.
     std::vector<Button> merged;
@@ -704,7 +722,7 @@ void reset_flight();
 static void open_mods_folder()
 {
 
-#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
+#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
 
     std::string url = "file://";
     const std::string dir = recomp::mods::get_mods_directory().generic_string();

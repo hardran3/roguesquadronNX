@@ -325,7 +325,12 @@ int count_of(const UC& uc, Display d)
 #else
         case Display::Resolution:    return 5;
 #endif
+#ifdef __SWITCH__
+        // Switch offers OFF and FXAA only; MSAA and SSAA are too heavy. SMAA and the renut filters come later.
+        case Display::AntiAliasing:  return 2;
+#else
         case Display::AntiAliasing:  return kAaPresetCount;
+#endif
         case Display::UpscaleFilter: return 3;
         case Display::GraphicsApi:   return kApiCount;
         case Display::TargetFps:     return (int)target_choices(uc).size();
@@ -352,11 +357,12 @@ void step_in(UC& uc, Display d)
 
             // SSAA steps the cap would lower at this resolution are skipped, so the row never names one that doesn't render.
             const float base = g_ssaa_base.load(std::memory_order_relaxed);
+            const int aa_count = count_of(uc, Display::AntiAliasing);
             int pick = next;
 
-            for (int i = 0; i < kAaPresetCount && RT64::rs64CappedSsaa(kAaPresets[pick].ssaa, base) != kAaPresets[pick].ssaa; ++i)
+            for (int i = 0; i < aa_count && RT64::rs64CappedSsaa(kAaPresets[pick].ssaa, base) != kAaPresets[pick].ssaa; ++i)
             {
-                pick = (pick + 1) % kAaPresetCount;
+                pick = (pick + 1) % aa_count;
             }
 
             apply_aa_preset(uc, pick);
@@ -921,6 +927,14 @@ void normalize_switch_resolution(UC& uc)
     }
 
     uc.resolutionMultiplier = kSwitchResolutionMultipliers[best];
+}
+
+void normalize_switch_aa(UC& uc)
+{
+
+    // Switch offers OFF and FXAA only. A config copied from PC can carry MSAA or SSAA: drop those, keep FXAA.
+    uc.antialiasing = UC::Antialiasing::None;
+    uc.downsampleMultiplier = 1;
 }
 #endif
 

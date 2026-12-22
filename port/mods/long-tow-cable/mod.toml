@@ -9,6 +9,7 @@ short_description = "Tow cable long enough to wrap an AT-AT."
 authors = ["RogueSquadron64Recomp"]
 game_id = "rs64"
 minimum_recomp_version = "0.0.0"
+enabled_by_default = false
 
 [inputs]
 mod_filename = "long_tow_cable"

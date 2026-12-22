@@ -404,7 +404,12 @@ extern "C" void rs64_mod_levels_init() {
         {
             if (!it->is_regular_file()) continue;
 
+#ifdef __SWITCH__
+            // libstdc++ relative() calls canonical() (realpath), which rejects sdmc: paths on Switch.
+            std::string p = it->path().lexically_relative(assets).generic_string();
+#else
             std::string p = std::filesystem::relative(it->path(), assets, ec).generic_string();
+#endif
 
             if (p == rs64::assets::kFromMap) continue;
 

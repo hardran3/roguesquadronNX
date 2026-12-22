@@ -4,5 +4,6 @@
   "display_name": "Japanese (日本語)",
   "version": "0.1.0",
   "authors": ["RogueSquadron64Recomp"],
-  "minimum_recomp_version": "0.0.0"
+  "minimum_recomp_version": "0.0.0",
+  "enabled_by_default": false
 }

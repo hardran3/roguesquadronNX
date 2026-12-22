@@ -55,5 +55,23 @@
     "controls-menu",
     "multiplayer-native",
     "lang-ja"
+  ],
+  "switch": [
+    "display-settings",
+    "controls-menu",
+    "gyro-toggle",
+    "extra-menu",
+    "sound-test",
+    "larger_object_pool.nrm",
+    "extended_laser_range.nrm",
+    "long_tow_cable.nrm",
+    "invincibility.nrm",
+    "always_gold.nrm",
+    "any_craft.nrm",
+    "infinite_secondary.nrm",
+    "laser_power.nrm",
+    "atst_crosshair.nrm",
+    "free_abort.nrm",
+    "naboo_unlock.nrm"
   ]
 }

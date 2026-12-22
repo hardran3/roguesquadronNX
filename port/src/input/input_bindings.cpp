@@ -1386,7 +1386,12 @@ Hotkey hotkey_at(const HotkeyConfig& c, int sc)
 
 // In the working directory with saves and mods: the exe's folder can be read-only (AppImage, Flatpak).
 std::string default_config_path() {
+#ifdef __SWITCH__
+    // Switch keeps roguesq_input.json with the other settings in config/.
+    return "sdmc:/switch/rs64recomp/config/roguesq_input.json";
+#else
     return "roguesq_input.json";
+#endif
 }
 
 bool load_bindings(Bindings& b, const std::string& path) {

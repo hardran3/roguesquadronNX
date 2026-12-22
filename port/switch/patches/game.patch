@@ -1,5 +1,5 @@
 diff --git a/src/game/menus/menu_config.cpp b/src/game/menus/menu_config.cpp
-index c313da1..524f60c 100644
+index c313da1..c809005 100644
 --- a/src/game/menus/menu_config.cpp
 +++ b/src/game/menus/menu_config.cpp
 @@ -1,5 +1,6 @@
@@ -9,12 +9,32 @@ index c313da1..524f60c 100644
  
  #include <algorithm>
  #include <atomic>
-@@ -622,11 +623,19 @@ std::vector<std::pair<std::string, std::string>> menu_files()
+@@ -379,6 +380,18 @@ void apply_json_text(MenuConfig& m, const std::string& text, const std::string&
+     }
+ 
+     try {
++        // "remove": button ids to drop before this file's buttons are added (used by the Switch override).
++        if (j.contains("remove") && j["remove"].is_array())
++        {
++            for (const auto& a : j["remove"])
++            {
++                if (!a.is_string()) continue;
++                const std::string id = a.get<std::string>();
++                m.buttons.erase(std::remove_if(m.buttons.begin(), m.buttons.end(), [&](const Button& b) { return b.id == id; }),
++                                m.buttons.end());
++            }
++        }
++
+         if (j.contains("buttons") && j["buttons"].is_array())
+         {
+             for (const auto& e : j["buttons"]) parse_button(e, mod_id, m.buttons, lang);
+@@ -622,13 +635,27 @@ std::vector<std::pair<std::string, std::string>> menu_files()
      return files;
  }
  
 +#ifdef __SWITCH__
 +extern "C" const char* rs64_switch_menu_json(void);
++extern "C" const char* rs64_switch_override_json(void);
 +#endif
 +
  MenuConfig build_config(const std::vector<std::pair<std::string, std::string>>& files, int lang)
@@ -28,8 +48,24 @@ index c313da1..524f60c 100644
 +
      for (const auto& [text, mod_id] : files) apply_json_text(m, text, mod_id, lang);
  
++#ifdef __SWITCH__
++    // Applied last: switches the mod pages to the Switch rows and hides rows that do nothing on Switch.
++    apply_json_text(m, rs64_switch_override_json(), "switch", lang);
++#endif
++
      // A later button with the same id replaces the earlier one in place; id-less buttons are always kept.
-@@ -1017,6 +1026,17 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
+     std::vector<Button> merged;
+     std::unordered_map<std::string, size_t> by_id;
+@@ -695,7 +722,7 @@ void reset_flight();
+ static void open_mods_folder()
+ {
+ 
+-#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__)
++#if !defined(__ANDROID__) && !defined(__EMSCRIPTEN__) && !defined(__SWITCH__)
+ 
+     std::string url = "file://";
+     const std::string dir = recomp::mods::get_mods_directory().generic_string();
+@@ -1017,6 +1044,17 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
                                      [] { rs64::video::set_terrain_tessellation(kTessellationSteps[(tessellation_step() + 1) % kTessellationStepCount]); },
                                      [](int i) { return tessellation_step_text(i); } } },
          { "resolution", display_cycle(rs64::video::Display::Resolution) },
@@ -47,7 +83,7 @@ index c313da1..524f60c 100644
          { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
          { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
          { "texture_filter", display_cycle(rs64::video::Display::TextureFilter) },
-@@ -1569,6 +1589,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
+@@ -1569,6 +1607,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
  
      rdram[(off + (uint32_t)n) ^ 3] = 0;
      uint32_t vaddr = off + 0x80000000u;
@@ -55,7 +91,7 @@ index c313da1..524f60c 100644
      cache.emplace(s, vaddr);
  
      return vaddr;
-@@ -1681,6 +1702,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
+@@ -1681,6 +1720,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
      for (size_t i = 0; i < n; ++i) rdram[(off + (uint32_t)i) ^ 3] = (uint8_t)s[i];
  
      rdram[(off + (uint32_t)n) ^ 3] = 0;
@@ -63,7 +99,7 @@ index c313da1..524f60c 100644
  }
  
  // Custom mod pages get their own menu ids from 13 (setupMenuData skips its per-menu builders for them; the build hook supplies the entry count).
-@@ -2088,12 +2110,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+@@ -2088,12 +2128,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
          return false;
      }
  
@@ -83,7 +119,7 @@ index c313da1..524f60c 100644
  #ifdef _WIN32
      if (c == "windows") return true;
  #else
-@@ -3543,7 +3571,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
+@@ -3543,7 +3589,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
      ctx->r22 = 1;
      s_page_parent_of[page_id(s_pilot_page)] = MENU_MAIN;
  
@@ -93,7 +129,7 @@ index c313da1..524f60c 100644
  }
  
  // A page with a shared row: the cursor moves by line (wrapping) and left/right within a line; the native list order would step through a row's entries one by one.
-@@ -3728,7 +3758,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
+@@ -3728,7 +3776,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
      wr_b(rdram, sp + 0x9F, 1);
      wr_w(rdram, sp + 0x118, rd_w(rdram, 0x000A6760u));
  
@@ -103,6 +139,298 @@ index c313da1..524f60c 100644
      s_shown_page = 0xFF;
      s_pilot_page.clear();
      s_pilot_exit.clear();
+diff --git a/src/game/menus/mods_menu.cpp b/src/game/menus/mods_menu.cpp
+index a0cc1b0..c17d4b7 100644
+--- a/src/game/menus/mods_menu.cpp
++++ b/src/game/menus/mods_menu.cpp
+@@ -2,6 +2,7 @@
+ // and moves it in the load order.
+ #include "game/menus/menu_config.h"
+ #include "game/menus/menu_config_internal.h"
++#include "util/rdram_words.h"
+ 
+ #include <algorithm>
+ #include <atomic>
+@@ -37,7 +38,7 @@ namespace rs64::menucfg {
+ namespace mp = rs64::mods_page;
+ 
+ // Slots: the mod rows, OPEN MODS FOLDER (desktop), BACK, then the description line (text-only entries go after the selectable ones).
+-#ifdef __ANDROID__
++#if defined(__ANDROID__) || defined(__SWITCH__)
+ constexpr int kModsRows = 6;
+ constexpr bool kModsFolder = false;
+ #else
+@@ -159,7 +160,9 @@ bool mods_restart_needed()
+     static bool s_logged = false;
+     const bool now = s_mods_staged || mp::needs_restart(s_mods_start, s_mods.list);
+ 
++#ifndef RS64_RELEASE
+     if (now != s_logged) fprintf(stderr, "[mods] restart %s\n", now ? "required" : "no longer required");
++#endif
+ 
+     s_logged = now;
+ 
+@@ -315,6 +318,7 @@ void mods_draw_desc(uint8_t* rdram, recomp_context* ctx, const std::string& text
+     const size_t n = std::min<size_t>(text.size(), kDescBuf - 1);
+ 
+     for (size_t i = 0; i <= n; ++i) rdram[(s_str - 0x80000000u + (uint32_t)i) ^ 3] = i < n ? (uint8_t)text[i] : 0;
++    rs64::mips::mark(s_str, (uint32_t)n + 1);
+ 
+     rs64::mips::mips_call(rdram, ctx, 0x80063CFCu, {kModsDescFont, s_str, kModsDescFontSlot, (uint32_t)-0x100}, {(uint32_t)y});
+ 
+@@ -447,7 +451,9 @@ int mods_install(uint8_t* rdram, uint8_t parent)
+     wr_b(rdram, GCMD_OFF + 0x94, (uint8_t)cursor);
+     wr_b(rdram, GCMD_OFF + 0x05, parent);
+ 
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[mods] page: %zu mods, %d rows\n", s_mods.list.mods.size(), s_mods.rows);
++#endif
+ 
+     return count;
+ }
+@@ -558,7 +564,9 @@ int mod_page_install(uint8_t* rdram, uint8_t parent)
+     wr_b(rdram, GCMD_OFF + 0x05, parent);
+     s_modp.return_slot = 0;
+ 
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[mods] mod page: %s\n", m.id.c_str());
++#endif
+ 
+     return count;
+ }
+@@ -629,7 +637,9 @@ bool mod_page_change(int slot, int dir)
+         m.enabled = !m.enabled;
+         recomp::mods::enable_mod(m.id, m.enabled);
+ 
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[mods] %s %s%s\n", m.id.c_str(), m.enabled ? "on" : "off", m.runtime_toggleable ? "" : ", applies after a restart");
++#endif
+     } else if (slot == kModPrioritySlot) {
+         const int to = mp::move_mod(s_mods.list, k, dir);
+ 
+@@ -637,7 +647,9 @@ bool mod_page_change(int slot, int dir)
+ 
+         recomp::mods::set_mod_index("rs64", s_modp.id, (size_t)to);
+ 
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[mods] moved %s from %d to %d\n", s_modp.id.c_str(), k, to);
++#endif
+     } else {
+         return false;
+     }
+@@ -1053,7 +1065,9 @@ int mod_text_install(uint8_t* rdram, uint8_t parent)
+     wr_b(rdram, GCMD_OFF + 0x94, 0);
+     wr_b(rdram, GCMD_OFF + 0x05, parent);
+ 
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[mods] %s of %s: %zu lines\n", kModTextFiles[which], s_modp.id.c_str(), s_text.lines.size());
++#endif
+ 
+     return 1;
+ }
+@@ -1181,7 +1195,9 @@ bool mod_setting_step(int i, int dir)
+ 
+     s_set.dirty |= 1u << i;
+ 
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[mods] %s %s: %s\n", s_modp.id.c_str(), o.id.c_str(), mod_setting_value(o).c_str());
++#endif
+ 
+     return true;
+ }
+@@ -1224,7 +1240,9 @@ int mod_settings_install(uint8_t* rdram, uint8_t parent)
+     wr_b(rdram, GCMD_OFF + 0x94, 0);
+     wr_b(rdram, GCMD_OFF + 0x05, parent);
+ 
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[mods] settings of %s: %d options\n", s_modp.id.c_str(), s_set.rows);
++#endif
+ 
+     return count;
+ }
+@@ -1607,7 +1625,9 @@ void stage_mod(const ModFile& m)
+ 
+     s_mods_staged = true;
+ 
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[mods] drop: %s %s staged as %s\n", m.id.c_str(), m.version.to_string().c_str(), m.file.string().c_str());
++#endif
+ 
+     add_notice(m, mods_text("drop_installed", "INSTALLED - RESTART TO LOAD", "INSTALLIERT - NEUSTART ZUM LADEN", "INSTALLE - REDEMARRER POUR CHARGER"));
+ }
+@@ -1629,7 +1649,9 @@ void install_dropped(uint8_t* rdram, ModFile m)
+     const int cmp = found ? (m.version > it->second.version) - (m.version < it->second.version) : 0;
+     const mp::Install kind = mp::install_kind(!m.id.empty(), found, found && it->second.bytes == m.bytes, cmp);
+ 
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[mods] drop: %s (%s) kind %d\n", m.file.string().c_str(), m.id.c_str(), (int)kind);
++#endif
+ 
+     if (kind == mp::Install::NotMod)
+     {
+@@ -1689,7 +1711,9 @@ void mods_drop_pass(uint8_t* rdram)
+     {
+         if (SDL_GetTicks() - ms > kDropMaxMs || (menu != MENU_MAIN && !at_mods))
+         {
++#ifndef RS64_RELEASE
+             fprintf(stderr, "[mods] drop ignored outside the main menu and MODS: %s\n", path.c_str());
++#endif
+ 
+             continue;
+         }
+@@ -1722,7 +1746,9 @@ void mods_drop_pass(uint8_t* rdram)
+ 
+             return;
+         } else {
++#ifndef RS64_RELEASE
+             fprintf(stderr, "[mods] drop: the menu did not take the press\n");
++#endif
+ 
+             s_drop_press.open = false;
+             s_drop_queue.clear();
+@@ -1771,7 +1797,11 @@ void apply_pending_mods()
+         // rename replaces a file already at to; the old copy goes only once the new one is in.
+         fs::rename(path, to, ec);
+ 
++#ifdef RS64_RELEASE
++        if (ec) fprintf(stderr, "[mods] install %s failed: %s\n", m.id.c_str(), to.filename().string().c_str());
++#else
+         fprintf(stderr, "[mods] installed %s %s as %s%s\n", m.id.c_str(), m.version.to_string().c_str(), to.filename().string().c_str(), ec ? " (failed)" : "");
++#endif
+ 
+         if (ec) continue;
+ 
+diff --git a/src/game/mod_content/asset_overrides.cpp b/src/game/mod_content/asset_overrides.cpp
+index 1348575..83746a1 100644
+--- a/src/game/mod_content/asset_overrides.cpp
++++ b/src/game/mod_content/asset_overrides.cpp
+@@ -302,7 +302,9 @@ void add_manifest_files(uint8_t* rdram, uint32_t idx, uint32_t block_rom, const
+         set_name(f);
+         level->push_back(std::move(f));
+ 
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[assets] slot %u: adds %s -> rom 0x%X\n", idx, path.c_str(), ov.rom_off);
++#endif
+     }
+ 
+     std::vector<std::array<uint32_t, 8>> out;
+@@ -454,7 +456,12 @@ extern "C" void rs64_asset_overrides_init()
+ 
+             if (data.empty()) continue;
+ 
++#ifdef __SWITCH__
++            // libstdc++ relative() calls canonical() (realpath), which rejects sdmc: paths on Switch.
++            std::string key = f.path().lexically_relative(dir).generic_string();
++#else
+             std::string key = std::filesystem::relative(f.path(), dir).generic_string();
++#endif
+ 
+             if (key == kFromMap) continue;
+ 
+@@ -480,7 +487,9 @@ extern "C" void rs64_asset_overrides_init()
+             check_dat(d.mod_id, key, data);
+             s_asset_overrides[key] = append(data);
+ 
++#ifndef RS64_RELEASE
+             fprintf(stderr, "[assets] %s overrides %s (%zu bytes)\n", d.mod_id.c_str(), key.c_str(), data.size());
++#endif
+         }
+ 
+         for (const auto& [key, src] : read_from_map(dir))
+@@ -528,7 +537,9 @@ extern "C" void rs64_asset_overrides_init()
+             check_dat(mod_id, path, out);
+             s_asset_overrides[path] = append(out);
+ 
++#ifndef RS64_RELEASE
+             fprintf(stderr, "[assets] %s adds %s from %s (%zu bytes)\n", mod_id.c_str(), path.c_str(), src_path.c_str(), out.size());
++#endif
+         }
+     }
+ 
+@@ -552,7 +563,9 @@ extern "C" void rs64_asset_overrides_init()
+             check_dat(mod_id, path, out);
+             s_asset_overrides[path] = append(out);
+ 
++#ifndef RS64_RELEASE
+             fprintf(stderr, "[assets] %s patches %s (%zu bytes)\n", mod_id.c_str(), path.c_str(), out.size());
++#endif
+         }
+     }
+ 
+@@ -597,7 +610,9 @@ extern "C" void rs64_asset_overrides_init()
+             if (!variants[1].size) s_exhaust_variants.erase(path);
+         }
+ 
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[assets] exhaust colours for %zu craft models\n", s_exhaust_variants.size());
++#endif
+     }
+ 
+     // Built up front like the colour variants, so the setting applies at the next level load.
+@@ -716,7 +731,9 @@ extern "C" void rs64_asset_overrides_patch(uint8_t* rdram, uint32_t idx)
+         ww(rdram, e + 0x08, 0xFFFFFFFFu);
+         ww(rdram, e + 0x0C, w3 & 0xFFFFu);
+ 
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[assets] slot %u: %s -> rom 0x%X\n", idx, path.c_str(), ov.rom_off);
++#endif
+     }
+ 
+     std::vector<std::pair<std::string, AssetOverride>> added;
+@@ -856,7 +873,9 @@ extern "C" int rs64_level_sun_color(uint32_t level, float* rgb)
+ 
+         sun[3] = rs64env::hmpSunColor(hmp.data(), hmp.size(), sun.data()) ? 1.0f : 0.0f;
+ 
++#ifndef RS64_RELEASE
+         fprintf(stderr, "[assets] %s sun colour (%.3f, %.3f, %.3f)%s\n", path.c_str(), sun[0], sun[1], sun[2], sun[3] > 0.0f ? "" : " not found");
++#endif
+ 
+         it = s_suns.emplace(level, sun).first;
+     }
+@@ -937,7 +956,9 @@ extern "C" void rs64_paint_open(uint8_t* rdram, recomp_context* ctx)
+     s_paint_count = o->size / rs64::terrain_paint::kEntryBytes;
+     s_paint_handle = handle;
+ 
++#ifndef RS64_RELEASE
+     fprintf(stderr, "[assets] %s: %u painted textures\n", name.c_str(), s_paint_count.load());
++#endif
+ }
+ 
+ // teardownGridLayerWorker entry: closes the painted textures with level/tex.
+diff --git a/src/game/mod_content/mod_level_hooks.cpp b/src/game/mod_content/mod_level_hooks.cpp
+index cd073f5..6714480 100644
+--- a/src/game/mod_content/mod_level_hooks.cpp
++++ b/src/game/mod_content/mod_level_hooks.cpp
+@@ -404,7 +404,12 @@ extern "C" void rs64_mod_levels_init() {
+         {
+             if (!it->is_regular_file()) continue;
+ 
++#ifdef __SWITCH__
++            // libstdc++ relative() calls canonical() (realpath), which rejects sdmc: paths on Switch.
++            std::string p = it->path().lexically_relative(assets).generic_string();
++#else
+             std::string p = std::filesystem::relative(it->path(), assets, ec).generic_string();
++#endif
+ 
+             if (p == rs64::assets::kFromMap) continue;
+ 
+diff --git a/src/input/input_bindings.cpp b/src/input/input_bindings.cpp
+index 51aec07..1a2cb86 100644
+--- a/src/input/input_bindings.cpp
++++ b/src/input/input_bindings.cpp
+@@ -1386,7 +1386,12 @@ Hotkey hotkey_at(const HotkeyConfig& c, int sc)
+ 
+ // In the working directory with saves and mods: the exe's folder can be read-only (AppImage, Flatpak).
+ std::string default_config_path() {
++#ifdef __SWITCH__
++    // Switch keeps roguesq_input.json with the other settings in config/.
++    return "sdmc:/switch/rs64recomp/config/roguesq_input.json";
++#else
+     return "roguesq_input.json";
++#endif
+ }
+ 
+ bool load_bindings(Bindings& b, const std::string& path) {
 diff --git a/src/util/settings_file.h b/src/util/settings_file.h
 index 032d007..f163b72 100644
 --- a/src/util/settings_file.h
@@ -229,7 +557,7 @@ index c5860ec..f4a0760 100644
          s_frames = 0;
          s_pres_sum = s_pres_max = 0;
 diff --git a/src/video/rt64_render_context.cpp b/src/video/rt64_render_context.cpp
-index 4a8ed05..b2832a1 100644
+index 4a8ed05..9c45900 100644
 --- a/src/video/rt64_render_context.cpp
 +++ b/src/video/rt64_render_context.cpp
 @@ -50,6 +50,14 @@ extern SDL_Window* g_sdl_window;
@@ -277,7 +605,20 @@ index 4a8ed05..b2832a1 100644
  
      const char* tp = env_str("ROGUESQ_TEXTURE_PACK");
  
-@@ -713,6 +728,33 @@ static void log_mission_frame_times(RT64::Application* app)
+@@ -315,7 +330,12 @@ static void copy_with_progress(const std::filesystem::path& src, const std::file
+ 
+         for (auto it = fs::recursive_directory_iterator(src, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
+         {
++#ifdef __SWITCH__
++            // libstdc++ relative() calls canonical() (realpath), which rejects sdmc: paths on Switch.
++            const fs::path to = dst / it->path().lexically_relative(src);
++#else
+             const fs::path to = dst / fs::relative(it->path(), src, ec);
++#endif
+ 
+             if (it->is_directory(ec)) {
+                 fs::create_directories(to, ec);
+@@ -713,6 +733,33 @@ static void log_mission_frame_times(RT64::Application* app)
      app->presentQueue->takeFrameTimes(s_taken);
      RunStats& stats = run_stats();
  
@@ -311,7 +652,7 @@ index 4a8ed05..b2832a1 100644
      if (in_mission) {
          s_ms.insert(s_ms.end(), s_taken.begin(), s_taken.end());
      }
-@@ -741,7 +783,9 @@ static void log_mission_frame_times(RT64::Application* app)
+@@ -741,7 +788,9 @@ static void log_mission_frame_times(RT64::Application* app)
      const float worst = *std::max_element(s_ms.begin(), s_ms.end());
  
      if (in_mission) {
@@ -321,7 +662,7 @@ index 4a8ed05..b2832a1 100644
      }
  
      std::lock_guard<std::mutex> lk(stats.mtx);
-@@ -1231,6 +1275,8 @@ public:
+@@ -1231,6 +1280,8 @@ public:
  
  #elif defined(__linux__) || defined(__EMSCRIPTEN__)
          appCore.window = window_handle;
@@ -330,7 +671,7 @@ index 4a8ed05..b2832a1 100644
  #elif defined(__APPLE__)
  
          appCore.window.window = window_handle.window;
-@@ -1278,6 +1324,10 @@ public:
+@@ -1278,6 +1329,10 @@ public:
  #include "rs64_shader_combos.inl"
              ;
  
@@ -341,7 +682,7 @@ index 4a8ed05..b2832a1 100644
          app = std::make_unique<RT64::Application>(appCore, appConfig);
  
          // F1 inspector: default on in Debug, off in Release. ROGUESQ_HLE_DEV_MODE=0/1 overrides.
-@@ -1329,15 +1379,44 @@ public:
+@@ -1329,15 +1384,44 @@ public:
  
  #endif
  
@@ -386,7 +727,7 @@ index 4a8ed05..b2832a1 100644
  
          if (!lr.loaded || lr.migrated) {
              std::error_code ec;
-@@ -1349,8 +1428,10 @@ public:
+@@ -1349,8 +1433,10 @@ public:
              }
  
              if (rs64::settings::write_file(cfgPath, rs64::video::to_friendly(app->userConfig).dump(2) + "\n")) {
@@ -397,7 +738,7 @@ index 4a8ed05..b2832a1 100644
              }
          }
  
-@@ -1359,8 +1440,45 @@ public:
+@@ -1359,8 +1445,41 @@ public:
          try { saved = rs64::video::to_friendly(app->userConfig); } catch (...) {}
  
          apply_replay_display();
@@ -416,19 +757,15 @@ index 4a8ed05..b2832a1 100644
 +            app->userConfig.resolution = UC::Resolution::Original;
 +            app->userConfig.resolutionMultiplier = 1.0;
 +        }
-+        app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
-+        app->userConfig.filtering = UC::Filtering::Linear;
-+        // ROGUESQ_THREE_POINT=0|1 overrides the Switch texture filter setting (test knob).
-+        if (env_str("ROGUESQ_THREE_POINT") == nullptr) {
-+            app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
-+        }
++        // V-SYNC, TRIPLE BUFFERING, UPSCALE FILTER and TEXTURE FILTER come from roguesq_video.json and the menu.
++        // ROGUESQ_THREE_POINT=0|1 overrides the saved texture filter (test knob).
 +        app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
-+        app->userConfig.antialiasing = UC::Antialiasing::None;
 +        app->userConfig.developerMode = false;
 +        app->userConfig.idleWorkActive = false;
-+        app->userConfig.vsync = true;
 +        // Frame interpolation stays off on Switch; FRAME LIMIT offers 30 or 60 frames a second (60 by default).
 +        rs64::video::clamp_switch_frame_limit(app->userConfig);
++        // Switch keeps OFF or FXAA only; MSAA and SSAA from a copied config are dropped.
++        rs64::video::normalize_switch_aa(app->userConfig);
 +        rs64::video::set_framebuffer_writeback(false);
 +
 +#ifndef RS64_RELEASE
@@ -443,7 +780,7 @@ index 4a8ed05..b2832a1 100644
          // Keys a replay or ROGUESQ_* var changed: a save writes the player's value back unless the player changes the key in game.
          try {
              const json live = rs64::video::to_friendly(app->userConfig);
-@@ -1392,7 +1510,10 @@ public:
+@@ -1392,7 +1511,10 @@ public:
                  line += " " + key.substr(1) + "=" + (it.value().is_number_float() ? std::string(num) : it.value().dump());
              }
  
@@ -454,7 +791,7 @@ index 4a8ed05..b2832a1 100644
          } catch (...) {}
  
          // PresentEarly (default on): the cinematic stays on one VI fb address, so RT64's
-@@ -1466,11 +1587,13 @@ public:
+@@ -1466,11 +1588,13 @@ public:
              app->updateEnhancementConfig();
              rs64::video::set_ray_query_supported(app->device && app->device->getCapabilities().rayQuery);
  
@@ -468,7 +805,7 @@ index 4a8ed05..b2832a1 100644
  
              const std::filesystem::path pack = startup_texture_pack();
  
-@@ -1492,6 +1615,7 @@ public:
+@@ -1492,6 +1616,7 @@ public:
  
          if (app && app->appWindow)
          {
@@ -476,7 +813,7 @@ index 4a8ed05..b2832a1 100644
              fprintf(stderr,
                  "[RT64] post-setup: sdlWindow=%p sdlEventFilterInstalled=%d windowHook=%p developerMode=%d usesWindowMessageFilter=%d\n",
                  (void*)app->appWindow->sdlWindow,
-@@ -1506,6 +1630,7 @@ public:
+@@ -1506,6 +1631,7 @@ public:
                  (int)app->userConfig.developerMode,
                  (int)app->usesWindowMessageFilter());
              fflush(stderr);
@@ -484,7 +821,7 @@ index 4a8ed05..b2832a1 100644
          }
  
          g_rt64_app.store(app.get());
-@@ -1631,7 +1756,9 @@ public:
+@@ -1631,7 +1757,9 @@ public:
              if ((in_mission && !s_in_mission) || (in_menu && !s_in_menu))
              {
                  app->releaseRenderTargets();
@@ -494,7 +831,7 @@ index 4a8ed05..b2832a1 100644
              }
  
              s_in_mission = in_mission;
-@@ -1719,6 +1846,8 @@ private:
+@@ -1719,6 +1847,8 @@ private:
      std::string video_cfg_path_;      // roguesq_video.json next to the exe ("" = disabled)
      bool hdr_blocked_ = false;
      std::string video_cfg_snapshot_;  // last-persisted userConfig json; F1-menu edits rewrite the file
@@ -503,7 +840,7 @@ index 4a8ed05..b2832a1 100644
  
      struct VideoCfgPin {
          json live;
-@@ -1890,7 +2019,9 @@ private:
+@@ -1890,7 +2020,9 @@ private:
  
          if (rs64::settings::write_file(video_cfg_path_, text))
          {
@@ -513,7 +850,7 @@ index 4a8ed05..b2832a1 100644
          }
      }
  
-@@ -1999,7 +2130,12 @@ private:
+@@ -1999,7 +2131,12 @@ private:
          static const bool s_fb_copy_gpu = env_on("ROGUESQ_FB_COPY_GPU", true);
  
          app->emulatorConfig.framebuffer.copyWithGPU = s_fb_copy_gpu;
@@ -527,7 +864,7 @@ index 4a8ed05..b2832a1 100644
          app->state->RDRAM = app->core.RDRAM;
          app->state->writeBackRDRAM = nullptr;
  
-@@ -2253,6 +2389,11 @@ private:
+@@ -2253,6 +2390,11 @@ private:
          // Every present: the nav sequencer needs fresh state to catch fast menu screens.
          rs64_state_poll((const uint8_t*)app->core.RDRAM);
          rs64::discord::poll((const uint8_t*)app->core.RDRAM);
@@ -540,7 +877,7 @@ index 4a8ed05..b2832a1 100644
  
          diag().log_gamestate();
 diff --git a/src/video/video_config.cpp b/src/video/video_config.cpp
-index eb974ab..ecd72df 100644
+index eb974ab..4c68122 100644
 --- a/src/video/video_config.cpp
 +++ b/src/video/video_config.cpp
 @@ -90,9 +90,13 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
@@ -573,7 +910,7 @@ index eb974ab..ecd72df 100644
      const UC::RefreshRate rate = want ? interp_rate() : g_desired.refreshRate;
  
      if (want != g_demo_interp || uc.refreshRate != rate)
-@@ -309,7 +320,11 @@ int count_of(const UC& uc, Display d)
+@@ -309,8 +320,17 @@ int count_of(const UC& uc, Display d)
  {
  
      switch (d) {
@@ -582,10 +919,31 @@ index eb974ab..ecd72df 100644
 +#else
          case Display::Resolution:    return 5;
 +#endif
++#ifdef __SWITCH__
++        // Switch offers OFF and FXAA only; MSAA and SSAA are too heavy. SMAA and the renut filters come later.
++        case Display::AntiAliasing:  return 2;
++#else
          case Display::AntiAliasing:  return kAaPresetCount;
++#endif
          case Display::UpscaleFilter: return 3;
          case Display::GraphicsApi:   return kApiCount;
-@@ -700,17 +715,38 @@ static void single_aa(UC& uc)
+         case Display::TargetFps:     return (int)target_choices(uc).size();
+@@ -337,11 +357,12 @@ void step_in(UC& uc, Display d)
+ 
+             // SSAA steps the cap would lower at this resolution are skipped, so the row never names one that doesn't render.
+             const float base = g_ssaa_base.load(std::memory_order_relaxed);
++            const int aa_count = count_of(uc, Display::AntiAliasing);
+             int pick = next;
+ 
+-            for (int i = 0; i < kAaPresetCount && RT64::rs64CappedSsaa(kAaPresets[pick].ssaa, base) != kAaPresets[pick].ssaa; ++i)
++            for (int i = 0; i < aa_count && RT64::rs64CappedSsaa(kAaPresets[pick].ssaa, base) != kAaPresets[pick].ssaa; ++i)
+             {
+-                pick = (pick + 1) % kAaPresetCount;
++                pick = (pick + 1) % aa_count;
+             }
+ 
+             apply_aa_preset(uc, pick);
+@@ -700,17 +721,38 @@ static void single_aa(UC& uc)
  int resolution_choice(const UC& uc)
  {
  
@@ -624,7 +982,7 @@ index eb974ab..ecd72df 100644
      if (choice <= 0) {
          uc.resolution = UC::Resolution::WindowIntegerScale;
      } else if (choice == 1) {
-@@ -719,6 +755,7 @@ void apply_resolution_choice(UC& uc, int choice)
+@@ -719,6 +761,7 @@ void apply_resolution_choice(UC& uc, int choice)
          uc.resolution = UC::Resolution::Manual;
          uc.resolutionMultiplier = (double)std::min(choice, 4);
      }
@@ -632,7 +990,7 @@ index eb974ab..ecd72df 100644
  }
  
  int upscale_choice(const UC& uc)
-@@ -767,7 +804,15 @@ std::string display_label(Display d, int choice)
+@@ -767,7 +810,15 @@ std::string display_label(Display d, int choice)
      if (choice < 0) return "CUSTOM";
  
      switch (d) {
@@ -648,7 +1006,7 @@ index eb974ab..ecd72df 100644
          case Display::AntiAliasing:  return kAaPresets[std::min(choice, kAaPresetCount - 1)].name;
          case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 2)];
          case Display::TextureFilter: return kTextureNames[choice ? 1 : 0];
-@@ -800,6 +845,85 @@ bool frame_interpolation_on()
+@@ -800,6 +851,93 @@ bool frame_interpolation_on()
      return g_desired.refreshRate != UC::RefreshRate::Original;
  }
  
@@ -729,12 +1087,20 @@ index eb974ab..ecd72df 100644
 +
 +    uc.resolutionMultiplier = kSwitchResolutionMultipliers[best];
 +}
++
++void normalize_switch_aa(UC& uc)
++{
++
++    // Switch offers OFF and FXAA only. A config copied from PC can carry MSAA or SSAA: drop those, keep FXAA.
++    uc.antialiasing = UC::Antialiasing::None;
++    uc.downsampleMultiplier = 1;
++}
 +#endif
 +
  RestartSettings restart_snapshot(const UC& uc)
  {
      return { uc.graphicsAPI, d3d10(), vr_mode() };
-@@ -1164,6 +1288,12 @@ void apply_friendly(UC& uc, const json& j)
+@@ -1164,6 +1302,12 @@ void apply_friendly(UC& uc, const json& j)
  
      single_aa(uc);
      uc.validate();
@@ -748,7 +1114,7 @@ index eb974ab..ecd72df 100644
  
  json to_friendly(const UC& uc)
 diff --git a/src/video/video_config.h b/src/video/video_config.h
-index 34947a2..d9e8467 100644
+index 34947a2..aa157d6 100644
 --- a/src/video/video_config.h
 +++ b/src/video/video_config.h
 @@ -42,7 +42,7 @@ bool legacy_terrain();
@@ -760,7 +1126,7 @@ index 34947a2..d9e8467 100644
  constexpr int kTerrainTessellationMin = 1;
  constexpr int kTerrainTessellationMax = 8;
  int terrain_tessellation();
-@@ -55,6 +55,19 @@ void set_hud_placement(float placement);
+@@ -55,6 +55,21 @@ void set_hud_placement(float placement);
  // The TARGET FPS setting in frames a second; display_hz when it is set to DISPLAY.
  int target_fps(int display_hz);
  
@@ -775,12 +1141,14 @@ index 34947a2..d9e8467 100644
 +constexpr double kSwitchResolutionMultipliers[kSwitchResolutionCount] = { 1.0, 1.5, 1.75, 2.0, 2.25 };
 +// Maps a saved Switch resolution to one of the Switch choices (old 720p becomes 1.5X, AUTO becomes 1X).
 +void normalize_switch_resolution(RT64::UserConfiguration& uc);
++// Keeps a loaded Switch config on the AA modes that run on Switch: OFF or FXAA. MSAA and SSAA are off.
++void normalize_switch_aa(RT64::UserConfiguration& uc);
 +#endif
 +
  // Cutscenes keep the view distance the game sets per shot ("keepCutsceneDrawDistance", default on); ROGUESQ_CINE_DRAW_DIST overrides.
  bool keep_cutscene_draw_distance();
  void set_keep_cutscene_draw_distance(bool on);
-@@ -177,7 +190,7 @@ bool frame_interpolation_on();
+@@ -177,7 +192,7 @@ bool frame_interpolation_on();
  // A setting read only at launch (renderer backend, VR mode) differs from the one running now.
  bool restart_required();
  

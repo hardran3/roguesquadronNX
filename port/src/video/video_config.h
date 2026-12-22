@@ -66,6 +66,8 @@ constexpr int kSwitchResolutionCount = 5;
 constexpr double kSwitchResolutionMultipliers[kSwitchResolutionCount] = { 1.0, 1.5, 1.75, 2.0, 2.25 };
 // Maps a saved Switch resolution to one of the Switch choices (old 720p becomes 1.5X, AUTO becomes 1X).
 void normalize_switch_resolution(RT64::UserConfiguration& uc);
+// Keeps a loaded Switch config on the AA modes that run on Switch: OFF or FXAA. MSAA and SSAA are off.
+void normalize_switch_aa(RT64::UserConfiguration& uc);
 #endif
 
 // Cutscenes keep the view distance the game sets per shot ("keepCutsceneDrawDistance", default on); ROGUESQ_CINE_DRAW_DIST overrides.

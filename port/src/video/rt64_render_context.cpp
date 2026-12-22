@@ -330,7 +330,12 @@ static void copy_with_progress(const std::filesystem::path& src, const std::file
 
         for (auto it = fs::recursive_directory_iterator(src, ec); !ec && it != fs::recursive_directory_iterator(); it.increment(ec))
         {
+#ifdef __SWITCH__
+            // libstdc++ relative() calls canonical() (realpath), which rejects sdmc: paths on Switch.
+            const fs::path to = dst / it->path().lexically_relative(src);
+#else
             const fs::path to = dst / fs::relative(it->path(), src, ec);
+#endif
 
             if (it->is_directory(ec)) {
                 fs::create_directories(to, ec);
@@ -1455,19 +1460,15 @@ public:
             app->userConfig.resolution = UC::Resolution::Original;
             app->userConfig.resolutionMultiplier = 1.0;
         }
-        app->userConfig.displayBuffering = UC::DisplayBuffering::Double;
-        app->userConfig.filtering = UC::Filtering::Linear;
-        // ROGUESQ_THREE_POINT=0|1 overrides the Switch texture filter setting (test knob).
-        if (env_str("ROGUESQ_THREE_POINT") == nullptr) {
-            app->userConfig.threePointFiltering = nx::at_startup(nx::Setting::TextureFilter) == 1;
-        }
+        // V-SYNC, TRIPLE BUFFERING, UPSCALE FILTER and TEXTURE FILTER come from roguesq_video.json and the menu.
+        // ROGUESQ_THREE_POINT=0|1 overrides the saved texture filter (test knob).
         app->userConfig.internalColorFormat = UC::InternalColorFormat::Standard;
-        app->userConfig.antialiasing = UC::Antialiasing::None;
         app->userConfig.developerMode = false;
         app->userConfig.idleWorkActive = false;
-        app->userConfig.vsync = true;
         // Frame interpolation stays off on Switch; FRAME LIMIT offers 30 or 60 frames a second (60 by default).
         rs64::video::clamp_switch_frame_limit(app->userConfig);
+        // Switch keeps OFF or FXAA only; MSAA and SSAA from a copied config are dropped.
+        rs64::video::normalize_switch_aa(app->userConfig);
         rs64::video::set_framebuffer_writeback(false);
 
 #ifndef RS64_RELEASE

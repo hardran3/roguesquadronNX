@@ -25,9 +25,13 @@ stock.
 
 Known issues:
 - The old NX Options menu (ImGui/OpenGL) is not built on the deko3d path. The game's GAME SETTINGS menu now has
-  DISPLAY SETTINGS, EXTRA and FLIGHT SETTINGS pages. DISPLAY SETTINGS includes FRAME LIMIT (30 or 60 FPS, default
-  60). Display settings save to `config/roguesq_video.json`; button mapping, right stick, clock profile and texture filter
-  still come from `config/nx_options.txt`.
+  DISPLAY SETTINGS, EXTRA and FLIGHT SETTINGS pages, and the main menu has a MODS page. DISPLAY SETTINGS includes
+  FRAME LIMIT (30 or 60 FPS, default 60). Display settings save to `config/roguesq_video.json`; button mapping and
+  right stick still come from `config/nx_options.txt`. Texture filter and upscale filter are saved settings now.
+- First-pass mods shipped (16): 5 folder mods (`display-settings`, `controls-menu`, `gyro-toggle`, `extra-menu`,
+  `sound-test`) and 11 `.nrm` code mods (all off by default). The `lang-ja` mod is not in the first pass. Mods live
+  in `mods/`; the MODS page turns them on/off and saves `config/mods.json`. Bindings save to
+  `config/roguesq_input.json`. DISPLAY SETTINGS on Switch offers anti-aliasing OFF / FXAA only.
 - 16:9 at 1X (N64) resolution with HUD to edges (FULL) is the default. RESOLUTION offers 1X (N64), 1.5X, 1.75X, 2X and 2.25X of the game's 448-line high-res screen, with no PC 1X-4X choices. 1X is the lightest; 2.25X is the top for now. Widescreen shows glitches at the edges of the
   terrain, because the game only draws the terrain a 4:3 view can see. You can choose 4:3 in DISPLAY SETTINGS.
 - Title takeover only: launch through a game, not the Album applet.
@@ -39,7 +43,8 @@ included and is needed to play.
 
 ## Install
 
-1. Extract the release zip to the root of your SD card, so that `rs64recomp.nro` ends up in `sdmc:/switch/rs64recomp/`.
+1. Extract the release zip to the root of your SD card, so that `rs64recomp.nro` ends up in `sdmc:/switch/rs64recomp/`
+   and the mods in `sdmc:/switch/rs64recomp/mods/`.
 2. Copy your Star Wars: Rogue Squadron (USA v1.0) ROM into the same folder (any `.z64`, `.n64` or `.v64` name).
    SHA-1 `ed42eed1ee2db646ff7ef94ba8c5421d164a4f0d`.
 3. Launch from the Homebrew Menu through title takeover (hold R while opening a game), not the Album applet.
@@ -48,8 +53,10 @@ The old NX Options menu is not available in this build. Change Display, Extra an
 in the game. The first run of this build clears old display values from `config/roguesq_video.json` once and starts at
 16:9, 1X (N64) and HUD to edges. An old saved 720p value becomes 1.5X.
 
-Files on the SD card: the NRO and ROM stay in `sdmc:/switch/rs64recomp/`; `config/` holds `roguesq_video.json`,
-`roguesq_env.txt`, `nx_options.txt`, cheats and `switch_state.json`; `logs/` holds `rs64recomp.log`,
+Files on the SD card: the NRO and ROM stay in `sdmc:/switch/rs64recomp/` with `mods/`, `mod_config/` and `saves/`;
+`config/` holds `roguesq_video.json`, `mods.json`, `roguesq_input.json` (once saved) and `switch_state.json`.
+`roguesq_env.txt` and `nx_options.txt` are present only if added or created. Cheat files (`cheats.cht`,
+`cheats_enabled.txt`) are optional and exist only if you add them. `logs/` holds `rs64recomp.log`,
 `rs64recomp.err.log`, their `.prev.log` copies, `rs64recomp.crash.log` and `missing_shader_combos.txt`. The first
 run of this layout moves old root files into `config/` and `logs/`.
 
@@ -71,6 +78,29 @@ Needs devkitA64 with `switch-sdl2` (deko3d comes from libnx), the Switch-patched
 4. `python3 switch/tools/rs_gen_state_table.py tools/state/state_model.toml src/game/state_table.inl`.
 5. Patches ELF with a MIPS GCC (flags in `tools/mods/code_mod.cmake`), then `N64Recomp patches.toml`.
 6. `python3 switch/tools/rs_upstream_patches.py check` (or `apply` on a clean upstream tree), then `switch/build.sh`.
+
+## Mods
+
+Build the 11 `.nrm` code mods, stage the 16 Switch ship-list mods (from `mods/platforms.json` `"switch"`) and pack the
+release zip:
+
+```sh
+cmake -DPLATFORM=switch \
+  -DRECOMP_MOD_TOOL="$PWD/tools/build-tools/RecompModTool" \
+  -DMIPS_TOOLCHAIN_DIR="$PWD/tools/mips-toolchain/opt/gcc-toolchain-mips64_n64-tools" \
+  -P port/tools/mods/build_code_mods.cmake
+cmake -DSRC="$PWD/port/mods" -DDST="$PWD/port/switch/stage/mods" -DPLATFORM=switch \
+  -P port/tools/mods/stage_mods.cmake
+python3 port/switch/tools/package_release.py
+```
+
+The zip (`port/switch/build-release/rs64recomp-switch.zip`) holds `switch/rs64recomp/rs64recomp.nro` and
+`switch/rs64recomp/mods/...`; it never includes `Lossless.dll`, other DLLs or LSFG cache files. For test runs,
+upload the NRO and staged mods by FTP without deleting existing user mods:
+
+```sh
+python3 port/switch/tools/upload.py --nro port/switch/build-release/rs64recomp.nro --only-nro --with-mods
+```
 
 ## Credits and license
 

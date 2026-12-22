@@ -137,7 +137,8 @@ namespace {
         const std::filesystem::path logs_dir = rs64::switchpaths::kLogsDir;
         std::filesystem::create_directories(config_dir, ec);
         std::filesystem::create_directories(logs_dir, ec);
-        for (const char* name : { "roguesq_video.json", "roguesq_env.txt", "nx_options.txt", "cheats.cht", "cheats_enabled.txt" }) {
+        for (const char* name : { "roguesq_video.json", "roguesq_env.txt", "nx_options.txt", "cheats.cht", "cheats_enabled.txt",
+                                  "mods.json", "roguesq_input.json" }) {
             move_legacy_file(root / name, config_dir / name);
         }
         for (const char* name : { "rs64recomp.log", "rs64recomp.err.log", "rs64recomp.prev.log", "rs64recomp.err.prev.log",
@@ -306,6 +307,12 @@ namespace {
     }
 
     void update_gfx(void*) {
+        // Build the menu config once mods are scanned (first frame, as on PC), not before recomp::start.
+        static bool s_cfg = false;
+        if (!s_cfg) {
+            s_cfg = true;
+            rs64_menu_config_init();
+        }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {
             if (event.type == SDL_QUIT) {
@@ -549,7 +556,6 @@ int main(int argc, char** argv) {
     rs64_register_overlays();
     rs64_register_mod_events(rs64_register_patches());
     recomp::register_game(game);
-    rs64_menu_config_init();
     set_switch_graphics_config();
     step("rom check");
 

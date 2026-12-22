@@ -73,3 +73,27 @@ extern "C" const char* rs64_switch_menu_json(void) {
   ]
 })SWITCH_MENU";
 }
+
+// Applied after the built-in pages and every enabled mod's menu file: keeps the Switch rows on the shared
+// DISPLAY SETTINGS/EXTRA pages and removes rows that do nothing on Switch (ray tracing, HDR, renderer
+// backend, frame interpolation, target fps, VR, desktop save log, duplicate starting view rows).
+extern "C" const char* rs64_switch_override_json(void) {
+    return R"SWITCH_OVERRIDE({
+  "remove": [
+    "ds_fullscreen",
+    "ds_rt_open", "rt_lights", "rt_shadows", "rt_soft_shadows", "rt_fog_shafts", "rt_ao", "rt_gi", "rt_reflections",
+    "ds_hdr_open", "hdr_output", "hdr_white_auto", "hdr_paper_white", "hdr_boost",
+    "ds_restart_note", "ds_graphics_api", "ds_frame_interpolation", "ds_target_fps", "ds_vr_mode",
+    "save_log", "start_view", "start_view_pause"
+  ],
+  "buttons": [
+    { "id": "ds_resolution", "menu": "display", "type": "cycle", "cycle": "switch_resolution",
+      "label": { "en": "RESOLUTION", "de": "AUFLÖSUNG", "fr": "RESOLUTION" } },
+    { "id": "ds_hud_placement", "menu": "display", "type": "cycle", "cycle": "hud_placement", "requires": "widescreen",
+      "label": { "en": "HUD TO EDGES", "de": "HUD AN DEN RAND", "fr": "HUD AUX BORDS" },
+      "labels": [ { "en": "OFF", "de": "AUS", "fr": "NON" }, {}, {}, {},
+                  { "en": "FULL", "de": "GANZ", "fr": "TOTAL" } ],
+      "label_other": { "en": "CUSTOM", "de": "EIGENE", "fr": "PERSO" } }
+  ]
+})SWITCH_OVERRIDE";
+}

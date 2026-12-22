@@ -38,7 +38,7 @@ namespace rs64::menucfg {
 namespace mp = rs64::mods_page;
 
 // Slots: the mod rows, OPEN MODS FOLDER (desktop), BACK, then the description line (text-only entries go after the selectable ones).
-#ifdef __ANDROID__
+#if defined(__ANDROID__) || defined(__SWITCH__)
 constexpr int kModsRows = 6;
 constexpr bool kModsFolder = false;
 #else
@@ -160,7 +160,9 @@ bool mods_restart_needed()
     static bool s_logged = false;
     const bool now = s_mods_staged || mp::needs_restart(s_mods_start, s_mods.list);
 
+#ifndef RS64_RELEASE
     if (now != s_logged) fprintf(stderr, "[mods] restart %s\n", now ? "required" : "no longer required");
+#endif
 
     s_logged = now;
 
@@ -449,7 +451,9 @@ int mods_install(uint8_t* rdram, uint8_t parent)
     wr_b(rdram, GCMD_OFF + 0x94, (uint8_t)cursor);
     wr_b(rdram, GCMD_OFF + 0x05, parent);
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[mods] page: %zu mods, %d rows\n", s_mods.list.mods.size(), s_mods.rows);
+#endif
 
     return count;
 }
@@ -560,7 +564,9 @@ int mod_page_install(uint8_t* rdram, uint8_t parent)
     wr_b(rdram, GCMD_OFF + 0x05, parent);
     s_modp.return_slot = 0;
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[mods] mod page: %s\n", m.id.c_str());
+#endif
 
     return count;
 }
@@ -631,7 +637,9 @@ bool mod_page_change(int slot, int dir)
         m.enabled = !m.enabled;
         recomp::mods::enable_mod(m.id, m.enabled);
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[mods] %s %s%s\n", m.id.c_str(), m.enabled ? "on" : "off", m.runtime_toggleable ? "" : ", applies after a restart");
+#endif
     } else if (slot == kModPrioritySlot) {
         const int to = mp::move_mod(s_mods.list, k, dir);
 
@@ -639,7 +647,9 @@ bool mod_page_change(int slot, int dir)
 
         recomp::mods::set_mod_index("rs64", s_modp.id, (size_t)to);
 
+#ifndef RS64_RELEASE
         fprintf(stderr, "[mods] moved %s from %d to %d\n", s_modp.id.c_str(), k, to);
+#endif
     } else {
         return false;
     }
@@ -1055,7 +1065,9 @@ int mod_text_install(uint8_t* rdram, uint8_t parent)
     wr_b(rdram, GCMD_OFF + 0x94, 0);
     wr_b(rdram, GCMD_OFF + 0x05, parent);
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[mods] %s of %s: %zu lines\n", kModTextFiles[which], s_modp.id.c_str(), s_text.lines.size());
+#endif
 
     return 1;
 }
@@ -1183,7 +1195,9 @@ bool mod_setting_step(int i, int dir)
 
     s_set.dirty |= 1u << i;
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[mods] %s %s: %s\n", s_modp.id.c_str(), o.id.c_str(), mod_setting_value(o).c_str());
+#endif
 
     return true;
 }
@@ -1226,7 +1240,9 @@ int mod_settings_install(uint8_t* rdram, uint8_t parent)
     wr_b(rdram, GCMD_OFF + 0x94, 0);
     wr_b(rdram, GCMD_OFF + 0x05, parent);
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[mods] settings of %s: %d options\n", s_modp.id.c_str(), s_set.rows);
+#endif
 
     return count;
 }
@@ -1609,7 +1625,9 @@ void stage_mod(const ModFile& m)
 
     s_mods_staged = true;
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[mods] drop: %s %s staged as %s\n", m.id.c_str(), m.version.to_string().c_str(), m.file.string().c_str());
+#endif
 
     add_notice(m, mods_text("drop_installed", "INSTALLED - RESTART TO LOAD", "INSTALLIERT - NEUSTART ZUM LADEN", "INSTALLE - REDEMARRER POUR CHARGER"));
 }
@@ -1631,7 +1649,9 @@ void install_dropped(uint8_t* rdram, ModFile m)
     const int cmp = found ? (m.version > it->second.version) - (m.version < it->second.version) : 0;
     const mp::Install kind = mp::install_kind(!m.id.empty(), found, found && it->second.bytes == m.bytes, cmp);
 
+#ifndef RS64_RELEASE
     fprintf(stderr, "[mods] drop: %s (%s) kind %d\n", m.file.string().c_str(), m.id.c_str(), (int)kind);
+#endif
 
     if (kind == mp::Install::NotMod)
     {
@@ -1691,7 +1711,9 @@ void mods_drop_pass(uint8_t* rdram)
     {
         if (SDL_GetTicks() - ms > kDropMaxMs || (menu != MENU_MAIN && !at_mods))
         {
+#ifndef RS64_RELEASE
             fprintf(stderr, "[mods] drop ignored outside the main menu and MODS: %s\n", path.c_str());
+#endif
 
             continue;
         }
@@ -1724,7 +1746,9 @@ void mods_drop_pass(uint8_t* rdram)
 
             return;
         } else {
+#ifndef RS64_RELEASE
             fprintf(stderr, "[mods] drop: the menu did not take the press\n");
+#endif
 
             s_drop_press.open = false;
             s_drop_queue.clear();
@@ -1773,7 +1797,11 @@ void apply_pending_mods()
         // rename replaces a file already at to; the old copy goes only once the new one is in.
         fs::rename(path, to, ec);
 
+#ifdef RS64_RELEASE
+        if (ec) fprintf(stderr, "[mods] install %s failed: %s\n", m.id.c_str(), to.filename().string().c_str());
+#else
         fprintf(stderr, "[mods] installed %s %s as %s%s\n", m.id.c_str(), m.version.to_string().c_str(), to.filename().string().c_str(), ec ? " (failed)" : "");
+#endif
 
         if (ec) continue;
 

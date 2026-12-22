@@ -16,7 +16,8 @@
 - `tools/` — important build tools: `build-tools/` (N64Recomp, RSPRecomp), `shader-tools/` (deko3d shader tools), and `mips-toolchain/` (MIPS compiler for patches).
 - `other-projects/` — unrelated reference projects and old files: `renut/`, `backup-1.0.1/`, `oldbuild/`.
 - `logs/` — Switch test run logs and build logs.
-- SD card layout: `sdmc:/switch/rs64recomp/` (NRO, ROM, `mods/`, `mod_config/`, `saves/`), `config/` (video config, env, NX options, cheats, `switch_state.json`), `logs/` (app logs and `missing_shader_combos.txt`). Touch only this folder.
+- SD card layout: `sdmc:/switch/rs64recomp/` (NRO, ROM, `mods/`, `mod_config/`, `saves/`), `config/` (video config, `mods.json`, `roguesq_input.json`, `switch_state.json`, optional env, NX options and cheat files), `logs/` (app logs and `missing_shader_combos.txt`). Touch only this folder.
+- Switch mods: ship list in `port/mods/platforms.json` (`"switch"`, 16 entries; `lang-ja` deferred). Build `.nrm` with `port/tools/mods/build_code_mods.cmake`, stage with `stage_mods.cmake` into `port/switch/stage/mods/`, pack with `port/switch/tools/package_release.py`, test-upload with `port/switch/tools/upload.py --with-mods`.
 - `RogueSquadron.z64` — game ROM input.
 
 ## Goals
