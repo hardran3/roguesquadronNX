@@ -431,6 +431,64 @@ index 51aec07..1a2cb86 100644
  }
  
  bool load_bindings(Bindings& b, const std::string& path) {
+diff --git a/src/input/input_host.cpp b/src/input/input_host.cpp
+index 9d8c731..a36e7c1 100644
+--- a/src/input/input_host.cpp
++++ b/src/input/input_host.cpp
+@@ -93,6 +93,10 @@ rs64::input::Device last_device() {
+     return s_last_device.load();
+ }
+ 
++void set_last_device(rs64::input::Device d) {
++    s_last_device.store(d);
++}
++
+ // The VR controllers as the game's input poll last read them, for the bindings and the rebind capture; g_vr_ok is false without a session or input focus.
+ static std::atomic<bool> g_vr_ok{false};
+ static std::atomic<uint32_t> g_vr_buttons{0};
+@@ -711,19 +715,30 @@ static std::string pad_device_id(SDL_GameController* pad)
+ std::vector<DeviceChoice> device_choices(const std::string& saved_id, const std::string& saved_name)
+ {
+ 
++#ifdef __SWITCH__
++    // Switch has one pad path; keyboard/mouse and flight-stick rows do nothing here.
++    std::vector<DeviceChoice> out = { { "", "AUTO" } };
++#else
+     std::vector<DeviceChoice> out = { { "", "AUTO" }, { rs64::input::kDeviceKeyboard, "KEYBOARD AND MOUSE" } };
++#endif
+     std::lock_guard<std::mutex> lk(g_bindings_mtx);
+ 
+     for (SDL_GameController* p : g_pads)
+     {
+         const char* name = SDL_GameControllerName(p);
+ 
++#ifdef __SWITCH__
++        out.push_back({ pad_device_id(p), rs64::input::menu_device_name(name ? name : "SWITCH GAMEPAD") });
++#else
+         out.push_back({ pad_device_id(p), rs64::input::menu_device_name(name ? name : "GAMEPAD") });
++#endif
+     }
+ 
++#ifndef __SWITCH__
+     if (!g_open_joys.empty() || saved_id == rs64::input::kDeviceSticks) {
+         out.push_back({ rs64::input::kDeviceSticks, "FLIGHT STICKS" });
+     }
++#endif
+ 
+     const bool listed = std::any_of(out.begin(), out.end(), [&](const DeviceChoice& c) { return c.id == saved_id; });
+ 
+diff --git a/src/input/input_host.h b/src/input/input_host.h
+index be6de2c..654d115 100644
+--- a/src/input/input_host.h
++++ b/src/input/input_host.h
+@@ -95,6 +95,7 @@ namespace rs64::app {
+     int capture_poll(rs64::input::Source* out);
+     void capture_end();
+     rs64::input::Device last_device();
++    void set_last_device(rs64::input::Device d);
+ 
+     // CONTROLS' INPUT DEVICE choices: AUTO, keyboard and mouse, each connected pad, the flight sticks if any, and the saved one if it is unplugged.
+     struct DeviceChoice { std::string id; std::string name; };
 diff --git a/src/util/settings_file.h b/src/util/settings_file.h
 index 032d007..f163b72 100644
 --- a/src/util/settings_file.h

@@ -95,6 +95,7 @@ namespace rs64::app {
     int capture_poll(rs64::input::Source* out);
     void capture_end();
     rs64::input::Device last_device();
+    void set_last_device(rs64::input::Device d);
 
     // CONTROLS' INPUT DEVICE choices: AUTO, keyboard and mouse, each connected pad, the flight sticks if any, and the saved one if it is unplugged.
     struct DeviceChoice { std::string id; std::string name; };

@@ -88,6 +88,7 @@ extern "C" void rs64_camera_shots_init();
 extern "C" void rs64_mod_levels_init();
 extern "C" void rs64_ships_init();
 extern "C" void rs64_menu_config_init(void);
+extern "C" void cvnx_switch_input_init();
 extern "C" void rs64_switch_prepare_settings(void);
 void rs64_queue_light_presets();
 
@@ -286,7 +287,7 @@ namespace {
     }
 
     ultramodern::gfx_callbacks_t::gfx_data_t create_gfx() {
-        SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "1");
+        SDL_SetHint(SDL_HINT_GAMECONTROLLER_USE_BUTTON_LABELS, "0");
         if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK | SDL_INIT_HAPTIC) != 0) {
             fprintf(stderr, "[CVNX] SDL_Init failed: %s\n", SDL_GetError());
         }
@@ -312,6 +313,7 @@ namespace {
         if (!s_cfg) {
             s_cfg = true;
             rs64_menu_config_init();
+            cvnx_switch_input_init();
         }
         SDL_Event event;
         while (SDL_PollEvent(&event)) {

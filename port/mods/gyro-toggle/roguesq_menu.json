@@ -5,7 +5,7 @@
       "label_on": { "en": "GYRO STEERING: ON", "de": "GYRO-STEUERUNG: AN", "fr": "GYROSCOPE: OUI" }, "label_off": { "en": "GYRO STEERING: OFF", "de": "GYRO-STEUERUNG: AUS", "fr": "GYROSCOPE: NON" }, "index": 4 },
 
     { "id": "gyro_menu", "menu": "game_settings", "type": "toggle", "toggle": "gyro", "requires": "!mod:controls-menu",
-      "label_on": { "en": "GYRO STEERING: ON", "de": "GYRO-STEUERUNG: AN", "fr": "GYROSCOPE: OUI" }, "label_off": { "en": "GYRO STEERING: OFF", "de": "GYRO-STEUERUNG: AUS", "fr": "GYROSCOPE: NON" }, "index": 5 },
+      "label_on": { "en": "GYRO STEERING: ON", "de": "GYRO-STEUERUNG: AN", "fr": "GYROSCOPE: OUI" }, "label_off": { "en": "GYRO STEERING: OFF", "de": "GYRO-STEUERUNG: AUS", "fr": "GYROSCOPE: NON" }, "after": "high_resolution" },
 
     { "id": "gyro_pause", "menu": "pause_game_settings", "type": "toggle", "toggle": "gyro", "requires": "!mod:controls-menu",
       "label_on": { "en": "GYRO STEERING  ON", "de": "GYRO-STEUERUNG  AN", "fr": "GYROSCOPE  ON" }, "label_off": { "en": "GYRO STEERING OFF", "de": "GYRO-STEUERUNG AUS", "fr": "GYROSCOPE OFF" } }

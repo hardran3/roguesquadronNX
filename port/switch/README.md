@@ -26,8 +26,9 @@ stock.
 Known issues:
 - The old NX Options menu (ImGui/OpenGL) is not built on the deko3d path. The game's GAME SETTINGS menu now has
   DISPLAY SETTINGS, EXTRA and FLIGHT SETTINGS pages, and the main menu has a MODS page. DISPLAY SETTINGS includes
-  FRAME LIMIT (30 or 60 FPS, default 60). Display settings save to `config/roguesq_video.json`; button mapping and
-  right stick still come from `config/nx_options.txt`. Texture filter and upscale filter are saved settings now.
+  FRAME LIMIT (30 or 60 FPS, default 60). Display settings save to `config/roguesq_video.json`; button mapping
+  comes from `config/roguesq_input.json` when `controls-menu` is on and from `config/nx_options.txt` when it is off,
+  with the same Gamepad defaults as upstream PC. Texture filter and upscale filter are saved settings now.
 - First-pass mods shipped (16): 5 folder mods (`display-settings`, `controls-menu`, `gyro-toggle`, `extra-menu`,
   `sound-test`) and 11 `.nrm` code mods (all off by default). The `lang-ja` mod is not in the first pass. Mods live
   in `mods/`; the MODS page turns them on/off and saves `config/mods.json`. Bindings save to

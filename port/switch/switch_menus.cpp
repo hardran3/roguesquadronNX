@@ -84,7 +84,8 @@ extern "C" const char* rs64_switch_override_json(void) {
     "ds_rt_open", "rt_lights", "rt_shadows", "rt_soft_shadows", "rt_fog_shafts", "rt_ao", "rt_gi", "rt_reflections",
     "ds_hdr_open", "hdr_output", "hdr_white_auto", "hdr_paper_white", "hdr_boost",
     "ds_restart_note", "ds_graphics_api", "ds_frame_interpolation", "ds_target_fps", "ds_vr_mode",
-    "save_log", "start_view", "start_view_pause"
+    "save_log", "start_view", "start_view_pause",
+    "ctl_mouse_sensitivity", "ctl_mouse_smoothing", "ctl_trigger_resistance"
   ],
   "buttons": [
     { "id": "ds_resolution", "menu": "display", "type": "cycle", "cycle": "switch_resolution",

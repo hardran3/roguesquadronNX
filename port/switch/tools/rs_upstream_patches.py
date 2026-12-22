@@ -38,9 +38,12 @@ GAME_GIT = ROOT / "repo" / ".git-upstream"
 GAME_PATHS = [
     "src/game/mod_content/asset_overrides.cpp",
     "src/game/mod_content/mod_level_hooks.cpp",
+    "src/game/menus/controls_menu.cpp",
     "src/game/menus/menu_config.cpp",
     "src/game/menus/mods_menu.cpp",
     "src/input/input_bindings.cpp",
+    "src/input/input_host.cpp",
+    "src/input/input_host.h",
     "src/util/settings_file.h",
     "src/video/render_diag.cpp",
     "src/video/rt64_render_context.cpp",

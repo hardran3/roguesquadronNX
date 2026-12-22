@@ -1,16 +1,27 @@
-// SDL GameController -> N64 pad for player 1. Each Switch button presses the N64 button chosen in NX Options >
-// Controls; the defaults follow the NSO N64 convention: A->A, B->B, ZL->Z, L->L, R/ZR->R, +->Start,
-// right stick->C buttons, D-pad->D-pad.
+// SDL GameController -> N64 pad for player 1. With the controls-menu mod on, the shared bindings
+// (roguesq_input.json) use the same Gamepad layout as upstream PC; menus keep Pad A = confirm, Pad B = back.
+// With the mod off, buttons follow NX Options > Controls, whose defaults match the same Gamepad style.
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <mutex>
+#include <string>
 
 #include <SDL.h>
 
+#include "librecomp/mods.hpp"
+#include "game/game_state.h"
+#include "game/upstream_compat.h"
+#include "input/input_bindings.h"
+#include "input/input_host.h"
+#include "input/touch_menu.h"
 #include "nx_pad.h"
 #include "nx_settings.h"
 #include "recompinput/recompinput.h"
 #include "ultramodern/input.hpp"
+
+extern "C" volatile uint8_t* volatile g_recomp_rdram_for_wp_raw;
 
 namespace {
     constexpr uint16_t N64_A = 0x8000;
@@ -36,10 +47,39 @@ namespace {
     // Re-armed on every VI while the game keeps rumble on, so a short duration stops it promptly.
     constexpr uint32_t RUMBLE_PULSE_MS = 100;
 
+    constexpr const char* kControlsMod = "controls-menu";
+
     std::atomic<SDL_GameController*> current_controller{nullptr};
     std::atomic_bool rumble_on{false};
     std::atomic_bool right_analog_suppressed{false};
     NxStartFilter start_filter;  // game thread only
+
+    bool controls_bindings_on() {
+        return recomp::mods::is_mod_enabled(kControlsMod);
+    }
+
+    // Same menu contexts as the shared PC input path (list/carousel/pause/wheel).
+    rs64::touch::Context switch_menu_context() {
+        const uint8_t* rd = (const uint8_t*)g_recomp_rdram_for_wp_raw;
+        const bool paused = rd != nullptr && rs64::touch::read_paused(rd);
+        const bool demo = rd != nullptr && rs64::touch::read_demo(rd);
+        return rs64::touch::classify(g_active_overlay, rs64_state_current_id(), paused, demo);
+    }
+
+    bool menu_context_active(rs64::touch::Context ctx) {
+        using rs64::touch::Context;
+        return ctx == Context::ListMenu || ctx == Context::Carousel || ctx == Context::PauseMenu || ctx == Context::Wheel;
+    }
+
+    // Keep the shared host's controller pointer and pad list in sync, so its rebind capture and
+    // device list see the Switch pad.
+    void publish_controller(SDL_GameController* controller) {
+        std::lock_guard<std::mutex> lk(rs64::app::g_bindings_mtx);
+        rs64::app::controller = controller;
+        auto& pads = rs64::app::g_pads;
+        pads.erase(std::remove(pads.begin(), pads.end(), controller), pads.end());
+        if (controller != nullptr) pads.push_back(controller);
+    }
 
     float read_axis(SDL_GameController* controller, SDL_GameControllerAxis axis) {
         float value = SDL_GameControllerGetAxis(controller, axis) / AXIS_MAX;
@@ -141,10 +181,30 @@ bool cvnx_read_pad(NxPad* pad) {
     return connected;
 }
 
+// Called once after mods and menus are configured: load roguesq_input.json into the shared bindings.
+extern "C" void cvnx_switch_input_init() {
+    {
+        std::lock_guard<std::mutex> lk(rs64::app::g_bindings_mtx);
+        rs64::input::Bindings b = rs64::input::default_bindings();
+        rs64::input::load_bindings(b, rs64::input::default_config_path());
+        rs64::app::g_bindings = b;
+    }
+    SDL_GameController* controller = current_controller.load();
+    if (controller != nullptr) {
+        publish_controller(controller);
+        rs64::app::set_last_device(rs64::input::Device::Gamepad);
+    }
+}
+
 // Called on the main thread, which owns the SDL event queue.
 void cvnx_input_handle_event(const SDL_Event& event) {
     if (event.type == SDL_CONTROLLERDEVICEADDED && current_controller.load() == nullptr) {
-        current_controller.store(SDL_GameControllerOpen(event.cdevice.which));
+        SDL_GameController* controller = SDL_GameControllerOpen(event.cdevice.which);
+        current_controller.store(controller);
+        if (controller != nullptr) {
+            publish_controller(controller);
+            rs64::app::set_last_device(rs64::input::Device::Gamepad);
+        }
     }
     else if (event.type == SDL_CONTROLLERDEVICEREMOVED) {
         SDL_GameController* controller = current_controller.load();
@@ -152,7 +212,14 @@ void cvnx_input_handle_event(const SDL_Event& event) {
             SDL_JoystickInstanceID(SDL_GameControllerGetJoystick(controller)) == event.cdevice.which) {
             // ponytail: the handle is dropped, not closed, because the game thread may be reading it.
             current_controller.store(nullptr);
+            publish_controller(nullptr);
         }
+    }
+    else if (event.type == SDL_CONTROLLERBUTTONDOWN) {
+        rs64::app::set_last_device(rs64::input::Device::Gamepad);
+    }
+    else if (event.type == SDL_KEYDOWN) {
+        rs64::app::set_last_device(rs64::input::Device::Keyboard);
     }
 }
 
@@ -162,8 +229,56 @@ bool cvnx_get_input(int controller_num, uint16_t* buttons, float* x, float* y) {
     }
     NxPad pad;
     const bool connected = read_game_pad(&pad);
+    SDL_GameController* controller = current_controller.load();
+
+    if (cvnx_menu_owns_pad()) {
+        *buttons = 0;
+        *x = 0.0f;
+        *y = 0.0f;
+        return connected;
+    }
+
+    const rs64::touch::Context menu_ctx = switch_menu_context();
+    const bool in_menu = menu_context_active(menu_ctx);
+
+    if (controls_bindings_on() && controller != nullptr) {
+        const uint32_t raw_buttons = pad.buttons;
+        const uint32_t filtered = start_filter.apply(raw_buttons, SDL_GetTicks64());
+        uint16_t btn = 0;
+        float px = 0.0f, py = 0.0f;
+        {
+            std::lock_guard<std::mutex> lk(rs64::app::g_bindings_mtx);
+            rs64::input::RawState st;
+            st.pad = controller;
+            const std::string& device = rs64::app::g_bindings.input_device;
+            if (!device.empty()) rs64::input::lock_device(st, device, controller);
+            rs64::input::resolve(rs64::app::g_bindings, st, &btn, &px, &py);
+            if (rs64::app::g_bindings.flight_invert_x) px = -px;
+            if (rs64::app::g_bindings.flight_invert_y) py = -py;
+        }
+        // Menus keep Pad A = confirm, Pad B = back like the PC Gamepad layout.
+        if (in_menu) {
+            rs64::input::RawState mst;
+            mst.pad = controller;
+            btn = rs64::input::menu_buttons(btn, rs64::input::menu_fixed_mask(mst, menu_ctx == rs64::touch::Context::PauseMenu));
+        }
+        // Keep the NX Options combo rule: Minus + Plus opens NX Options and never pauses the game.
+        if ((raw_buttons & NX_PLUS) && !(filtered & NX_PLUS)) btn &= ~N64_START;
+        if (!(raw_buttons & NX_PLUS) && (filtered & NX_PLUS)) btn |= N64_START;
+        *buttons = btn;
+        *x = px;
+        *y = py;
+        return connected;
+    }
+
     pad.buttons = start_filter.apply(pad.buttons, SDL_GetTicks64());
-    *buttons = to_n64_buttons(pad);
+    uint16_t btn = to_n64_buttons(pad);
+    if (in_menu && controller != nullptr) {
+        rs64::input::RawState mst;
+        mst.pad = controller;
+        btn = rs64::input::menu_buttons(btn, rs64::input::menu_fixed_mask(mst, menu_ctx == rs64::touch::Context::PauseMenu));
+    }
+    *buttons = btn;
     *x = pad.lx;
     *y = pad.ly;
     return connected;
@@ -188,9 +303,12 @@ void recompinput::set_rumble(int controller_num, bool on) {
 
 void recompinput::update_rumble() {
     SDL_GameController* controller = current_controller.load();
-    if (controller != nullptr && rumble_on.load()) {
-        SDL_GameControllerRumble(controller, RUMBLE_STRENGTH, RUMBLE_STRENGTH, RUMBLE_PULSE_MS);
+    if (controller == nullptr || !rumble_on.load()) return;
+    if (controls_bindings_on()) {
+        std::lock_guard<std::mutex> lk(rs64::app::g_bindings_mtx);
+        if (!rs64::app::g_bindings.rumble.enabled) return;
     }
+    SDL_GameControllerRumble(controller, RUMBLE_STRENGTH, RUMBLE_STRENGTH, RUMBLE_PULSE_MS);
 }
 
 void recompinput::get_gyro_deltas(int, float* x, float* y) {
