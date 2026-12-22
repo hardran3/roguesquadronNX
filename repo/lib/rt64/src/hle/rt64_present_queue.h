@@ -56,6 +56,39 @@ namespace RT64 {
         std::unique_ptr<VideoInterfaceDescriptorSet> fxaaDescriptorSet;
         uint32_t fxaaWidth = 0;
         uint32_t fxaaHeight = 0;
+#ifdef __SWITCH__
+        // Switch post-processing intermediates: internal-resolution source, FSR output, SMAA input/edges/weights and lookup textures.
+        struct SwitchPostResources {
+            std::unique_ptr<RenderTexture> sourceTexture;
+            std::unique_ptr<RenderFramebuffer> sourceFramebuffer;
+            uint32_t sourceWidth = 0;
+            uint32_t sourceHeight = 0;
+            std::unique_ptr<RenderTexture> fsrTexture;
+            std::unique_ptr<RenderFramebuffer> fsrFramebuffer;
+            uint32_t fsrWidth = 0;
+            uint32_t fsrHeight = 0;
+            std::unique_ptr<RenderTexture> smaaInputTexture;
+            std::unique_ptr<RenderFramebuffer> smaaInputFramebuffer;
+            std::unique_ptr<RenderTexture> smaaEdgesTexture;
+            std::unique_ptr<RenderFramebuffer> smaaEdgesFramebuffer;
+            std::unique_ptr<RenderTexture> smaaWeightsTexture;
+            std::unique_ptr<RenderFramebuffer> smaaWeightsFramebuffer;
+            uint32_t smaaWidth = 0;
+            uint32_t smaaHeight = 0;
+            std::unique_ptr<RenderTexture> areaTexture;
+            std::unique_ptr<RenderTexture> searchTexture;
+            std::unique_ptr<RenderBuffer> areaUpload;
+            std::unique_ptr<RenderBuffer> searchUpload;
+            bool lookupsCreated = false;
+            bool lookupsUploaded = false;
+            std::unique_ptr<VideoInterfaceDescriptorSet> linearSet;
+            std::unique_ptr<VideoInterfaceDescriptorSet> rcasSet;
+            std::unique_ptr<VideoInterfaceDescriptorSet> nearestSet;
+            std::unique_ptr<RS64PostSmaaDescriptorSet> smaaSet;
+            std::unique_ptr<RS64PostSmaaDescriptorSet> smaaBlendSet;
+        } rs64Post;
+        void rs64EnsureSmaaLookups(RenderCommandList *commandList);
+#endif
         // HDR output and the HDR debug views: the VI pass (or FXAA) draws the SDR game layer, ImGui the overlay layer, then RS64HdrEncodePS writes the swap chain.
         std::unique_ptr<RenderTexture> hdrGameTexture;
         std::unique_ptr<RenderFramebuffer> hdrGameFramebuffer;

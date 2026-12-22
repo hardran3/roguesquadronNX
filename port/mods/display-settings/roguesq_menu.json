@@ -107,10 +107,19 @@
       "label": { "en": "TEXTURE FILTER", "de": "TEXTURFILTER", "fr": "FILTRE DE TEXTURE" },
       "labels": [ { "en": "BILINEAR", "de": "BILINEAR", "fr": "BILINEAIRE" },
                   { "en": "3-POINT", "de": "3-PUNKT", "fr": "3 POINTS" } ] },
-    { "id": "ds_upscale_filter", "menu": "advanced", "type": "cycle", "cycle": "upscale_filter", "gap_after": 16,
+    { "id": "ds_upscale_filter", "menu": "advanced", "type": "cycle", "cycle": "upscale_filter",
       "label": { "en": "UPSCALE FILTER", "de": "SKALIERUNGSFILTER", "fr": "FILTRE D'AGRANDISSEMENT" },
       "labels": [ { "en": "NEAREST", "de": "NÄCHSTER", "fr": "PLUS PROCHE" },
                   { "en": "LINEAR", "de": "LINEAR", "fr": "LINEAIRE" },
-                  { "en": "AA PIXEL", "de": "AA-PIXEL", "fr": "PIXEL AA" } ] }
+                  { "en": "AA PIXEL", "de": "AA-PIXEL", "fr": "PIXEL AA" },
+                  { "en": "FSR FULL", "de": "FSR VOLL", "fr": "FSR COMPLET" },
+                  { "en": "FSR LITE", "de": "FSR LEICHT", "fr": "FSR LEGER" },
+                  { "en": "MAKO", "de": "MAKO", "fr": "MAKO" } ] },
+    { "id": "ds_fsr_sharpness", "menu": "advanced", "type": "slider", "slider": "fsr_sharpness", "requires": "switch",
+      "label": { "en": "FSR SHARPNESS", "de": "FSR-SCHAERFE", "fr": "NETTETE FSR" },
+      "min": 0, "max": 200, "step": 5 },
+    { "id": "ds_mako_sharpness", "menu": "advanced", "type": "slider", "slider": "mako_sharpness", "requires": "switch",
+      "label": { "en": "MAKO SHARPNESS", "de": "MAKO-SCHAERFE", "fr": "NETTETE MAKO" },
+      "min": 0, "max": 100, "step": 5, "gap_after": 16 }
   ]
 }

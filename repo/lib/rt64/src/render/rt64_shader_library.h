@@ -169,6 +169,12 @@ namespace RT64 {
         ShaderRecord videoInterfaceNearest;
         ShaderRecord videoInterfacePixel;
         ShaderRecord fxaa;
+        ShaderRecord rs64FsrEasu;
+        ShaderRecord rs64FsrRcas;
+        ShaderRecord rs64Mako;
+        ShaderRecord rs64SmaaEdge;
+        ShaderRecord rs64SmaaWeights;
+        ShaderRecord rs64SmaaBlend;
 
         std::unique_ptr<RS64TracedBuild> rs64Traced;
 

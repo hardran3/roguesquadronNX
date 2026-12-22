@@ -1,5 +1,5 @@
 diff --git a/src/game/menus/menu_config.cpp b/src/game/menus/menu_config.cpp
-index c313da1..c809005 100644
+index c313da1..7a7b2ce 100644
 --- a/src/game/menus/menu_config.cpp
 +++ b/src/game/menus/menu_config.cpp
 @@ -1,5 +1,6 @@
@@ -65,7 +65,20 @@ index c313da1..c809005 100644
  
      std::string url = "file://";
      const std::string dir = recomp::mods::get_mods_directory().generic_string();
-@@ -1017,6 +1044,17 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
+@@ -847,6 +874,12 @@ std::unordered_map<std::string, SliderImpl>& sliders() {
+         { "hdr_boost", { [] { return (int)std::lround(rs64::video::hdr_boost()); },
+                          [](int v) { rs64::video::set_hdr_boost((float)v); } } },
+ 
++        // Switch FSR sharpness in hundredths of a stop (0..200) and MAKO sharpness in percent (0..100); both apply at the next present.
++        { "fsr_sharpness", { [] { return (int)std::lround(rs64::video::fsr_sharpness() * 100.0f); },
++                             [](int v) { rs64::video::set_fsr_sharpness((float)v / 100.0f); } } },
++        { "mako_sharpness", { [] { return (int)std::lround(rs64::video::mako_sharpness() * 100.0f); },
++                              [](int v) { rs64::video::set_mako_sharpness((float)v / 100.0f); } } },
++
+         // Mouse sensitivity in thousandths, smoothing and dead zone in percent; the dead zone is the gamepad's and every joystick's.
+         { "mouse_sensitivity", { [] { return input_get([](const rs64::input::Bindings& b) { return (int)std::lround(b.mouse_sensitivity * 1000.0f); }); },
+                                  [](int v) { input_set([v](rs64::input::Bindings& b) { b.mouse_sensitivity = (float)v / 1000.0f; }); } } },
+@@ -1017,6 +1050,17 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
                                      [] { rs64::video::set_terrain_tessellation(kTessellationSteps[(tessellation_step() + 1) % kTessellationStepCount]); },
                                      [](int i) { return tessellation_step_text(i); } } },
          { "resolution", display_cycle(rs64::video::Display::Resolution) },
@@ -83,7 +96,7 @@ index c313da1..c809005 100644
          { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
          { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
          { "texture_filter", display_cycle(rs64::video::Display::TextureFilter) },
-@@ -1569,6 +1607,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
+@@ -1569,6 +1613,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
  
      rdram[(off + (uint32_t)n) ^ 3] = 0;
      uint32_t vaddr = off + 0x80000000u;
@@ -91,7 +104,7 @@ index c313da1..c809005 100644
      cache.emplace(s, vaddr);
  
      return vaddr;
-@@ -1681,6 +1720,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
+@@ -1681,6 +1726,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
      for (size_t i = 0; i < n; ++i) rdram[(off + (uint32_t)i) ^ 3] = (uint8_t)s[i];
  
      rdram[(off + (uint32_t)n) ^ 3] = 0;
@@ -99,7 +112,7 @@ index c313da1..c809005 100644
  }
  
  // Custom mod pages get their own menu ids from 13 (setupMenuData skips its per-menu builders for them; the build hook supplies the entry count).
-@@ -2088,12 +2128,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+@@ -2088,12 +2134,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
          return false;
      }
  
@@ -119,7 +132,7 @@ index c313da1..c809005 100644
  #ifdef _WIN32
      if (c == "windows") return true;
  #else
-@@ -3543,7 +3589,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
+@@ -3543,7 +3595,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
      ctx->r22 = 1;
      s_page_parent_of[page_id(s_pilot_page)] = MENU_MAIN;
  
@@ -129,7 +142,7 @@ index c313da1..c809005 100644
  }
  
  // A page with a shared row: the cursor moves by line (wrapping) and left/right within a line; the native list order would step through a row's entries one by one.
-@@ -3728,7 +3776,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
+@@ -3728,7 +3782,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
      wr_b(rdram, sp + 0x9F, 1);
      wr_w(rdram, sp + 0x118, rd_w(rdram, 0x000A6760u));
  
@@ -615,7 +628,7 @@ index c5860ec..f4a0760 100644
          s_frames = 0;
          s_pres_sum = s_pres_max = 0;
 diff --git a/src/video/rt64_render_context.cpp b/src/video/rt64_render_context.cpp
-index 4a8ed05..9c45900 100644
+index 4a8ed05..bc373cd 100644
 --- a/src/video/rt64_render_context.cpp
 +++ b/src/video/rt64_render_context.cpp
 @@ -50,6 +50,14 @@ extern SDL_Window* g_sdl_window;
@@ -822,7 +835,7 @@ index 4a8ed05..9c45900 100644
 +        app->userConfig.idleWorkActive = false;
 +        // Frame interpolation stays off on Switch; FRAME LIMIT offers 30 or 60 frames a second (60 by default).
 +        rs64::video::clamp_switch_frame_limit(app->userConfig);
-+        // Switch keeps OFF or FXAA only; MSAA and SSAA from a copied config are dropped.
++        // Switch keeps OFF, FXAA or SMAA only; MSAA and SSAA from a copied config are dropped.
 +        rs64::video::normalize_switch_aa(app->userConfig);
 +        rs64::video::set_framebuffer_writeback(false);
 +
@@ -935,7 +948,7 @@ index 4a8ed05..9c45900 100644
  
          diag().log_gamestate();
 diff --git a/src/video/video_config.cpp b/src/video/video_config.cpp
-index eb974ab..4c68122 100644
+index eb974ab..cdc0ba4 100644
 --- a/src/video/video_config.cpp
 +++ b/src/video/video_config.cpp
 @@ -90,9 +90,13 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
@@ -968,7 +981,60 @@ index eb974ab..4c68122 100644
      const UC::RefreshRate rate = want ? interp_rate() : g_desired.refreshRate;
  
      if (want != g_demo_interp || uc.refreshRate != rate)
-@@ -309,8 +320,17 @@ int count_of(const UC& uc, Display d)
+@@ -166,19 +177,21 @@ struct RestartSettings
+ 
+ std::optional<RestartSettings> g_started;
+ 
+-struct AaPreset { UC::Antialiasing msaa; int ssaa; bool fxaa; const char* name; };
++struct AaPreset { UC::Antialiasing msaa; int ssaa; bool fxaa; bool smaa; const char* name; };
+ 
+ const AaPreset kAaPresets[] = {
+-    { UC::Antialiasing::None,   1, false, "OFF" },
+-    { UC::Antialiasing::None,   1, true,  "FXAA" },
+-    { UC::Antialiasing::MSAA2X, 1, false, "MSAA 2X" },
+-    { UC::Antialiasing::MSAA4X, 1, false, "MSAA 4X" },
+-    { UC::Antialiasing::MSAA8X, 1, false, "MSAA 8X" },
+-    { UC::Antialiasing::None,   2, false, "SSAA 2X" },
+-    { UC::Antialiasing::None,   4, false, "SSAA 4X" },
++    { UC::Antialiasing::None,   1, false, false, "OFF" },
++    { UC::Antialiasing::None,   1, true,  false, "FXAA" },
++    { UC::Antialiasing::MSAA2X, 1, false, false, "MSAA 2X" },
++    { UC::Antialiasing::MSAA4X, 1, false, false, "MSAA 4X" },
++    { UC::Antialiasing::MSAA8X, 1, false, false, "MSAA 8X" },
++    { UC::Antialiasing::None,   2, false, false, "SSAA 2X" },
++    { UC::Antialiasing::None,   4, false, false, "SSAA 4X" },
++    { UC::Antialiasing::None,   1, false, true,  "SMAA" },
+ };
+ 
+-constexpr int kAaPresetCount = (int)(sizeof(kAaPresets) / sizeof(kAaPresets[0]));
++// The last preset (SMAA) is enabled on Switch only, where ANTI-ALIASING is handled separately.
++constexpr int kAaPresetCount = (int)(sizeof(kAaPresets) / sizeof(kAaPresets[0])) - 1;
+ 
+ // The ANTI-ALIASING choice that renders: a saved SSAA above what the cap allows at this resolution shows as the step RT64 lowers it to.
+ int shown_aa_preset(const UC& uc)
+@@ -192,7 +205,8 @@ int shown_aa_preset(const UC& uc)
+ }
+ 
+ const char* const kResolutionNames[] = { "AUTO", "1X", "2X", "3X", "4X" };
+-const char* const kUpscaleNames[] = { "NEAREST", "LINEAR", "AA PIXEL" };
++const char* const kUpscaleNames[] = { "NEAREST", "LINEAR", "AA PIXEL", "FSR FULL", "FSR LITE", "MAKO" };
++const char* const kSwitchAaNames[] = { "OFF", "FXAA", "SMAA" };
+ const char* const kTextureNames[] = { "BILINEAR", "3-POINT" };
+ const char* const kOnOff[] = { "OFF", "ON" };
+ 
+@@ -288,7 +302,11 @@ int choice_of(const UC& uc, Display d)
+     switch (d) {
+         case Display::Resolution:         return resolution_choice(uc);
+         case Display::Widescreen:         return uc.aspectRatio == UC::AspectRatio::Expand ? 1 : 0;
++#ifdef __SWITCH__
++        case Display::AntiAliasing:       return uc.fxaa ? 1 : (uc.smaa ? 2 : ((uc.antialiasing == UC::Antialiasing::None && uc.downsampleMultiplier == 1) ? 0 : -1));
++#else
+         case Display::AntiAliasing:       return shown_aa_preset(uc);
++#endif
+         case Display::FrameInterpolation: return uc.refreshRate != UC::RefreshRate::Original ? 1 : 0;
+         case Display::TextureFilter:      return uc.threePointFiltering ? 1 : 0;
+         case Display::UpscaleFilter:      return upscale_choice(uc);
+@@ -309,9 +327,19 @@ int count_of(const UC& uc, Display d)
  {
  
      switch (d) {
@@ -978,16 +1044,27 @@ index eb974ab..4c68122 100644
          case Display::Resolution:    return 5;
 +#endif
 +#ifdef __SWITCH__
-+        // Switch offers OFF and FXAA only; MSAA and SSAA are too heavy. SMAA and the renut filters come later.
-+        case Display::AntiAliasing:  return 2;
++        // Switch offers OFF, FXAA and SMAA; MSAA and SSAA are too heavy.
++        case Display::AntiAliasing:  return 3;
++        case Display::UpscaleFilter: return 6;
 +#else
          case Display::AntiAliasing:  return kAaPresetCount;
-+#endif
          case Display::UpscaleFilter: return 3;
++#endif
          case Display::GraphicsApi:   return kApiCount;
          case Display::TargetFps:     return (int)target_choices(uc).size();
-@@ -337,11 +357,12 @@ void step_in(UC& uc, Display d)
- 
+         default:                     return 2;
+@@ -334,17 +362,24 @@ void step_in(UC& uc, Display d)
+             break;
+         case Display::AntiAliasing:
+         {
+-
++#ifdef __SWITCH__
++            uc.antialiasing = UC::Antialiasing::None;
++            uc.downsampleMultiplier = 1;
++            uc.fxaa = (next == 1);
++            uc.smaa = (next == 2);
++#else
              // SSAA steps the cap would lower at this resolution are skipped, so the row never names one that doesn't render.
              const float base = g_ssaa_base.load(std::memory_order_relaxed);
 +            const int aa_count = count_of(uc, Display::AntiAliasing);
@@ -1001,7 +1078,39 @@ index eb974ab..4c68122 100644
              }
  
              apply_aa_preset(uc, pick);
-@@ -700,17 +721,38 @@ static void single_aa(UC& uc)
++#endif
+             break;
+         }
+         case Display::TextureFilter:
+@@ -669,7 +704,7 @@ int aa_preset(const UC& uc)
+     {
+         const AaPreset& p = kAaPresets[i];
+ 
+-        if (uc.antialiasing == p.msaa && uc.downsampleMultiplier == p.ssaa && uc.fxaa == p.fxaa) return i;
++        if (uc.antialiasing == p.msaa && uc.downsampleMultiplier == p.ssaa && uc.fxaa == p.fxaa && uc.smaa == p.smaa) return i;
+     }
+ 
+     return -1;
+@@ -683,6 +718,7 @@ void apply_aa_preset(UC& uc, int preset)
+     uc.antialiasing = p.msaa;
+     uc.downsampleMultiplier = p.ssaa;
+     uc.fxaa = p.fxaa;
++    uc.smaa = p.smaa;
+ }
+ 
+ // One anti-aliasing method at a time, as the menu offers them: SSAA under MSAA multiplies the multisampled target (SSAA 2X + MSAA 4X ran at 2 fps where
+@@ -694,23 +730,48 @@ static void single_aa(UC& uc)
+     const bool ssaa = uc.downsampleMultiplier > 1;
+ 
+     if (msaa && ssaa) uc.downsampleMultiplier = 1;
+-    if ((msaa || ssaa) && uc.fxaa) uc.fxaa = false;
++    if (msaa || ssaa) {
++        uc.fxaa = false;
++        uc.smaa = false;
++    }
++    if (uc.fxaa) uc.smaa = false;
+ }
+ 
  int resolution_choice(const UC& uc)
  {
  
@@ -1040,7 +1149,7 @@ index eb974ab..4c68122 100644
      if (choice <= 0) {
          uc.resolution = UC::Resolution::WindowIntegerScale;
      } else if (choice == 1) {
-@@ -719,6 +761,7 @@ void apply_resolution_choice(UC& uc, int choice)
+@@ -719,6 +780,7 @@ void apply_resolution_choice(UC& uc, int choice)
          uc.resolution = UC::Resolution::Manual;
          uc.resolutionMultiplier = (double)std::min(choice, 4);
      }
@@ -1048,7 +1157,57 @@ index eb974ab..4c68122 100644
  }
  
  int upscale_choice(const UC& uc)
-@@ -767,7 +810,15 @@ std::string display_label(Display d, int choice)
+@@ -727,13 +789,47 @@ int upscale_choice(const UC& uc)
+     switch (uc.filtering) {
+         case UC::Filtering::Nearest: return 0;
+         case UC::Filtering::Linear:  return 1;
+-        default:                     return 2;
++        case UC::Filtering::AntiAliasedPixelScaling: return 2;
++        case UC::Filtering::FSRFull: return 3;
++        case UC::Filtering::FSRLite: return 4;
++        case UC::Filtering::Mako: return 5;
++        default: return 1;
+     }
+ }
+ 
+ void apply_upscale_choice(UC& uc, int choice)
+ {
+-    uc.filtering = choice <= 0 ? UC::Filtering::Nearest : choice == 1 ? UC::Filtering::Linear : UC::Filtering::AntiAliasedPixelScaling;
++    static const UC::Filtering kChoices[] = {
++        UC::Filtering::Nearest, UC::Filtering::Linear, UC::Filtering::AntiAliasedPixelScaling,
++        UC::Filtering::FSRFull, UC::Filtering::FSRLite, UC::Filtering::Mako,
++    };
++    uc.filtering = kChoices[std::clamp(choice, 0, 5)];
++}
++
++float fsr_sharpness()
++{
++    std::lock_guard<std::mutex> lock(g_display_mutex);
++    return g_desired.fsrSharpness;
++}
++
++void set_fsr_sharpness(float stops)
++{
++    std::lock_guard<std::mutex> lock(g_display_mutex);
++    g_desired.fsrSharpness = std::clamp(stops, 0.0f, 2.0f);
++    g_pending = true;
++}
++
++float mako_sharpness()
++{
++    std::lock_guard<std::mutex> lock(g_display_mutex);
++    return g_desired.makoSharpness;
++}
++
++void set_mako_sharpness(float sharpness)
++{
++    std::lock_guard<std::mutex> lock(g_display_mutex);
++    g_desired.makoSharpness = std::clamp(sharpness, 0.0f, 1.0f);
++    g_pending = true;
+ }
+ 
+ int display_value(Display d)
+@@ -767,9 +863,21 @@ std::string display_label(Display d, int choice)
      if (choice < 0) return "CUSTOM";
  
      switch (d) {
@@ -1061,10 +1220,17 @@ index eb974ab..4c68122 100644
 +#else
          case Display::Resolution:    return kResolutionNames[std::min(choice, 4)];
 +#endif
++#ifdef __SWITCH__
++        case Display::AntiAliasing:  return kSwitchAaNames[std::min(choice, 2)];
++#else
          case Display::AntiAliasing:  return kAaPresets[std::min(choice, kAaPresetCount - 1)].name;
-         case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 2)];
+-        case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 2)];
++#endif
++        case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 5)];
          case Display::TextureFilter: return kTextureNames[choice ? 1 : 0];
-@@ -800,6 +851,93 @@ bool frame_interpolation_on()
+         case Display::GraphicsApi:   return kApiNames[std::min(choice, kApiCount - 1)];
+         case Display::TargetFps:     break;
+@@ -800,6 +908,94 @@ bool frame_interpolation_on()
      return g_desired.refreshRate != UC::RefreshRate::Original;
  }
  
@@ -1149,16 +1315,45 @@ index eb974ab..4c68122 100644
 +void normalize_switch_aa(UC& uc)
 +{
 +
-+    // Switch offers OFF and FXAA only. A config copied from PC can carry MSAA or SSAA: drop those, keep FXAA.
++    // Switch offers OFF, FXAA and SMAA. A config copied from PC can carry MSAA or SSAA: drop those, keep one post AA method.
 +    uc.antialiasing = UC::Antialiasing::None;
 +    uc.downsampleMultiplier = 1;
++    single_aa(uc);
 +}
 +#endif
 +
  RestartSettings restart_snapshot(const UC& uc)
  {
      return { uc.graphicsAPI, d3d10(), vr_mode() };
-@@ -1164,6 +1302,12 @@ void apply_friendly(UC& uc, const json& j)
+@@ -846,6 +1042,9 @@ ApplyResult apply_pending(UC& uc, bool demo)
+     uc.antialiasing = d.antialiasing;
+     uc.downsampleMultiplier = d.downsampleMultiplier;
+     uc.fxaa = d.fxaa;
++    uc.smaa = d.smaa;
++    uc.fsrSharpness = d.fsrSharpness;
++    uc.makoSharpness = d.makoSharpness;
+     uc.refreshRate = d.refreshRate;
+     uc.refreshRateTarget = d.refreshRateTarget;
+     uc.threePointFiltering = d.threePointFiltering;
+@@ -1096,6 +1295,7 @@ void apply_friendly(UC& uc, const json& j)
+     if (auto v = get<int>(j, "supersampling")) uc.downsampleMultiplier = *v;
+     if (auto v = get<int>(j, "ssaa")) uc.downsampleMultiplier = *v;
+     if (auto v = get<bool>(j, "fxaa")) uc.fxaa = *v;
++    if (auto v = get<bool>(j, "smaa")) uc.smaa = *v;
+     if (auto v = get<bool>(j, "vsync")) uc.vsync = *v;
+ 
+     if (auto v = get<bool>(j, "smoothUpscale")) {
+@@ -1144,6 +1344,9 @@ void apply_friendly(UC& uc, const json& j)
+         adv_get(a, "displayBuffering", uc.displayBuffering);
+         adv_get(a, "antialiasing", uc.antialiasing);
+         adv_get(a, "filtering", uc.filtering);
++        adv_get(a, "smaa", uc.smaa);
++        adv_get(a, "fsrSharpness", uc.fsrSharpness);
++        adv_get(a, "makoSharpness", uc.makoSharpness);
+         adv_get(a, "aspectRatio", uc.aspectRatio);
+         adv_get(a, "extAspectRatio", uc.extAspectRatio);
+         adv_get(a, "upscale2D", uc.upscale2D);
+@@ -1164,6 +1367,12 @@ void apply_friendly(UC& uc, const json& j)
  
      single_aa(uc);
      uc.validate();
@@ -1171,8 +1366,25 @@ index eb974ab..4c68122 100644
  }
  
  json to_friendly(const UC& uc)
+@@ -1245,6 +1454,7 @@ json to_friendly(const UC& uc)
+ 
+     j["ssaa"] = uc.downsampleMultiplier;
+     j["fxaa"] = uc.fxaa;
++    j["smaa"] = uc.smaa;
+     j["vsync"] = uc.vsync;
+ 
+     if (uc.filtering == UC::Filtering::AntiAliasedPixelScaling) {
+@@ -1284,6 +1494,8 @@ json to_friendly(const UC& uc)
+ 
+     // Fields with no friendly key: always mirrored into advanced so a round-trip
+     // against any baseline is exact and the raw knobs stay discoverable.
++    adv["fsrSharpness"] = uc.fsrSharpness;
++    adv["makoSharpness"] = uc.makoSharpness;
+     adv["upscale2D"] = uc.upscale2D;
+     adv["hardwareResolve"] = uc.hardwareResolve;
+     adv["idleWorkActive"] = uc.idleWorkActive;
 diff --git a/src/video/video_config.h b/src/video/video_config.h
-index 34947a2..aa157d6 100644
+index 34947a2..5c9610a 100644
 --- a/src/video/video_config.h
 +++ b/src/video/video_config.h
 @@ -42,7 +42,7 @@ bool legacy_terrain();
@@ -1206,12 +1418,24 @@ index 34947a2..aa157d6 100644
  // Cutscenes keep the view distance the game sets per shot ("keepCutsceneDrawDistance", default on); ROGUESQ_CINE_DRAW_DIST overrides.
  bool keep_cutscene_draw_distance();
  void set_keep_cutscene_draw_distance(bool on);
-@@ -177,7 +192,7 @@ bool frame_interpolation_on();
+@@ -170,6 +185,11 @@ enum class Display { Resolution, Widescreen, AntiAliasing, FrameInterpolation, T
+ int display_value(Display d);
+ void step_display(Display d);
+ int display_choice_count(Display d);
++// Sharpness of the Switch FSR (stops, 0..2, default 0.25) and MAKO (0..1, default 0.8) upscale filters; apply at the next present.
++float fsr_sharpness();
++void set_fsr_sharpness(float stops);
++float mako_sharpness();
++void set_mako_sharpness(float sharpness);
+ // English choice text ("AUTO", "MSAA 4X", "3-POINT", "DISPLAY", "144", ...); "CUSTOM" for -1.
+ std::string display_label(Display d, int choice);
+ bool frame_interpolation_on();
+@@ -177,7 +197,7 @@ bool frame_interpolation_on();
  // A setting read only at launch (renderer backend, VR mode) differs from the one running now.
  bool restart_required();
  
 -// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
-+// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X on PC; 1X (N64), 1.5X, 1.75X, 2X, 2.25X on Switch. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
++// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X on PC; 1X (N64), 1.5X, 1.75X, 2X, 2.25X on Switch. Anti-aliasing: OFF, FXAA, SMAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM); Switch offers OFF, FXAA, SMAA. Upscale: NEAREST, LINEAR, AA PIXEL, FSR FULL, FSR LITE, MAKO (last three on Switch only).
  int aa_preset(const RT64::UserConfiguration& uc);
  void apply_aa_preset(RT64::UserConfiguration& uc, int preset);
  int resolution_choice(const RT64::UserConfiguration& uc);

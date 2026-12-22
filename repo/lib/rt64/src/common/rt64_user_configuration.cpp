@@ -24,6 +24,9 @@ namespace RT64 {
         j["upscale2D"] = cfg.upscale2D;
         j["threePointFiltering"] = cfg.threePointFiltering;
         j["fxaa"] = cfg.fxaa;
+        j["smaa"] = cfg.smaa;
+        j["fsrSharpness"] = cfg.fsrSharpness;
+        j["makoSharpness"] = cfg.makoSharpness;
         j["vsync"] = cfg.vsync;
         j["refreshRate"] = cfg.refreshRate;
         j["refreshRateTarget"] = cfg.refreshRateTarget;
@@ -49,6 +52,9 @@ namespace RT64 {
         cfg.upscale2D = j.value("upscale2D", defaultCfg.upscale2D);
         cfg.threePointFiltering = j.value("threePointFiltering", defaultCfg.threePointFiltering);
         cfg.fxaa = j.value("fxaa", defaultCfg.fxaa);
+        cfg.smaa = j.value("smaa", defaultCfg.smaa);
+        cfg.fsrSharpness = j.value("fsrSharpness", defaultCfg.fsrSharpness);
+        cfg.makoSharpness = j.value("makoSharpness", defaultCfg.makoSharpness);
         cfg.vsync = j.value("vsync", defaultCfg.vsync);
         cfg.refreshRate = j.value("refreshRate", defaultCfg.refreshRate);
         cfg.refreshRateTarget = j.value("refreshRateTarget", defaultCfg.refreshRateTarget);
@@ -82,6 +88,9 @@ namespace RT64 {
         upscale2D = Upscale2D::ScaledOnly;
         threePointFiltering = true;
         fxaa = false;
+        smaa = false;
+        fsrSharpness = 0.25f;
+        makoSharpness = 0.8f;
         vsync = true;
         refreshRate = RefreshRate::Original;
         refreshRateTarget = 60;
@@ -108,6 +117,8 @@ namespace RT64 {
         aspectTarget = std::clamp<double>(aspectTarget, 0.1f, 100.0f);
         extAspectTarget = std::clamp<double>(extAspectTarget, 0.1f, 100.0f);
         refreshRateTarget = std::clamp<int>(refreshRateTarget, 10, 1000);
+        fsrSharpness = std::clamp<float>(fsrSharpness, 0.0f, 2.0f);
+        makoSharpness = std::clamp<float>(makoSharpness, 0.0f, 1.0f);
 
         if (!isGraphicsAPISupported(graphicsAPI)) {
             graphicsAPI = GraphicsAPI::Automatic;

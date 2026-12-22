@@ -157,6 +157,27 @@ namespace RT64 {
         }
     };
 
+    // Switch SMAA weights and blend passes: three textures and one linear clamp sampler.
+    struct RS64PostSmaaDescriptorSet : RenderDescriptorSetBase {
+        uint32_t gInput;
+        uint32_t gAux;
+        uint32_t gExtra;
+        uint32_t gSampler;
+
+        RS64PostSmaaDescriptorSet(const RenderSampler *sampler, RenderDevice *device = nullptr) {
+            builder.begin();
+            gInput = builder.addTexture(1);
+            gAux = builder.addTexture(2);
+            gExtra = builder.addTexture(3);
+            gSampler = builder.addImmutableSampler(4, &sampler);
+            builder.end();
+
+            if (device != nullptr) {
+                create(device);
+            }
+        }
+    };
+
     struct RS64ShadowBlurDescriptorSet : RenderDescriptorSetBase {
         uint32_t gBlur;
         uint32_t gDepth;

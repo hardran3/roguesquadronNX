@@ -874,6 +874,12 @@ std::unordered_map<std::string, SliderImpl>& sliders() {
         { "hdr_boost", { [] { return (int)std::lround(rs64::video::hdr_boost()); },
                          [](int v) { rs64::video::set_hdr_boost((float)v); } } },
 
+        // Switch FSR sharpness in hundredths of a stop (0..200) and MAKO sharpness in percent (0..100); both apply at the next present.
+        { "fsr_sharpness", { [] { return (int)std::lround(rs64::video::fsr_sharpness() * 100.0f); },
+                             [](int v) { rs64::video::set_fsr_sharpness((float)v / 100.0f); } } },
+        { "mako_sharpness", { [] { return (int)std::lround(rs64::video::mako_sharpness() * 100.0f); },
+                              [](int v) { rs64::video::set_mako_sharpness((float)v / 100.0f); } } },
+
         // Mouse sensitivity in thousandths, smoothing and dead zone in percent; the dead zone is the gamepad's and every joystick's.
         { "mouse_sensitivity", { [] { return input_get([](const rs64::input::Bindings& b) { return (int)std::lround(b.mouse_sensitivity * 1000.0f); }); },
                                  [](int v) { input_set([v](rs64::input::Bindings& b) { b.mouse_sensitivity = (float)v / 1000.0f; }); } } },

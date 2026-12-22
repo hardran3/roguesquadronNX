@@ -57,6 +57,9 @@ namespace RT64 {
             Nearest,
             Linear,
             AntiAliasedPixelScaling,
+            FSRFull,
+            FSRLite,
+            Mako,
             OptionCount
         };
 
@@ -109,6 +112,9 @@ namespace RT64 {
         Upscale2D upscale2D;
         bool threePointFiltering;
         bool fxaa;
+        bool smaa;
+        float fsrSharpness;
+        float makoSharpness;
         bool vsync;
         RefreshRate refreshRate;
         int refreshRateTarget;
@@ -159,7 +165,10 @@ namespace RT64 {
     NLOHMANN_JSON_SERIALIZE_ENUM(UserConfiguration::Filtering, {
         { UserConfiguration::Filtering::Nearest, "Nearest" },
         { UserConfiguration::Filtering::Linear, "Linear" },
-        { UserConfiguration::Filtering::AntiAliasedPixelScaling, "AntiAliasedPixelScaling" }
+        { UserConfiguration::Filtering::AntiAliasedPixelScaling, "AntiAliasedPixelScaling" },
+        { UserConfiguration::Filtering::FSRFull, "FSRFull" },
+        { UserConfiguration::Filtering::FSRLite, "FSRLite" },
+        { UserConfiguration::Filtering::Mako, "Mako" }
     });
 
     NLOHMANN_JSON_SERIALIZE_ENUM(UserConfiguration::Upscale2D, {

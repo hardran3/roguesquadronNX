@@ -1467,7 +1467,7 @@ public:
         app->userConfig.idleWorkActive = false;
         // Frame interpolation stays off on Switch; FRAME LIMIT offers 30 or 60 frames a second (60 by default).
         rs64::video::clamp_switch_frame_limit(app->userConfig);
-        // Switch keeps OFF or FXAA only; MSAA and SSAA from a copied config are dropped.
+        // Switch keeps OFF, FXAA or SMAA only; MSAA and SSAA from a copied config are dropped.
         rs64::video::normalize_switch_aa(app->userConfig);
         rs64::video::set_framebuffer_writeback(false);
 

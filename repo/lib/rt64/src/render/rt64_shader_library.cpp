@@ -229,6 +229,7 @@
 
 #include "rt64_descriptor_sets.h"
 #include "rt64_render_target.h"
+#include "shared/rt64_rs64_post.h"
 
 #ifdef _WIN32
 #   define CREATE_SHADER_INPUTS(DXIL_BLOB, SPIRV_BLOB, MSL_BLOB, ENTRY_NAME, SHADER_FORMAT)\
@@ -730,6 +731,81 @@ namespace RT64 {
             pipelineDesc.pixelShader = fxaaShader.get();
             pipelineDesc.pipelineLayout = fxaa.pipelineLayout.get();
             fxaa.pipeline = device->createGraphicsPipeline(pipelineDesc);
+
+#ifdef __SWITCH__
+            // Switch post-processing: FSR1 EASU/RCAS, MAKO and SMAA 1x passes.
+            {
+                VideoInterfaceDescriptorSet postLinearSet(samplerLibrary.linear.clampClamp.get());
+                std::unique_ptr<RenderShader> easuShader = device->createShader(CREATE_SHADER_INPUTS_DK(RS64FsrEasuPSBlobDXIL, RS64FsrEasuPSBlobSPIRV, RS64FsrEasuPSBlobMSL, RS64FsrEasuPSBlobDEKO3D, "PSMain", shaderFormat));
+                layoutBuilder.begin();
+                layoutBuilder.addPushConstant(0, 0, sizeof(interop::RS64FsrEasuCB), RenderShaderStageFlag::PIXEL);
+                layoutBuilder.addDescriptorSet(postLinearSet);
+                layoutBuilder.end();
+                rs64FsrEasu.pipelineLayout = layoutBuilder.create(device);
+                pipelineDesc.pixelShader = easuShader.get();
+                pipelineDesc.renderTargetFormat[0] = SwapChainFormat;
+                pipelineDesc.pipelineLayout = rs64FsrEasu.pipelineLayout.get();
+                rs64FsrEasu.pipeline = device->createGraphicsPipeline(pipelineDesc);
+
+                std::unique_ptr<RenderShader> rcasShader = device->createShader(CREATE_SHADER_INPUTS_DK(RS64FsrRcasPSBlobDXIL, RS64FsrRcasPSBlobSPIRV, RS64FsrRcasPSBlobMSL, RS64FsrRcasPSBlobDEKO3D, "PSMain", shaderFormat));
+                layoutBuilder.begin();
+                layoutBuilder.addPushConstant(0, 0, sizeof(interop::RS64FsrRcasCB), RenderShaderStageFlag::PIXEL);
+                layoutBuilder.addDescriptorSet(postLinearSet);
+                layoutBuilder.end();
+                rs64FsrRcas.pipelineLayout = layoutBuilder.create(device);
+                pipelineDesc.pixelShader = rcasShader.get();
+                pipelineDesc.renderTargetFormat[0] = SwapChainFormat;
+                pipelineDesc.pipelineLayout = rs64FsrRcas.pipelineLayout.get();
+                rs64FsrRcas.pipeline = device->createGraphicsPipeline(pipelineDesc);
+
+                std::unique_ptr<RenderShader> makoShader = device->createShader(CREATE_SHADER_INPUTS_DK(RS64MakoPSBlobDXIL, RS64MakoPSBlobSPIRV, RS64MakoPSBlobMSL, RS64MakoPSBlobDEKO3D, "PSMain", shaderFormat));
+                layoutBuilder.begin();
+                layoutBuilder.addPushConstant(0, 0, sizeof(interop::RS64MakoCB), RenderShaderStageFlag::PIXEL);
+                layoutBuilder.addDescriptorSet(postLinearSet);
+                layoutBuilder.end();
+                rs64Mako.pipelineLayout = layoutBuilder.create(device);
+                pipelineDesc.pixelShader = makoShader.get();
+                pipelineDesc.renderTargetFormat[0] = SwapChainFormat;
+                pipelineDesc.pipelineLayout = rs64Mako.pipelineLayout.get();
+                rs64Mako.pipeline = device->createGraphicsPipeline(pipelineDesc);
+            }
+            {
+                VideoInterfaceDescriptorSet smaaEdgeSet(samplerLibrary.nearest.clampClamp.get());
+                std::unique_ptr<RenderShader> edgeShader = device->createShader(CREATE_SHADER_INPUTS_DK(RS64SmaaEdgePSBlobDXIL, RS64SmaaEdgePSBlobSPIRV, RS64SmaaEdgePSBlobMSL, RS64SmaaEdgePSBlobDEKO3D, "PSMain", shaderFormat));
+                layoutBuilder.begin();
+                layoutBuilder.addPushConstant(0, 0, sizeof(interop::RS64SmaaCB), RenderShaderStageFlag::PIXEL);
+                layoutBuilder.addDescriptorSet(smaaEdgeSet);
+                layoutBuilder.end();
+                rs64SmaaEdge.pipelineLayout = layoutBuilder.create(device);
+                pipelineDesc.pixelShader = edgeShader.get();
+                pipelineDesc.renderTargetFormat[0] = RenderFormat::R8G8_UNORM;
+                pipelineDesc.pipelineLayout = rs64SmaaEdge.pipelineLayout.get();
+                rs64SmaaEdge.pipeline = device->createGraphicsPipeline(pipelineDesc);
+
+                RS64PostSmaaDescriptorSet smaaSet(samplerLibrary.linear.clampClamp.get());
+                std::unique_ptr<RenderShader> weightsShader = device->createShader(CREATE_SHADER_INPUTS_DK(RS64SmaaWeightsPSBlobDXIL, RS64SmaaWeightsPSBlobSPIRV, RS64SmaaWeightsPSBlobMSL, RS64SmaaWeightsPSBlobDEKO3D, "PSMain", shaderFormat));
+                layoutBuilder.begin();
+                layoutBuilder.addPushConstant(0, 0, sizeof(interop::RS64SmaaCB), RenderShaderStageFlag::PIXEL);
+                layoutBuilder.addDescriptorSet(smaaSet);
+                layoutBuilder.end();
+                rs64SmaaWeights.pipelineLayout = layoutBuilder.create(device);
+                pipelineDesc.pixelShader = weightsShader.get();
+                pipelineDesc.renderTargetFormat[0] = RenderFormat::R8G8B8A8_UNORM;
+                pipelineDesc.pipelineLayout = rs64SmaaWeights.pipelineLayout.get();
+                rs64SmaaWeights.pipeline = device->createGraphicsPipeline(pipelineDesc);
+
+                std::unique_ptr<RenderShader> blendShader = device->createShader(CREATE_SHADER_INPUTS_DK(RS64SmaaBlendPSBlobDXIL, RS64SmaaBlendPSBlobSPIRV, RS64SmaaBlendPSBlobMSL, RS64SmaaBlendPSBlobDEKO3D, "PSMain", shaderFormat));
+                layoutBuilder.begin();
+                layoutBuilder.addPushConstant(0, 0, sizeof(interop::RS64SmaaCB), RenderShaderStageFlag::PIXEL);
+                layoutBuilder.addDescriptorSet(smaaSet);
+                layoutBuilder.end();
+                rs64SmaaBlend.pipelineLayout = layoutBuilder.create(device);
+                pipelineDesc.pixelShader = blendShader.get();
+                pipelineDesc.renderTargetFormat[0] = SwapChainFormat;
+                pipelineDesc.pipelineLayout = rs64SmaaBlend.pipelineLayout.get();
+                rs64SmaaBlend.pipeline = device->createGraphicsPipeline(pipelineDesc);
+            }
+#endif
 
             // HDR output: the game and overlay layers into the SDR, scRGB or HDR10 swap chain, indexed by colour space.
             std::unique_ptr<RenderShader> hdrShader = device->createShader(CREATE_SHADER_INPUTS_DK(RS64HdrEncodePSBlobDXIL, RS64HdrEncodePSBlobSPIRV, RS64HdrEncodePSBlobMSL, RS64HdrEncodePSBlobDEKO3D, "PSMain", shaderFormat));

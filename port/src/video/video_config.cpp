@@ -177,19 +177,21 @@ struct RestartSettings
 
 std::optional<RestartSettings> g_started;
 
-struct AaPreset { UC::Antialiasing msaa; int ssaa; bool fxaa; const char* name; };
+struct AaPreset { UC::Antialiasing msaa; int ssaa; bool fxaa; bool smaa; const char* name; };
 
 const AaPreset kAaPresets[] = {
-    { UC::Antialiasing::None,   1, false, "OFF" },
-    { UC::Antialiasing::None,   1, true,  "FXAA" },
-    { UC::Antialiasing::MSAA2X, 1, false, "MSAA 2X" },
-    { UC::Antialiasing::MSAA4X, 1, false, "MSAA 4X" },
-    { UC::Antialiasing::MSAA8X, 1, false, "MSAA 8X" },
-    { UC::Antialiasing::None,   2, false, "SSAA 2X" },
-    { UC::Antialiasing::None,   4, false, "SSAA 4X" },
+    { UC::Antialiasing::None,   1, false, false, "OFF" },
+    { UC::Antialiasing::None,   1, true,  false, "FXAA" },
+    { UC::Antialiasing::MSAA2X, 1, false, false, "MSAA 2X" },
+    { UC::Antialiasing::MSAA4X, 1, false, false, "MSAA 4X" },
+    { UC::Antialiasing::MSAA8X, 1, false, false, "MSAA 8X" },
+    { UC::Antialiasing::None,   2, false, false, "SSAA 2X" },
+    { UC::Antialiasing::None,   4, false, false, "SSAA 4X" },
+    { UC::Antialiasing::None,   1, false, true,  "SMAA" },
 };
 
-constexpr int kAaPresetCount = (int)(sizeof(kAaPresets) / sizeof(kAaPresets[0]));
+// The last preset (SMAA) is enabled on Switch only, where ANTI-ALIASING is handled separately.
+constexpr int kAaPresetCount = (int)(sizeof(kAaPresets) / sizeof(kAaPresets[0])) - 1;
 
 // The ANTI-ALIASING choice that renders: a saved SSAA above what the cap allows at this resolution shows as the step RT64 lowers it to.
 int shown_aa_preset(const UC& uc)
@@ -203,7 +205,8 @@ int shown_aa_preset(const UC& uc)
 }
 
 const char* const kResolutionNames[] = { "AUTO", "1X", "2X", "3X", "4X" };
-const char* const kUpscaleNames[] = { "NEAREST", "LINEAR", "AA PIXEL" };
+const char* const kUpscaleNames[] = { "NEAREST", "LINEAR", "AA PIXEL", "FSR FULL", "FSR LITE", "MAKO" };
+const char* const kSwitchAaNames[] = { "OFF", "FXAA", "SMAA" };
 const char* const kTextureNames[] = { "BILINEAR", "3-POINT" };
 const char* const kOnOff[] = { "OFF", "ON" };
 
@@ -299,7 +302,11 @@ int choice_of(const UC& uc, Display d)
     switch (d) {
         case Display::Resolution:         return resolution_choice(uc);
         case Display::Widescreen:         return uc.aspectRatio == UC::AspectRatio::Expand ? 1 : 0;
+#ifdef __SWITCH__
+        case Display::AntiAliasing:       return uc.fxaa ? 1 : (uc.smaa ? 2 : ((uc.antialiasing == UC::Antialiasing::None && uc.downsampleMultiplier == 1) ? 0 : -1));
+#else
         case Display::AntiAliasing:       return shown_aa_preset(uc);
+#endif
         case Display::FrameInterpolation: return uc.refreshRate != UC::RefreshRate::Original ? 1 : 0;
         case Display::TextureFilter:      return uc.threePointFiltering ? 1 : 0;
         case Display::UpscaleFilter:      return upscale_choice(uc);
@@ -326,12 +333,13 @@ int count_of(const UC& uc, Display d)
         case Display::Resolution:    return 5;
 #endif
 #ifdef __SWITCH__
-        // Switch offers OFF and FXAA only; MSAA and SSAA are too heavy. SMAA and the renut filters come later.
-        case Display::AntiAliasing:  return 2;
+        // Switch offers OFF, FXAA and SMAA; MSAA and SSAA are too heavy.
+        case Display::AntiAliasing:  return 3;
+        case Display::UpscaleFilter: return 6;
 #else
         case Display::AntiAliasing:  return kAaPresetCount;
-#endif
         case Display::UpscaleFilter: return 3;
+#endif
         case Display::GraphicsApi:   return kApiCount;
         case Display::TargetFps:     return (int)target_choices(uc).size();
         default:                     return 2;
@@ -354,7 +362,12 @@ void step_in(UC& uc, Display d)
             break;
         case Display::AntiAliasing:
         {
-
+#ifdef __SWITCH__
+            uc.antialiasing = UC::Antialiasing::None;
+            uc.downsampleMultiplier = 1;
+            uc.fxaa = (next == 1);
+            uc.smaa = (next == 2);
+#else
             // SSAA steps the cap would lower at this resolution are skipped, so the row never names one that doesn't render.
             const float base = g_ssaa_base.load(std::memory_order_relaxed);
             const int aa_count = count_of(uc, Display::AntiAliasing);
@@ -366,6 +379,7 @@ void step_in(UC& uc, Display d)
             }
 
             apply_aa_preset(uc, pick);
+#endif
             break;
         }
         case Display::TextureFilter:
@@ -690,7 +704,7 @@ int aa_preset(const UC& uc)
     {
         const AaPreset& p = kAaPresets[i];
 
-        if (uc.antialiasing == p.msaa && uc.downsampleMultiplier == p.ssaa && uc.fxaa == p.fxaa) return i;
+        if (uc.antialiasing == p.msaa && uc.downsampleMultiplier == p.ssaa && uc.fxaa == p.fxaa && uc.smaa == p.smaa) return i;
     }
 
     return -1;
@@ -704,6 +718,7 @@ void apply_aa_preset(UC& uc, int preset)
     uc.antialiasing = p.msaa;
     uc.downsampleMultiplier = p.ssaa;
     uc.fxaa = p.fxaa;
+    uc.smaa = p.smaa;
 }
 
 // One anti-aliasing method at a time, as the menu offers them: SSAA under MSAA multiplies the multisampled target (SSAA 2X + MSAA 4X ran at 2 fps where
@@ -715,7 +730,11 @@ static void single_aa(UC& uc)
     const bool ssaa = uc.downsampleMultiplier > 1;
 
     if (msaa && ssaa) uc.downsampleMultiplier = 1;
-    if ((msaa || ssaa) && uc.fxaa) uc.fxaa = false;
+    if (msaa || ssaa) {
+        uc.fxaa = false;
+        uc.smaa = false;
+    }
+    if (uc.fxaa) uc.smaa = false;
 }
 
 int resolution_choice(const UC& uc)
@@ -770,13 +789,47 @@ int upscale_choice(const UC& uc)
     switch (uc.filtering) {
         case UC::Filtering::Nearest: return 0;
         case UC::Filtering::Linear:  return 1;
-        default:                     return 2;
+        case UC::Filtering::AntiAliasedPixelScaling: return 2;
+        case UC::Filtering::FSRFull: return 3;
+        case UC::Filtering::FSRLite: return 4;
+        case UC::Filtering::Mako: return 5;
+        default: return 1;
     }
 }
 
 void apply_upscale_choice(UC& uc, int choice)
 {
-    uc.filtering = choice <= 0 ? UC::Filtering::Nearest : choice == 1 ? UC::Filtering::Linear : UC::Filtering::AntiAliasedPixelScaling;
+    static const UC::Filtering kChoices[] = {
+        UC::Filtering::Nearest, UC::Filtering::Linear, UC::Filtering::AntiAliasedPixelScaling,
+        UC::Filtering::FSRFull, UC::Filtering::FSRLite, UC::Filtering::Mako,
+    };
+    uc.filtering = kChoices[std::clamp(choice, 0, 5)];
+}
+
+float fsr_sharpness()
+{
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+    return g_desired.fsrSharpness;
+}
+
+void set_fsr_sharpness(float stops)
+{
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+    g_desired.fsrSharpness = std::clamp(stops, 0.0f, 2.0f);
+    g_pending = true;
+}
+
+float mako_sharpness()
+{
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+    return g_desired.makoSharpness;
+}
+
+void set_mako_sharpness(float sharpness)
+{
+    std::lock_guard<std::mutex> lock(g_display_mutex);
+    g_desired.makoSharpness = std::clamp(sharpness, 0.0f, 1.0f);
+    g_pending = true;
 }
 
 int display_value(Display d)
@@ -819,8 +872,12 @@ std::string display_label(Display d, int choice)
 #else
         case Display::Resolution:    return kResolutionNames[std::min(choice, 4)];
 #endif
+#ifdef __SWITCH__
+        case Display::AntiAliasing:  return kSwitchAaNames[std::min(choice, 2)];
+#else
         case Display::AntiAliasing:  return kAaPresets[std::min(choice, kAaPresetCount - 1)].name;
-        case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 2)];
+#endif
+        case Display::UpscaleFilter: return kUpscaleNames[std::min(choice, 5)];
         case Display::TextureFilter: return kTextureNames[choice ? 1 : 0];
         case Display::GraphicsApi:   return kApiNames[std::min(choice, kApiCount - 1)];
         case Display::TargetFps:     break;
@@ -932,9 +989,10 @@ void normalize_switch_resolution(UC& uc)
 void normalize_switch_aa(UC& uc)
 {
 
-    // Switch offers OFF and FXAA only. A config copied from PC can carry MSAA or SSAA: drop those, keep FXAA.
+    // Switch offers OFF, FXAA and SMAA. A config copied from PC can carry MSAA or SSAA: drop those, keep one post AA method.
     uc.antialiasing = UC::Antialiasing::None;
     uc.downsampleMultiplier = 1;
+    single_aa(uc);
 }
 #endif
 
@@ -984,6 +1042,9 @@ ApplyResult apply_pending(UC& uc, bool demo)
     uc.antialiasing = d.antialiasing;
     uc.downsampleMultiplier = d.downsampleMultiplier;
     uc.fxaa = d.fxaa;
+    uc.smaa = d.smaa;
+    uc.fsrSharpness = d.fsrSharpness;
+    uc.makoSharpness = d.makoSharpness;
     uc.refreshRate = d.refreshRate;
     uc.refreshRateTarget = d.refreshRateTarget;
     uc.threePointFiltering = d.threePointFiltering;
@@ -1234,6 +1295,7 @@ void apply_friendly(UC& uc, const json& j)
     if (auto v = get<int>(j, "supersampling")) uc.downsampleMultiplier = *v;
     if (auto v = get<int>(j, "ssaa")) uc.downsampleMultiplier = *v;
     if (auto v = get<bool>(j, "fxaa")) uc.fxaa = *v;
+    if (auto v = get<bool>(j, "smaa")) uc.smaa = *v;
     if (auto v = get<bool>(j, "vsync")) uc.vsync = *v;
 
     if (auto v = get<bool>(j, "smoothUpscale")) {
@@ -1282,6 +1344,9 @@ void apply_friendly(UC& uc, const json& j)
         adv_get(a, "displayBuffering", uc.displayBuffering);
         adv_get(a, "antialiasing", uc.antialiasing);
         adv_get(a, "filtering", uc.filtering);
+        adv_get(a, "smaa", uc.smaa);
+        adv_get(a, "fsrSharpness", uc.fsrSharpness);
+        adv_get(a, "makoSharpness", uc.makoSharpness);
         adv_get(a, "aspectRatio", uc.aspectRatio);
         adv_get(a, "extAspectRatio", uc.extAspectRatio);
         adv_get(a, "upscale2D", uc.upscale2D);
@@ -1389,6 +1454,7 @@ json to_friendly(const UC& uc)
 
     j["ssaa"] = uc.downsampleMultiplier;
     j["fxaa"] = uc.fxaa;
+    j["smaa"] = uc.smaa;
     j["vsync"] = uc.vsync;
 
     if (uc.filtering == UC::Filtering::AntiAliasedPixelScaling) {
@@ -1428,6 +1494,8 @@ json to_friendly(const UC& uc)
 
     // Fields with no friendly key: always mirrored into advanced so a round-trip
     // against any baseline is exact and the raw knobs stay discoverable.
+    adv["fsrSharpness"] = uc.fsrSharpness;
+    adv["makoSharpness"] = uc.makoSharpness;
     adv["upscale2D"] = uc.upscale2D;
     adv["hardwareResolve"] = uc.hardwareResolve;
     adv["idleWorkActive"] = uc.idleWorkActive;

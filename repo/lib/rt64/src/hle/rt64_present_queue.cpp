@@ -6,10 +6,13 @@
 #include "common/rt64_rs64_env.h"
 #ifdef __SWITCH__
 #include "common/rt64_wait_prof.h"
+#include "shaders/RS64SmaaArea.h"
+#include "shaders/RS64SmaaSearch.h"
 extern "C" void CvnxSaltyNxRendered(uint32_t width, uint32_t height);  // port/switch/switch_saltynx.cpp
 #endif
 #include "rt64_rs64_config.h"
 #include "shared/rt64_rs64_hdr.h"
+#include "shared/rt64_rs64_post.h"
 
 #include <algorithm>
 #include <atomic>
@@ -780,6 +783,40 @@ namespace RT64 {
         });
     }
 
+#ifdef __SWITCH__
+    void PresentQueue::rs64EnsureSmaaLookups(RenderCommandList *commandList) {
+        if (rs64Post.lookupsUploaded) {
+            return;
+        }
+
+        if (!rs64Post.lookupsCreated) {
+            rs64Post.areaTexture = ext.device->createTexture(RenderTextureDesc::Texture2D(AREATEX_WIDTH, AREATEX_HEIGHT, 1, RenderFormat::R8G8_UNORM));
+            rs64Post.areaTexture->setName("SMAA Area");
+            rs64Post.searchTexture = ext.device->createTexture(RenderTextureDesc::Texture2D(SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, 1, RenderFormat::R8_UNORM));
+            rs64Post.searchTexture->setName("SMAA Search");
+            rs64Post.areaUpload = ext.device->createBuffer(RenderBufferDesc::UploadBuffer(AREATEX_SIZE));
+            rs64Post.searchUpload = ext.device->createBuffer(RenderBufferDesc::UploadBuffer(SEARCHTEX_SIZE));
+            if (void *dst = rs64Post.areaUpload->map()) {
+                std::memcpy(dst, areaTexBytes, AREATEX_SIZE);
+                rs64Post.areaUpload->unmap();
+            }
+            if (void *dst = rs64Post.searchUpload->map()) {
+                std::memcpy(dst, searchTexBytes, SEARCHTEX_SIZE);
+                rs64Post.searchUpload->unmap();
+            }
+            rs64Post.lookupsCreated = true;
+        }
+
+        commandList->barriers(RenderBarrierStage::COPY, { RenderTextureBarrier(rs64Post.areaTexture.get(), RenderTextureLayout::COPY_DEST), RenderTextureBarrier(rs64Post.searchTexture.get(), RenderTextureLayout::COPY_DEST) });
+        commandList->copyTextureRegion(RenderTextureCopyLocation::Subresource(rs64Post.areaTexture.get()),
+                                       RenderTextureCopyLocation::PlacedFootprint(rs64Post.areaUpload.get(), RenderFormat::R8G8_UNORM, AREATEX_WIDTH, AREATEX_HEIGHT, 1, AREATEX_WIDTH), 0, 0, 0, nullptr);
+        commandList->copyTextureRegion(RenderTextureCopyLocation::Subresource(rs64Post.searchTexture.get()),
+                                       RenderTextureCopyLocation::PlacedFootprint(rs64Post.searchUpload.get(), RenderFormat::R8_UNORM, SEARCHTEX_WIDTH, SEARCHTEX_HEIGHT, 1, SEARCHTEX_WIDTH), 0, 0, 0, nullptr);
+        commandList->barriers(RenderBarrierStage::GRAPHICS, { RenderTextureBarrier(rs64Post.areaTexture.get(), RenderTextureLayout::SHADER_READ), RenderTextureBarrier(rs64Post.searchTexture.get(), RenderTextureLayout::SHADER_READ) });
+        rs64Post.lookupsUploaded = true;
+    }
+#endif
+
     void PresentQueue::setup(const External &ext) {
         this->ext = ext;
 
@@ -1041,6 +1078,9 @@ namespace RT64 {
         UserConfiguration::RefreshRate refreshRate;
         UserConfiguration::Filtering filtering;
         bool fxaa;
+        bool smaa;
+        float fsrSharpness;
+        float makoSharpness;
         uint32_t viOriginalRate;
         uint32_t targetRate;
         {
@@ -1051,6 +1091,9 @@ namespace RT64 {
             refreshRate = ext.sharedResources->userConfig.refreshRate;
             filtering = ext.sharedResources->userConfig.filtering;
             fxaa = ext.sharedResources->userConfig.fxaa;
+            smaa = ext.sharedResources->userConfig.smaa;
+            fsrSharpness = ext.sharedResources->userConfig.fsrSharpness;
+            makoSharpness = ext.sharedResources->userConfig.makoSharpness;
             viOriginalRate = ext.sharedResources->viOriginalRate;
             targetRate = ext.sharedResources->targetRate;
         }
@@ -1370,6 +1413,244 @@ namespace RT64 {
                     overlayFramebuffer = hdrOverlayFramebuffer.get();
                 }
 
+                bool screenshotQueued = false;
+#ifdef __SWITCH__
+                const uint32_t windowWidth = ext.swapChain->getWidth();
+                const uint32_t windowHeight = ext.swapChain->getHeight();
+                const bool hasTexture = (renderParams.texture != nullptr);
+                const bool useSmaa = smaa && !fxaa && !hdrPath && hasTexture;
+                const bool useFxaa = fxaa && !smaa && hasTexture;
+                const bool useUpscale = !hdrPath && hasTexture &&
+                    ((filtering == UserConfiguration::Filtering::FSRFull) ||
+                     (filtering == UserConfiguration::Filtering::FSRLite) ||
+                     (filtering == UserConfiguration::Filtering::Mako));
+
+                auto ensureColorTarget = [&](std::unique_ptr<RenderTexture> &texture, std::unique_ptr<RenderFramebuffer> &framebuffer,
+                                             uint32_t &targetWidth, uint32_t &targetHeight, uint32_t width, uint32_t height, const char *name) {
+                    if ((texture == nullptr) || (targetWidth != width) || (targetHeight != height)) {
+                        framebuffer.reset();
+                        texture = ext.device->createTexture(RenderTextureDesc::ColorTarget(width, height, SwapChainFormat));
+                        texture->setName(name);
+                        const RenderTexture *colorTarget = texture.get();
+                        framebuffer = ext.device->createFramebuffer(RenderFramebufferDesc(&colorTarget, 1));
+                        targetWidth = width;
+                        targetHeight = height;
+                    }
+                };
+
+                if (useSmaa) {
+                    if ((rs64Post.smaaInputTexture == nullptr) || (rs64Post.smaaWidth != windowWidth) || (rs64Post.smaaHeight != windowHeight)) {
+                        rs64Post.smaaInputFramebuffer.reset();
+                        rs64Post.smaaEdgesFramebuffer.reset();
+                        rs64Post.smaaWeightsFramebuffer.reset();
+                        rs64Post.smaaInputTexture = ext.device->createTexture(RenderTextureDesc::ColorTarget(windowWidth, windowHeight, SwapChainFormat));
+                        rs64Post.smaaInputTexture->setName("SMAA Input");
+                        rs64Post.smaaEdgesTexture = ext.device->createTexture(RenderTextureDesc::ColorTarget(windowWidth, windowHeight, RenderFormat::R8G8_UNORM));
+                        rs64Post.smaaEdgesTexture->setName("SMAA Edges");
+                        rs64Post.smaaWeightsTexture = ext.device->createTexture(RenderTextureDesc::ColorTarget(windowWidth, windowHeight, RenderFormat::R8G8B8A8_UNORM));
+                        rs64Post.smaaWeightsTexture->setName("SMAA Weights");
+                        const RenderTexture *inputTarget = rs64Post.smaaInputTexture.get();
+                        const RenderTexture *edgesTarget = rs64Post.smaaEdgesTexture.get();
+                        const RenderTexture *weightsTarget = rs64Post.smaaWeightsTexture.get();
+                        rs64Post.smaaInputFramebuffer = ext.device->createFramebuffer(RenderFramebufferDesc(&inputTarget, 1));
+                        rs64Post.smaaEdgesFramebuffer = ext.device->createFramebuffer(RenderFramebufferDesc(&edgesTarget, 1));
+                        rs64Post.smaaWeightsFramebuffer = ext.device->createFramebuffer(RenderFramebufferDesc(&weightsTarget, 1));
+                        rs64Post.smaaWidth = windowWidth;
+                        rs64Post.smaaHeight = windowHeight;
+                    }
+                    rs64EnsureSmaaLookups(commandList);
+                }
+                else if (useFxaa) {
+                    ensureColorTarget(fxaaTexture, fxaaFramebuffer, fxaaWidth, fxaaHeight, windowWidth, windowHeight, "FXAA Input");
+                }
+
+                RenderFramebuffer *pictureFramebuffer = screenFramebuffer;
+                RenderTexture *pictureTexture = hdrPath ? hdrGameTexture.get() : swapChainTexture;
+                if (useSmaa) {
+                    pictureFramebuffer = rs64Post.smaaInputFramebuffer.get();
+                    pictureTexture = rs64Post.smaaInputTexture.get();
+                }
+                else if (useFxaa) {
+                    pictureFramebuffer = fxaaFramebuffer.get();
+                    pictureTexture = fxaaTexture.get();
+                }
+
+                if (useUpscale) {
+                    const uint32_t ds = std::max(1u, renderParams.downsamplingScale);
+                    const hlslpp::uint2 nativeSize = present.screenVI.fbSize();
+                    const uint32_t sourceWidth = std::max(1u, uint32_t(std::lround(double(nativeSize.x) * double(renderParams.resolutionScale.x) / double(ds))));
+                    const uint32_t sourceHeight = std::max(1u, uint32_t(std::lround(double(nativeSize.y) * double(renderParams.resolutionScale.y) / double(ds))));
+                    ensureColorTarget(rs64Post.sourceTexture, rs64Post.sourceFramebuffer, rs64Post.sourceWidth, rs64Post.sourceHeight, sourceWidth, sourceHeight, "Post Source");
+                    commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(rs64Post.sourceTexture.get(), RenderTextureLayout::COLOR_WRITE));
+                    commandList->setFramebuffer(rs64Post.sourceFramebuffer.get());
+                    commandList->clearColor();
+                    commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(renderParams.texture, RenderTextureLayout::SHADER_READ));
+                    VIRenderer::RenderParams sourceParams = renderParams;
+                    sourceParams.filtering = UserConfiguration::Filtering::Linear;
+                    sourceParams.targetWidth = sourceWidth;
+                    sourceParams.targetHeight = sourceHeight;
+                    sourceParams.cover = false;
+                    sourceParams.keepAlpha = false;
+                    viRenderer->render(sourceParams);
+                    commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(rs64Post.sourceTexture.get(), RenderTextureLayout::SHADER_READ));
+                }
+
+                commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(pictureTexture, RenderTextureLayout::COLOR_WRITE));
+                commandList->setFramebuffer(pictureFramebuffer);
+                commandList->clearColor();
+
+                if (!useUpscale && hasTexture) {
+                    commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(renderParams.texture, RenderTextureLayout::SHADER_READ));
+                    viRenderer->render(renderParams);
+                }
+
+                if (useUpscale) {
+                    if (rs64Post.linearSet == nullptr) {
+                        rs64Post.linearSet = std::make_unique<VideoInterfaceDescriptorSet>(ext.shaderLibrary->samplerLibrary.linear.clampClamp.get(), ext.device);
+                        rs64Post.rcasSet = std::make_unique<VideoInterfaceDescriptorSet>(ext.shaderLibrary->samplerLibrary.linear.clampClamp.get(), ext.device);
+                    }
+
+                    RenderViewport outViewport;
+                    RenderRect outScissor;
+                    VIRenderer::getViewportAndScissor(hlslpp::float2(float(windowWidth), float(windowHeight)), present.screenVI,
+                                                      renderParams.resolutionScale, renderParams.downsamplingScale, renderParams.removeBlackBorders,
+                                                      outViewport, outScissor);
+                    const float vpX = outViewport.x;
+                    const float vpY = outViewport.y;
+                    const float vpWidth = std::max(1.0f, outViewport.width);
+                    const float vpHeight = std::max(1.0f, outViewport.height);
+                    const float srcW = float(rs64Post.sourceWidth);
+                    const float srcH = float(rs64Post.sourceHeight);
+
+                    auto drawPost = [&](const ShaderRecord &shader, RenderDescriptorSetBase *set, const void *constants, RenderViewport viewport, RenderRect scissor) {
+                        commandList->setViewports(viewport);
+                        commandList->setScissors(scissor);
+                        commandList->setPipeline(shader.pipeline.get());
+                        commandList->setGraphicsPipelineLayout(shader.pipelineLayout.get());
+                        commandList->setGraphicsDescriptorSet(set->get(), 0);
+                        commandList->setGraphicsPushConstants(0, constants);
+                        commandList->setVertexBuffers(0, nullptr, 0, nullptr);
+                        commandList->drawInstanced(3, 1, 0, 0);
+                    };
+
+                    if (filtering == UserConfiguration::Filtering::FSRFull || filtering == UserConfiguration::Filtering::FSRLite) {
+                        rs64Post.linearSet->setTexture(rs64Post.linearSet->gInput, rs64Post.sourceTexture.get(), RenderTextureLayout::SHADER_READ);
+                        interop::RS64FsrEasuCB easuConstants;
+                        easuConstants.invSource = { 1.0f / srcW, 1.0f / srcH };
+                        easuConstants.sourceOverOutput = { srcW / vpWidth, srcH / vpHeight };
+                        easuConstants.outputOrigin = { vpX, vpY };
+                        easuConstants.outputSize = { vpWidth, vpHeight };
+                        easuConstants.flatThreshold = 1.0f / 32.0f;
+                        easuConstants.padding = 0.0f;
+
+                        if (filtering == UserConfiguration::Filtering::FSRFull) {
+                            ensureColorTarget(rs64Post.fsrTexture, rs64Post.fsrFramebuffer, rs64Post.fsrWidth, rs64Post.fsrHeight, windowWidth, windowHeight, "FSR Output");
+                            commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(rs64Post.fsrTexture.get(), RenderTextureLayout::COLOR_WRITE));
+                            commandList->setFramebuffer(rs64Post.fsrFramebuffer.get());
+                            commandList->clearColor();
+                            drawPost(ext.shaderLibrary->rs64FsrEasu, rs64Post.linearSet.get(), &easuConstants, outViewport, outScissor);
+
+                            rs64Post.rcasSet->setTexture(rs64Post.rcasSet->gInput, rs64Post.fsrTexture.get(), RenderTextureLayout::SHADER_READ);
+                            interop::RS64FsrRcasCB rcasConstants;
+                            rcasConstants.sharpness = std::exp2(-fsrSharpness);
+                            rcasConstants.flatThreshold = 1.0f / 32.0f;
+                            rcasConstants.padding0 = 0.0f;
+                            rcasConstants.padding1 = 0.0f;
+                            commandList->barriers(RenderBarrierStage::GRAPHICS, { RenderTextureBarrier(rs64Post.fsrTexture.get(), RenderTextureLayout::SHADER_READ), RenderTextureBarrier(pictureTexture, RenderTextureLayout::COLOR_WRITE) });
+                            commandList->setFramebuffer(pictureFramebuffer);
+                            drawPost(ext.shaderLibrary->rs64FsrRcas, rs64Post.rcasSet.get(), &rcasConstants, outViewport, outScissor);
+                        }
+                        else {
+                            drawPost(ext.shaderLibrary->rs64FsrEasu, rs64Post.linearSet.get(), &easuConstants, outViewport, outScissor);
+                        }
+                    }
+                    else {
+                        rs64Post.linearSet->setTexture(rs64Post.linearSet->gInput, rs64Post.sourceTexture.get(), RenderTextureLayout::SHADER_READ);
+                        interop::RS64MakoCB makoConstants;
+                        makoConstants.sourceSize = { srcW, srcH };
+                        makoConstants.invSource = { 1.0f / srcW, 1.0f / srcH };
+                        makoConstants.outputOrigin = { vpX, vpY };
+                        makoConstants.outputSize = { vpWidth, vpHeight };
+                        makoConstants.sharpness = makoSharpness;
+                        makoConstants.flatThreshold = 1.0f / 32.0f;
+                        drawPost(ext.shaderLibrary->rs64Mako, rs64Post.linearSet.get(), &makoConstants, outViewport, outScissor);
+                    }
+                }
+
+                if (useSmaa) {
+                    if (rs64Post.linearSet == nullptr) {
+                        rs64Post.linearSet = std::make_unique<VideoInterfaceDescriptorSet>(ext.shaderLibrary->samplerLibrary.linear.clampClamp.get(), ext.device);
+                        rs64Post.rcasSet = std::make_unique<VideoInterfaceDescriptorSet>(ext.shaderLibrary->samplerLibrary.linear.clampClamp.get(), ext.device);
+                    }
+                    if (rs64Post.nearestSet == nullptr) {
+                        rs64Post.nearestSet = std::make_unique<VideoInterfaceDescriptorSet>(ext.shaderLibrary->samplerLibrary.nearest.clampClamp.get(), ext.device);
+                    }
+                    if (rs64Post.smaaSet == nullptr) {
+                        rs64Post.smaaSet = std::make_unique<RS64PostSmaaDescriptorSet>(ext.shaderLibrary->samplerLibrary.linear.clampClamp.get(), ext.device);
+                        rs64Post.smaaBlendSet = std::make_unique<RS64PostSmaaDescriptorSet>(ext.shaderLibrary->samplerLibrary.linear.clampClamp.get(), ext.device);
+                    }
+
+                    const RenderViewport fullViewport(0.0f, 0.0f, float(windowWidth), float(windowHeight));
+                    const RenderRect fullScissor(0, 0, int32_t(windowWidth), int32_t(windowHeight));
+                    interop::RS64SmaaCB smaaConstants;
+                    smaaConstants.invResolution = { 1.0f / float(windowWidth), 1.0f / float(windowHeight) };
+                    smaaConstants.resolution = { float(windowWidth), float(windowHeight) };
+
+                    auto drawPost = [&](const ShaderRecord &shader, RenderDescriptorSetBase *set) {
+                        commandList->setViewports(fullViewport);
+                        commandList->setScissors(fullScissor);
+                        commandList->setPipeline(shader.pipeline.get());
+                        commandList->setGraphicsPipelineLayout(shader.pipelineLayout.get());
+                        commandList->setGraphicsDescriptorSet(set->get(), 0);
+                        commandList->setGraphicsPushConstants(0, &smaaConstants);
+                        commandList->setVertexBuffers(0, nullptr, 0, nullptr);
+                        commandList->drawInstanced(3, 1, 0, 0);
+                    };
+
+                    // Pass 1: edges from the picture input (point clamp sampler); discarded pixels keep the zero target.
+                    commandList->barriers(RenderBarrierStage::GRAPHICS, { RenderTextureBarrier(rs64Post.smaaInputTexture.get(), RenderTextureLayout::SHADER_READ), RenderTextureBarrier(rs64Post.smaaEdgesTexture.get(), RenderTextureLayout::COLOR_WRITE) });
+                    commandList->setFramebuffer(rs64Post.smaaEdgesFramebuffer.get());
+                    commandList->clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+                    rs64Post.nearestSet->setTexture(rs64Post.nearestSet->gInput, rs64Post.smaaInputTexture.get(), RenderTextureLayout::SHADER_READ);
+                    drawPost(ext.shaderLibrary->rs64SmaaEdge, rs64Post.nearestSet.get());
+
+                    // Pass 2: blending weights from edges, area and search textures.
+                    commandList->barriers(RenderBarrierStage::GRAPHICS, { RenderTextureBarrier(rs64Post.smaaEdgesTexture.get(), RenderTextureLayout::SHADER_READ), RenderTextureBarrier(rs64Post.smaaWeightsTexture.get(), RenderTextureLayout::COLOR_WRITE), RenderTextureBarrier(rs64Post.areaTexture.get(), RenderTextureLayout::SHADER_READ), RenderTextureBarrier(rs64Post.searchTexture.get(), RenderTextureLayout::SHADER_READ) });
+                    commandList->setFramebuffer(rs64Post.smaaWeightsFramebuffer.get());
+                    commandList->clearColor(0, RenderColor(0.0f, 0.0f, 0.0f, 0.0f));
+                    rs64Post.smaaSet->setTexture(rs64Post.smaaSet->gInput, rs64Post.smaaEdgesTexture.get(), RenderTextureLayout::SHADER_READ);
+                    rs64Post.smaaSet->setTexture(rs64Post.smaaSet->gAux, rs64Post.areaTexture.get(), RenderTextureLayout::SHADER_READ);
+                    rs64Post.smaaSet->setTexture(rs64Post.smaaSet->gExtra, rs64Post.searchTexture.get(), RenderTextureLayout::SHADER_READ);
+                    drawPost(ext.shaderLibrary->rs64SmaaWeights, rs64Post.smaaSet.get());
+
+                    // Pass 3: blend the picture with the weights into the swap chain.
+                    commandList->barriers(RenderBarrierStage::GRAPHICS, { RenderTextureBarrier(rs64Post.smaaInputTexture.get(), RenderTextureLayout::SHADER_READ), RenderTextureBarrier(rs64Post.smaaWeightsTexture.get(), RenderTextureLayout::SHADER_READ), RenderTextureBarrier(swapChainTexture, RenderTextureLayout::COLOR_WRITE) });
+                    commandList->setFramebuffer(screenFramebuffer);
+                    rs64Post.smaaBlendSet->setTexture(rs64Post.smaaBlendSet->gInput, rs64Post.smaaInputTexture.get(), RenderTextureLayout::SHADER_READ);
+                    rs64Post.smaaBlendSet->setTexture(rs64Post.smaaBlendSet->gAux, rs64Post.smaaWeightsTexture.get(), RenderTextureLayout::SHADER_READ);
+                    rs64Post.smaaBlendSet->setTexture(rs64Post.smaaBlendSet->gExtra, rs64Post.areaTexture.get(), RenderTextureLayout::SHADER_READ);
+                    drawPost(ext.shaderLibrary->rs64SmaaBlend, rs64Post.smaaBlendSet.get());
+                }
+                else if (useFxaa) {
+                    if (fxaaDescriptorSet == nullptr) {
+                        fxaaDescriptorSet = std::make_unique<VideoInterfaceDescriptorSet>(ext.shaderLibrary->samplerLibrary.linear.clampClamp.get(), ext.device);
+                    }
+
+                    fxaaDescriptorSet->setTexture(fxaaDescriptorSet->gInput, fxaaTexture.get(), RenderTextureLayout::SHADER_READ);
+                    const float fxaaConstants[4] = { 1.0f / float(fxaaWidth), 1.0f / float(fxaaHeight), 0.0f, 0.0f };
+                    const ShaderRecord &fxaaShader = ext.shaderLibrary->fxaa;
+                    commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(fxaaTexture.get(), RenderTextureLayout::SHADER_READ));
+                    commandList->setFramebuffer(screenFramebuffer);
+                    commandList->setViewports(RenderViewport(0.0f, 0.0f, float(fxaaWidth), float(fxaaHeight)));
+                    commandList->setScissors(RenderRect(0, 0, int32_t(fxaaWidth), int32_t(fxaaHeight)));
+                    commandList->setPipeline(fxaaShader.pipeline.get());
+                    commandList->setGraphicsPipelineLayout(fxaaShader.pipelineLayout.get());
+                    commandList->setGraphicsDescriptorSet(fxaaDescriptorSet->get(), 0);
+                    commandList->setGraphicsPushConstants(0, fxaaConstants);
+                    commandList->setVertexBuffers(0, nullptr, 0, nullptr);
+                    commandList->drawInstanced(3, 1, 0, 0);
+                }
+#else
                 const bool useFxaa = fxaa && (renderParams.texture != nullptr);
                 if (useFxaa) {
                     const uint32_t width = ext.swapChain->getWidth();
@@ -1393,7 +1674,6 @@ namespace RT64 {
 
                 commandList->clearColor();
 
-                bool screenshotQueued = false;
                 if (renderParams.texture != nullptr) {
                     commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(renderParams.texture, RenderTextureLayout::SHADER_READ));
                     viRenderer->render(renderParams);
@@ -1418,6 +1698,8 @@ namespace RT64 {
                     commandList->setVertexBuffers(0, nullptr, 0, nullptr);
                     commandList->drawInstanced(3, 1, 0, 0);
                 }
+
+#endif
 
                 bool sunLit = false;
                 if (hdrPath) {

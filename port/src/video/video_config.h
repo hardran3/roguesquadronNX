@@ -185,6 +185,11 @@ enum class Display { Resolution, Widescreen, AntiAliasing, FrameInterpolation, T
 int display_value(Display d);
 void step_display(Display d);
 int display_choice_count(Display d);
+// Sharpness of the Switch FSR (stops, 0..2, default 0.25) and MAKO (0..1, default 0.8) upscale filters; apply at the next present.
+float fsr_sharpness();
+void set_fsr_sharpness(float stops);
+float mako_sharpness();
+void set_mako_sharpness(float sharpness);
 // English choice text ("AUTO", "MSAA 4X", "3-POINT", "DISPLAY", "144", ...); "CUSTOM" for -1.
 std::string display_label(Display d, int choice);
 bool frame_interpolation_on();
@@ -192,7 +197,7 @@ bool frame_interpolation_on();
 // A setting read only at launch (renderer backend, VR mode) differs from the one running now.
 bool restart_required();
 
-// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X on PC; 1X (N64), 1.5X, 1.75X, 2X, 2.25X on Switch. Anti-aliasing: OFF, FXAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM). Upscale: NEAREST, LINEAR, AA PIXEL.
+// Choice <-> RT64 field mapping. Resolution: AUTO, 1X..4X on PC; 1X (N64), 1.5X, 1.75X, 2X, 2.25X on Switch. Anti-aliasing: OFF, FXAA, SMAA, MSAA 2X/4X/8X, SSAA 2X/4X (-1 = CUSTOM); Switch offers OFF, FXAA, SMAA. Upscale: NEAREST, LINEAR, AA PIXEL, FSR FULL, FSR LITE, MAKO (last three on Switch only).
 int aa_preset(const RT64::UserConfiguration& uc);
 void apply_aa_preset(RT64::UserConfiguration& uc, int preset);
 int resolution_choice(const RT64::UserConfiguration& uc);
