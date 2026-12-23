@@ -108,13 +108,18 @@ void RenderDiag::wr32(uint32_t addr, uint32_t v) {
 int RenderDiag::workload_cursor() const { return app->workloadQueue ? (int)app->workloadQueue->writeCursor : -1; }
 int RenderDiag::present_cursor() const { return app->presentQueue ? (int)app->presentQueue->writeCursor : -1; }
 
-// ROGUESQ_LOG_FRAME_PROFILE=1: once/sec, attribute frame time to its phases so a busy-scene
-// drop can be classified CPU-bound (DL walk/submit), GPU/present-bound, or sim/pacing-bound.
-//   present : actual presents/sec (the real framerate)
-//   period  : wall time between presents, ms (min/avg/max) -- spikes = the drops
-//   dl      : processDisplayLists us/present (CPU DL translate+submit) + tasks/present
-//   present : app->updateScreen() us (submit + any GPU/vsync wait)
-//   other   : period - dl - present = game-thread sim + scheduler + idle
+// ROGUESQ_LOG_FRAME_PROFILE=1: once/sec, measured per app->updateScreen() call (the VI/screen-update
+// loop). See ARCHITECTURE.md section 5. Summary of the fields:
+//   present : update_screen() calls/sec = VI rate (about 240/s at TARGET 60, 60 logic Hz x 4
+//             subtick VIs). NOT the frame rate and NOT real presents.
+//   display : real displayed frames/sec = 1000 / average ms between real swapchain presents
+//             (RT64 PresentQueue::presentProfiler). Skips and VSync can keep it below renders.
+//   period  : wall time between update_screen() calls, ms (min/avg/max)
+//   dl      : processDisplayLists us per update_screen call (Gfx Thread) + tasks per call;
+//             multiply by present/renders to get the time per rendered game frame
+//   present : app->updateScreen() us per call (submit + any GPU/vsync wait)
+//   other   : period - dl - present per update_screen call
+// Rendered game frames/sec = [gpu-pass] renders = [syncprof] fullSync calls (one per workload).
 void RenderDiag::frame_profile(std::chrono::high_resolution_clock::time_point pres0)
 {
 

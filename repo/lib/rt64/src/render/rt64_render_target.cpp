@@ -95,6 +95,11 @@ namespace RT64 {
             newWidth = std::max(width, newWidth);
             newHeight = std::max(height, newHeight);
 
+            // A ring slot may still be using the old textures that setupColor/setupDepth release.
+            if ((worker != nullptr) && worker->ringEnabled()) {
+                worker->waitRingAll();
+            }
+
             if (type == Framebuffer::Type::Depth) {
                 setupDepth(worker, newWidth, newHeight);
             }

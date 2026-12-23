@@ -281,6 +281,7 @@ void VSMain(uint vertexId : SV_VertexID, uint instanceId : SV_InstanceID,
     p.xy = (p.xy * gTerrain.screenScale) + gTerrain.screenOffset * p.w;
 
     // Texture rows run opposite to the cell's z, as the game maps its terrain tiles.
+    oLattice = f;
     float2 inCell = (gTerrain.water ? f : uvLattice) * 0.25f - cellOrigin;
     inCell = float2(mirror.x ? 1.0f - inCell.x : inCell.x, mirror.y ? 1.0f - inCell.y : inCell.y);
     oPosition = p;

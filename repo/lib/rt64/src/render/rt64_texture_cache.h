@@ -200,6 +200,7 @@ namespace RT64 {
 
         const ShaderLibrary *shaderLibrary;
         std::vector<TextureUpload> uploadQueue;
+        bool uploadBatchActive = false;
         std::vector<ReplacementResolvedPath> resolvedPathQueue;
         std::vector<StreamResult> streamResultQueue;
         std::vector<std::unique_ptr<RenderBuffer>> tmemUploadResources;

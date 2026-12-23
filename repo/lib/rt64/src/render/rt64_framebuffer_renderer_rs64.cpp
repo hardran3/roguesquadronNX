@@ -2224,6 +2224,21 @@ namespace RT64 {
         while (((1u << (maxLod + 1)) <= 4 * sub) && (maxLod + 1 < RS64TerrainGPU::MaxLods)) {
             ++maxLod;
         }
+        // ROGUESQ_F5_STATIC_TERRAIN_LOD_MAX: allow far chunks to go coarser than one quad per cell (up to one quad per chunk).
+        static const int s_lodMaxEnv = rs64env::integer("ROGUESQ_F5_STATIC_TERRAIN_LOD_MAX", -1);
+        if (s_lodMaxEnv >= 0) {
+            const uint32_t chunkFine = RS64TerrainChunkCells * 4 * sub;
+            uint32_t hardMax = maxLod;
+            while ((hardMax + 1 < RS64TerrainGPU::MaxLods) && ((chunkFine >> (hardMax + 1)) >= 1)) {
+                ++hardMax;
+            }
+            maxLod = std::min(uint32_t(s_lodMaxEnv), hardMax);
+            static bool s_lodMaxLogged = false;
+            if (!s_lodMaxLogged) {
+                s_lodMaxLogged = true;
+                std::fprintf(stderr, "[terrain-lod] env max=%d, using maxLod=%u (sub=%u)\n", s_lodMaxEnv, maxLod, sub);
+            }
+        }
 
         thread_local std::vector<uint32_t> lods, lists[RS64TerrainGPU::MaxLods];
         lods.assign(chunkCount, 0xFFu);

@@ -341,8 +341,9 @@ namespace RT64 {
         // Switch keeps the texture RAM cache indexed by hash: entries stay resident instead of
         // being evicted after 8-128 frames. The high entry cap only bounds growth from textures
         // that change every frame; set ROGUESQ_TEX_CACHE_ENTRIES=0 for the old eviction policy.
-        // Later: persist these hash entries to an LZ4/Zstd-compressed file and load them at startup.
-        static const int maxEntries = std::max(rs64env::integer("ROGUESQ_TEX_CACHE_ENTRIES", 20000), 0);
+        // Title takeover gives the app about 3.4 GB, so the cap is 3x the old 20,000 (about 27 KB
+        // per entry in run 94: about 1.6 GB worst case).
+        static const int maxEntries = std::max(rs64env::integer("ROGUESQ_TEX_CACHE_ENTRIES", 60000), 0);
         if (hashMap.size() <= static_cast<size_t>(maxEntries)) {
             return false;
         }
@@ -1015,7 +1016,6 @@ namespace RT64 {
         uploadThreadRunning = true;
 
         std::vector<TextureUpload> queueCopy;
-        std::vector<TextureUpload> newQueue;
         std::vector<ReplacementResolvedPath> resolvedPathQueueCopy;
         std::vector<StreamResult> streamResultQueueCopy;
         std::vector<TextureMapAddition> textureMapAdditions;
@@ -1040,7 +1040,11 @@ namespace RT64 {
                 });
 
                 if (!uploadQueue.empty()) {
-                    queueCopy = uploadQueue;
+                    // Move the pending uploads out of the queue (new arrivals go to uploadQueue)
+                    // instead of copying every TMEM buffer.
+                    queueCopy.clear();
+                    queueCopy.swap(uploadQueue);
+                    uploadBatchActive = true;
                 }
 
                 if (!resolvedPathQueue.empty()) {
@@ -1106,7 +1110,7 @@ namespace RT64 {
 
                 for (size_t i = 0; i < queueSize; i++) {
                     static uint32_t TMEMGlobalCounter = 0;
-                    const TextureUpload &upload = queueCopy[i];
+                    TextureUpload &upload = queueCopy[i];
                     Texture *newTexture = new Texture();
                     newTexture->creationFrame = upload.creationFrame;
                     textureMapAdditions.emplace_back(TextureMapAddition{ upload.hash, newTexture });
@@ -1116,14 +1120,15 @@ namespace RT64 {
                     newTexture->height = upload.height;
                     newTexture->tmem = copyWorker->device->createTexture(RenderTextureDesc::Texture1D(std::max(uint32_t(upload.bytesTMEM.size()), 1U), 1, newTexture->format));
                     newTexture->tmem->setName("Texture Cache TMEM #" + std::to_string(TMEMGlobalCounter++));
-                    newTexture->bytesTMEM = upload.bytesTMEM;
+                    // Take ownership of the TMEM bytes instead of copying them into the cache entry.
+                    newTexture->bytesTMEM = std::move(upload.bytesTMEM);
                     newTexture->loadTile = upload.loadTile;
                     newTexture->tlut = upload.tlut;
                     newTexture->decodeTMEM = upload.decodeTMEM;
 
-                    if (!upload.bytesTMEM.empty()) {
+                    if (!newTexture->bytesTMEM.empty()) {
                         void *dstData = tmemUploadResources[i]->map();
-                        memcpy(dstData, upload.bytesTMEM.data(), upload.bytesTMEM.size());
+                        memcpy(dstData, newTexture->bytesTMEM.data(), newTexture->bytesTMEM.size());
                         tmemUploadResources[i]->unmap();
                     }
 
@@ -1134,8 +1139,8 @@ namespace RT64 {
 
                 for (size_t i = 0; i < queueSize; i++) {
                     const TextureUpload &upload = queueCopy[i];
-                    const uint32_t byteCount = uint32_t(upload.bytesTMEM.size());
                     Texture *dstTexture = textureMapAdditions[i].texture;
+                    const uint32_t byteCount = uint32_t(dstTexture->bytesTMEM.size());
                     if (byteCount > 0) {
                         copyWorker->commandList->copyTextureRegion(
                             RenderTextureCopyLocation::Subresource(dstTexture->tmem.get()),
@@ -1156,7 +1161,7 @@ namespace RT64 {
                         beforeDecodeBarriers.emplace_back(dstTexture->texture.get(), RenderTextureLayout::GENERAL);
                     }
 
-                    addResolvedPaths(upload.hash, upload.width, upload.height, upload.tlut, upload.loadTile, upload.bytesTMEM, upload.decodeTMEM, resolvedPathQueueCopy);
+                    addResolvedPaths(upload.hash, upload.width, upload.height, upload.tlut, upload.loadTile, dstTexture->bytesTMEM, upload.decodeTMEM, resolvedPathQueueCopy);
                 }
 
                 replacementMapAdditions.clear();
@@ -1304,11 +1309,10 @@ namespace RT64 {
                     textureMap.replacementMap.evict(textureMap.evictedTextures);
                 }
 
-                // Make the new queue the remaining subsection of the upload queue that wasn't processed in this batch.
+                // The batch is done. Uploads that arrived during it stay in uploadQueue for the next loop.
                 {
                     std::unique_lock queueLock(uploadQueueMutex);
-                    newQueue = std::vector<TextureUpload>(uploadQueue.begin() + queueSize, uploadQueue.end());
-                    uploadQueue = std::move(newQueue);
+                    uploadBatchActive = false;
                 }
 
                 queueCopy.clear();
@@ -1339,7 +1343,7 @@ namespace RT64 {
 
         {
             std::unique_lock queueLock(uploadQueueMutex);
-            uploadQueue.emplace_back(newUpload);
+            uploadQueue.emplace_back(std::move(newUpload));
         }
 
         uploadQueueChanged.notify_all();
@@ -1351,7 +1355,7 @@ namespace RT64 {
 #endif
         std::unique_lock queueLock(uploadQueueMutex);
         uploadQueueFinished.wait(queueLock, [this]() {
-            return uploadQueue.empty();
+            return uploadQueue.empty() && !uploadBatchActive;
         });
     }
 

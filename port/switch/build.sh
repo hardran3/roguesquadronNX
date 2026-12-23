@@ -37,8 +37,13 @@ if [ "${CVNX_DEV:-0}" = 1 ]; then
     BUILD_DIR=build-dev
 fi
 # RS64_RELEASE=1: quiet log (startup block, errors and one exit summary), with PGO + LTO on by default.
+# PGO use needs merged profiles in pgo/; without them, build without PGO (RS64_PGO=generate makes them).
 if [ "${RS64_RELEASE:-0}" = 1 ]; then
-    RS64_PGO="${RS64_PGO:-use}"
+    RS64_PGO="${RS64_PGO-use}"
+    if [ "$RS64_PGO" = use ] && ! compgen -G "pgo/*.gcda" >/dev/null; then
+        echo "no PGO profiles in pgo/: building without PGO" >&2
+        RS64_PGO=""
+    fi
     RS64_LTO="${RS64_LTO:-1}"
 fi
 GIT_COMMIT="unknown"

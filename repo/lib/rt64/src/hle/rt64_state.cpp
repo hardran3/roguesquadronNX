@@ -136,7 +136,12 @@ namespace RT64 {
         reset();
     }
 
-    State::~State() { }
+    State::~State() {
+        // Ring slots may still be in flight on the GPU while the state's targets and textures are destroyed.
+        if (ext.framebufferGraphicsWorker != nullptr) {
+            ext.framebufferGraphicsWorker->waitRingAll();
+        }
+    }
 
     void State::setup(const External &ext) {
         this->ext = ext;
@@ -948,6 +953,9 @@ namespace RT64 {
             }
 
             // The upload above may still be reading a discarded framebuffer's buffers on the GPU, so those stay alive until it finishes.
+            if (!drawFbDiscards.empty() && ext.framebufferGraphicsWorker->ringEnabled()) {
+                ext.framebufferGraphicsWorker->waitRingAll();
+            }
             framebufferManager.performDiscards(drawFbDiscards, rdramUploadPending);
 #ifdef __SWITCH__
             if (s_chkLog) {
@@ -1993,6 +2001,9 @@ extern "C" {
                     }
                 }
 
+                if (!resizedTargets.empty() && ext.framebufferGraphicsWorker->ringEnabled()) {
+                    ext.framebufferGraphicsWorker->waitRingAll();
+                }
                 for (RenderTarget *renderTarget : resizedTargets) {
                     renderFramebufferManager->destroyAllWithRenderTarget(renderTarget);
                 }
@@ -2241,11 +2252,25 @@ extern "C" {
                 ext.framebufferGraphicsWorker->execute();
 
                 // The last batch with no write-back leaves nothing that touches the game's RDRAM, so the game can start its next frame during the wait.
-                if ((maxFramebufferPair == workload.fbPairCount) && skipColorRb && skipDepthRb) {
+                const bool finalSubmit = (maxFramebufferPair == workload.fbPairCount);
+                if (finalSubmit && skipColorRb && skipDepthRb) {
                     rs64_gfx_complete_early();
                 }
 
-                ext.framebufferGraphicsWorker->wait();
+#ifdef __SWITCH__
+                // ROGUESQ_FB_CMD_RING=1: the last submit of the frame goes out on the next slot of the framebuffer
+                // worker's command-list ring. The GPU waits for that slot only when it is reused a few frames
+                // later, so the next frame's walk overlaps this frame's GPU work instead of blocking on it.
+                static const bool s_ringAsync = rs64env::on("ROGUESQ_FB_CMD_RING");
+                const bool asyncSubmit = s_ringAsync && finalSubmit && !nativeDraws && skipColorRb && skipDepthRb;
+                if (asyncSubmit) {
+                    ext.framebufferGraphicsWorker->rotateRing();
+                }
+                else
+#endif
+                {
+                    ext.framebufferGraphicsWorker->wait();
+                }
                 if (logGpuWait) {
                     static rt64diag::PerSecondLog s_waitLog;
                     s_waitLog.add(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - gpuWaitStart).count(), "[gpu-wait] %.1f ms/s over %d submits (avg %.1f ms)\n");
@@ -2423,7 +2448,8 @@ extern "C" {
 
         // Evict from the texture cache that are too old and should no longer be maintained.
         // The texture manager should also be notified of any hashes that were removed.
-        if (ext.textureCache->evict(workloadCounter, evictedTextureHashes)) {
+        const bool evictedThisFrame = ext.textureCache->evict(workloadCounter, evictedTextureHashes);
+        if (evictedThisFrame) {
             textureManager.removeHashes(evictedTextureHashes);
         }
 #ifdef __SWITCH__
@@ -2431,6 +2457,10 @@ extern "C" {
 #endif
 
         if (renderToRDRAM) {
+            // Ring slots may still be sampling an evicted texture on the GPU.
+            if (evictedThisFrame && ext.framebufferGraphicsWorker->ringEnabled()) {
+                ext.framebufferGraphicsWorker->waitRingAll();
+            }
             // Indicate to the texture cache it's safe to delete the textures if no locks are active.
             ext.textureCache->decrementLock();
 
@@ -2877,6 +2907,9 @@ extern "C" {
 
     void State::updateMultisampling() {
         const RenderMultisampling multisampling = RasterShader::generateMultisamplingPattern(ext.userConfig->msaaSampleCount(), ext.device->getCapabilities().sampleLocations);
+        if (ext.framebufferGraphicsWorker->ringEnabled()) {
+            ext.framebufferGraphicsWorker->waitRingAll();
+        }
         renderFramebufferManager->destroyAll();
         renderTargetManager.destroyAll();
         renderTargetManager.setMultisampling(multisampling);

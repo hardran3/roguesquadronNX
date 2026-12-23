@@ -255,10 +255,12 @@ target_include_directories(rs64recomp PRIVATE
 target_compile_definitions(rs64recomp PRIVATE RS64_VERSION_STRING="1.0.5-switch" HLSL_CPU FFX_GCC)
 if(RS64_HEAVY_DIAG)
     target_compile_definitions(rs64recomp PRIVATE RS64_HEAVY_DIAG=1)
-    if(NOT RS64_NO_RAM_LOG)
-        target_compile_definitions(rs64recomp PRIVATE RS64_RAM_LOG=1)
-        target_link_options(rs64recomp PRIVATE -Wl,--wrap=_write_r)
-    endif()
+endif()
+# Keep app logs in RAM for every build: no SD-card writes during play. The heartbeat
+# flushes after 120 s, and a normal exit always writes the remaining lines.
+if(NOT RS64_NO_RAM_LOG)
+    target_compile_definitions(rs64recomp PRIVATE RS64_RAM_LOG=1)
+    target_link_options(rs64recomp PRIVATE -Wl,--wrap=_write_r)
 endif()
 target_compile_definitions(rs64recomp PRIVATE RS64_GIT_COMMIT="${RS64_GIT_COMMIT}" RS64_PGO_MODE="${RS64_PGO}")
 if(RS64_LTO)

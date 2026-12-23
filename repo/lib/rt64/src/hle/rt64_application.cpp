@@ -8,6 +8,7 @@
 #include "hle/rt64_rs64_host.h"
 #include "rhi/rt64_render_hooks.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <filesystem>
 
@@ -403,6 +404,14 @@ namespace RT64 {
         workloadTilesUploader = std::make_unique<BufferUploader>(device.get());
         // RS64: the display list walk waits for this queue's small native-resolution render, so the GPU schedules it ahead of the full screen render.
         framebufferGraphicsWorker = std::make_unique<RenderWorker>(device.get(), "Framebuffer Graphics", RenderCommandListType::DIRECT, true);
+#ifdef __SWITCH__
+        // ROGUESQ_FB_CMD_RING=1: ring of command lists so the end-of-frame submit does not wait for its own GPU work.
+        if (rs64env::on("ROGUESQ_FB_CMD_RING")) {
+            const int slots = std::clamp(rs64env::integer("ROGUESQ_FB_CMD_RING_SLOTS", 3), 2, 4);
+            framebufferGraphicsWorker->enableRing(slots);
+            fprintf(stderr, "[fb-ring] framebuffer worker command lists: %d\n", slots);
+        }
+#endif
         textureDirectWorker = std::make_unique<RenderWorker>(device.get(), "Texture Direct", RenderCommandListType::DIRECT);
         textureCopyWorker = std::make_unique<RenderWorker>(device.get(), "Texture Copy", RenderCommandListType::COPY);
         workloadGraphicsWorker = std::make_unique<RenderWorker>(device.get(), "Workload Graphics", RenderCommandListType::DIRECT);

@@ -435,6 +435,8 @@ static bool env_switch_allowed(const char* name) {
         "ROGUESQ_TEX_CACHE_ENTRIES",
         "ROGUESQ_FACE_FAST",
         "ROGUESQ_VIDEO_CONFIG",
+        "ROGUESQ_FB_CMD_RING",
+        "ROGUESQ_FB_CMD_RING_SLOTS",
         // Opt-in profiling for release builds (all off unless set in roguesq_env.txt).
         "ROGUESQ_LOG_FRAME_PROFILE",
         "ROGUESQ_LOG_WALK_PROFILE",

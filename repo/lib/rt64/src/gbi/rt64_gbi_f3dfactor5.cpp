@@ -4631,10 +4631,6 @@ namespace RT64 {
                     ++S.oldBaked; ++S.old; return false;
                 }
             }
-            if ((n == 4) && (st == nullptr)) {
-                static const bool s_widen_overlay = rs64env::on("ROGUESQ_F5_OVERLAY_WIDEN", true);
-                if (s_widen_overlay) { ++S.oldWiden; ++S.old; return false; }
-            }
             if (st != nullptr) {
                 const uint32_t texAddr = f5_unmoved_address(state->rdp->texture.address & 0x00FFFFFFu);
                 if (((texAddr & 0xFFFu) == 0xA10u) && (texAddr >= 0x620000u) && (texAddr < 0x720000u)) {
@@ -4650,19 +4646,53 @@ namespace RT64 {
                     return true; // stale index: the old path drops it silently
                 }
             }
+            const auto &rspVerts = state->rsp->vertices;
+            int16_t px[4], py[4], pz[4];
+            for (int k = 0; k < n; ++k) {
+                const RSP::Vertex &v = rspVerts[idx[k]];
+                px[k] = v.x; py[k] = v.y; pz[k] = v.z;
+            }
+            // Overlay widen: untextured world quads that cover the whole screen grow in their own plane.
+            // Match the old test with the CPU model-view-proj matrix, then grow in model space.
+            if ((n == 4) && (st == nullptr)) {
+                static const bool s_widen_overlay = rs64env::on("ROGUESQ_F5_OVERLAY_WIDEN", true);
+                if (s_widen_overlay) {
+                    state->rsp->prepareVertexEmit();
+                    const auto &mvp = state->rsp->modelViewProjMatrix;
+                    float x0 = 9, x1 = -9, y0 = 9, y1 = -9;
+                    bool front = true;
+                    for (int k = 0; k < 4; ++k) {
+                        const hlslpp::float4 tf = hlslpp::mul(hlslpp::float4(float(px[k]), float(py[k]), float(pz[k]), 1.0f), mvp);
+                        const float w = float(tf[3]);
+                        if (w <= 0.0f) { front = false; break; }
+                        const float x = float(tf[0]) / w, y = float(tf[1]) / w;
+                        x0 = std::min(x0, x); x1 = std::max(x1, x);
+                        y0 = std::min(y0, y); y1 = std::max(y1, y);
+                    }
+                    const bool fullScreen = front && (x0 <= -1.0f) && (x1 >= 1.0f) && (y0 <= -1.0f) && (y1 >= 1.0f) && (x1 < 2.0f) && (x0 > -2.0f) && (std::fabs(x0 + x1) < 0.2f) && (std::fabs(y0 + y1) < 0.2f);
+                    if (fullScreen) {
+                        float cx = 0, cy = 0, cz = 0;
+                        for (int k = 0; k < 4; ++k) { cx += px[k]; cy += py[k]; cz += pz[k]; }
+                        cx *= 0.25f; cy *= 0.25f; cz *= 0.25f;
+                        auto grow = [](float c, int16_t v) { return (int16_t)std::clamp(c + (v - c) * 4.0f, -32768.0f, 32767.0f); };
+                        for (int k = 0; k < 4; ++k) {
+                            px[k] = grow(cx, px[k]); py[k] = grow(cy, py[k]); pz[k] = grow(cz, pz[k]);
+                        }
+                    }
+                }
+            }
 
             const uint32_t cbuf = s_last_op02_colorbuf;
             const bool haveColors = cbuf >= 0x80000000u && ((cbuf & 0x00FFFFFFu) + 0x100u) <= F5_CHUNK_RAM_END;
             const uint32_t cofs[4] = { (colorWord >> 16) & 0xFF, (colorWord >> 8) & 0xFF, colorWord & 0xFF, colorWord >> 24 };
             const uint32_t geometryMode = state->rsp->geometryModeStack[state->rsp->geometryModeStackSize - 1];
             const bool usesTextureGen = (geometryMode & (G_LIGHTING | G_TEXTURE_GEN)) == (G_LIGHTING | G_TEXTURE_GEN);
-            const auto &rspVerts = state->rsp->vertices;
 
             uint64_t h = 0x9E3779B97F4A7C15ull;
             auto mix = [&h](uint64_t v) { h ^= v; h *= 0xBF58476D1CE4E5B9ull; };
             for (int k = 0; k < n; ++k) {
                 const RSP::Vertex &v = rspVerts[idx[k]];
-                mix(uint64_t(uint16_t(v.x)) | (uint64_t(uint16_t(v.y)) << 16) | (uint64_t(uint16_t(v.z)) << 32) | (uint64_t(v.color.r) << 48));
+                mix(uint64_t(uint16_t(px[k])) | (uint64_t(uint16_t(py[k])) << 16) | (uint64_t(uint16_t(pz[k])) << 32) | (uint64_t(v.color.r) << 48));
                 mix(uint64_t(v.color.g) | (uint64_t(v.color.b) << 8) | (uint64_t(v.color.a) << 16) | (uint64_t(uint16_t(v.s)) << 32) | (uint64_t(uint16_t(v.t)) << 48));
                 if (haveColors) mix(rd_be_u32(state->RDRAM, cbuf + cofs[k]));
                 if (st != nullptr) mix(st[k]);
@@ -4689,6 +4719,7 @@ namespace RT64 {
                 RSP::Vertex tmp[4];
                 for (int k = 0; k < n; ++k) {
                     tmp[k] = rspVerts[idx[k]];
+                    tmp[k].x = px[k]; tmp[k].y = py[k]; tmp[k].z = pz[k];
                     if (haveColors) {
                         const uint32_t c = rd_be_u32(state->RDRAM, cbuf + cofs[k]);
                         tmp[k].color.r = (uint8_t)(c >> 24); tmp[k].color.g = (uint8_t)(c >> 16);

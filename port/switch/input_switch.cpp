@@ -15,6 +15,7 @@
 
 #include "librecomp/mods.hpp"
 #include "game/game_state.h"
+#include "game/nav_sequencer.h"
 #include "game/upstream_compat.h"
 #include "input/input_bindings.h"
 #include "input/input_host.h"
@@ -487,6 +488,18 @@ bool cvnx_get_input(int controller_num, uint16_t* buttons, float* x, float* y) {
         *x = 0.0f;
         *y = 0.0f;
         return connected;
+    }
+
+    // Boot-target automation drives controller 0: the nav sequencer owns input while its sequence runs.
+    {
+        uint16_t nav_buttons = 0;
+        float nav_x = 0.0f, nav_y = 0.0f;
+        if (rs64_nav_consume(&nav_buttons, &nav_x, &nav_y)) {
+            *buttons = nav_buttons;
+            *x = nav_x;
+            *y = nav_y;
+            return connected;
+        }
     }
 
     const rs64::touch::Context menu_ctx = switch_menu_context();

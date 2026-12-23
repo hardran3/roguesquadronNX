@@ -48,19 +48,33 @@ float4 PSMain(in float4 vPosition : SV_POSITION, in float4 vShade : COLOR0, in f
         return float4(gTerrain.fogColor.rgb, 1.0f);
     }
 
-    const float2 st = vUV * 64.0f - 0.5f;
+    // ROGUESQ_F5_STATIC_TERRAIN_LOD_MAX: a land quad coarser than one cell spans several cells, so resolve its cell per pixel for the tile
+    // texture and its repeat. Near quads keep the per-vertex layer and UV.
+    const bool landCoarse = (gTerrain.water == 0) && ((1u << gTerrain.lod) > 4u * gTerrain.sub);
+    uint layer = vLayer;
+    float2 uv = vUV;
+    if (landCoarse) {
+        const float2 cellF = vLattice * 0.25f;
+        const uint2 cell = min(uint2(max(cellF, 0.0f)), uint2(gTerrain.mapWidth - 1u, gTerrain.mapHeight - 1u));
+        const uint cellWord = gCellLayers[cell.y * gTerrain.mapWidth + cell.x];
+        layer = cellWord & 0xFFFFu;
+        const float2 inCell = cellF - float2(cell);
+        uv = float2(inCell.x, 1.0f - inCell.y);
+    }
+
+    const float2 st = uv * 64.0f - 0.5f;
     const int2 p0 = int2(floor(st));
     const float2 t = st - float2(p0);
-    float3 tex = lerp(lerp(texel(vLayer, p0), texel(vLayer, p0 + int2(1, 0)), t.x), lerp(texel(vLayer, p0 + int2(0, 1)), texel(vLayer, p0 + int2(1, 1)), t.x), t.y);
+    float3 tex = lerp(lerp(texel(layer, p0), texel(layer, p0 + int2(1, 0)), t.x), lerp(texel(layer, p0 + int2(0, 1)), texel(layer, p0 + int2(1, 1)), t.x), t.y);
 
 #ifdef RS64_TERRAIN_PACKS
 
     // A texture pack's replacement for this layer, once the texture cache has streamed it in.
     const float2 uvDx = ddx(vUV), uvDy = ddy(vUV);
     const uint packStart = uint(gFrame[2].w);
-    const float packIndex = (packStart > 0) ? gFrame[packStart + vLayer / 4][vLayer % 4] : -1.0f;
+    const float packIndex = (packStart > 0) ? gFrame[packStart + layer / 4][layer % 4] : -1.0f;
     if (packIndex >= 0.0f) {
-        tex = gTextures[NonUniformResourceIndex(uint(packIndex))].SampleGrad(gSampler, vUV, uvDx, uvDy).rgb;
+        tex = gTextures[NonUniformResourceIndex(uint(packIndex))].SampleGrad(gSampler, uv, uvDx, uvDy).rgb;
     }
 
 #endif

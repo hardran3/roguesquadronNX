@@ -1,11 +1,12 @@
 // Diagnostic app-log capture for Switch.
 //
 // SD-card writes are slow, so a heavy diagnostic run must not touch the card for every
-// buffered line. With RS64_RAM_LOG, linker --wrap=_write_r sends writes to fd 1 and fd 2
-// into RAM vectors. The heartbeat calls maybe_dump() once a second: the first 120 s stay in
-// RAM only (a performance run pays no card writes in the measured window); past 120 s it
-// writes the new bytes to the card every second, so a crash keeps the tail.
-// finish() appends the remaining tail on normal exit (or an early exit).
+// buffered line. RS64_RAM_LOG is on for all builds (RS64_NO_RAM_LOG=1 turns it off):
+// linker --wrap=_write_r sends writes to fd 1 and fd 2 into RAM vectors. The heartbeat
+// calls maybe_dump() once a second: the first 120 s stay in RAM only (a performance run
+// pays no card writes in the measured window); past 120 s it writes the new bytes to the
+// card every second, so a crash keeps the tail. finish() appends the remaining tail on
+// normal exit (or an early exit).
 #include "ram_log_switch.h"
 
 #ifdef RS64_RAM_LOG

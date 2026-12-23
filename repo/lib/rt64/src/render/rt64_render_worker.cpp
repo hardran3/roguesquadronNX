@@ -30,6 +30,7 @@ namespace RT64 {
 
     void RenderWorker::execute() {
         commandQueue->executeCommandLists(commandList.get(), commandFence.get());
+        activePending = true;
     }
 
     void RenderWorker::wait() {
@@ -37,6 +38,60 @@ namespace RT64 {
         WaitProf::Scope waitScope(WaitProf::Cat::Worker);
 #endif
         commandQueue->waitForCommandFence(commandFence.get());
+        activePending = false;
+    }
+
+    void RenderWorker::enableRing(int size) {
+        if ((size < 2) || !ringLists.empty()) {
+            return;
+        }
+
+        for (int i = 1; i < size; i++) {
+            std::unique_ptr<RenderCommandList> list = commandQueue->createCommandList();
+            std::unique_ptr<RenderCommandFence> fence = device->createCommandFence();
+#ifdef __SWITCH__
+            plume::Rs64TagCommandList(list.get(), name.c_str());
+#endif
+            ringLists.push_back(std::move(list));
+            ringFences.push_back(std::move(fence));
+        }
+
+        ringPending.assign(ringLists.size(), 0);
+        ringIndex = 0;
+    }
+
+    void RenderWorker::rotateRing() {
+        if (ringLists.empty()) {
+            return;
+        }
+
+        ringIndex = (ringIndex + 1) % ringLists.size();
+        if (ringPending[ringIndex]) {
+#ifdef __SWITCH__
+            WaitProf::Scope waitScope(WaitProf::Cat::Worker);
+#endif
+            commandQueue->waitForCommandFence(ringFences[ringIndex].get());
+            ringPending[ringIndex] = 0;
+        }
+
+        commandList.swap(ringLists[ringIndex]);
+        commandFence.swap(ringFences[ringIndex]);
+        ringPending[ringIndex] = activePending ? 1 : 0;
+        activePending = false;
+    }
+
+    void RenderWorker::waitRingAll() {
+        for (size_t i = 0; i < ringFences.size(); i++) {
+            if (ringPending[i]) {
+                commandQueue->waitForCommandFence(ringFences[i].get());
+                ringPending[i] = 0;
+            }
+        }
+
+        if (activePending) {
+            commandQueue->waitForCommandFence(commandFence.get());
+            activePending = false;
+        }
     }
 
     // RenderWorkerExecution
