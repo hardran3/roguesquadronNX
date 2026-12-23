@@ -262,6 +262,14 @@ namespace RT64 {
         void specialComputeModelViewProj();
         void setModelViewProjChanged(bool changed);
         void setVertex(uint32_t address, uint32_t vtxCount, uint32_t dstIndex);
+        // Switch F5 fast path: fills the vertex cache slots and updates transform metadata without
+        // adding drawable vertices (0x04 batches are inputs to faces, not draw calls).
+        void setVertexCacheOnly(uint32_t address, uint32_t vtxCount, uint32_t dstIndex);
+        // Appends n model-space face vertices from already expanded arrays (pos3, tc2, col4).
+        void appendFaceModelSpace(const float *pos, const float *tc, const uint8_t *col, uint32_t n, uint32_t dstIndex);
+        // Draws one face without CPU clip/cull: the GPU clips, culls and transforms; the scissor bounds the dirty rect.
+        void drawIndexedFaceNoClip(uint32_t a0, uint32_t b0, uint32_t c0, int32_t a1, int32_t b1, int32_t c1);
+        bool extendedVertexSegmentsActive() const;
         void setVertexData(const Vertex *dlVerts, uint32_t vtxCount, uint32_t dstIndex);
         void setVertexPD(uint32_t address, uint32_t vtxCount, uint32_t dstIndex);
         void setVertexEXV1(uint32_t address, uint32_t vtxCount, uint32_t dstIndex);
@@ -271,6 +279,8 @@ namespace RT64 {
         void readExtendedVertexSegment(uint32_t rdramAddress, uint32_t dstIndex, uint32_t dstMax, uint32_t globalIndex, uint32_t vertexElement, std::vector<float> &floatsVector);
         template<bool addEmptyVelocity, uint32_t vertexSize>
         void setVertexCommon(uint32_t rdramAddress, uint32_t dstIndex, uint32_t dstMax);
+        // Transform, projection, light, fog and look-at bookkeeping shared by every vertex emit.
+        void prepareVertexEmit();
         void modifyVertex(uint16_t dstIndex, uint16_t dstAttribute, uint32_t value);
         // Appends a vertex lerped in model space between global verts ga and gb at parameter t.
         // Model-space lerp is exact in clip space (MVP is affine), so the GPU CS re-transform

@@ -391,6 +391,80 @@ namespace RT64 {
         setVertexCommon<true, sizeof(Vertex)>(rdramAddress, dstIndex, dstIndex + vtxCount);
     }
 
+    bool RSP::extendedVertexSegmentsActive() const {
+        for (bool enabled : extended.vertexSegmentEnabled) {
+            if (enabled) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // F5 0x04 vertex batches only feed the face commands (they are never drawn directly), so keep the
+    // cache slots and transform metadata without appending vertices to the draw data or transforming them on the CPU.
+    void RSP::setVertexCacheOnly(uint32_t address, uint32_t vtxCount, uint32_t dstIndex) {
+        if ((dstIndex >= RSP_MAX_VERTICES) || ((dstIndex + vtxCount) > RSP_MAX_VERTICES)) {
+            return;
+        }
+        const uint32_t rdramAddress = fromSegmentedMasked(address);
+        const Vertex *dlVerts = reinterpret_cast<const Vertex *>(state->fromRDRAM(rdramAddress));
+        memcpy(&vertices[dstIndex], dlVerts, sizeof(Vertex) * vtxCount);
+        prepareVertexEmit();
+    }
+
+    // Appends a face whose model-space attributes are already expanded (Switch F5 face fast path).
+    // The GPU worker transforms them with the current world/view-proj matrices, as it does for every vertex.
+    void RSP::appendFaceModelSpace(const float *pos, const float *tc, const uint8_t *col, uint32_t n, uint32_t dstIndex) {
+        const int workloadCursor = state->ext.workloadQueue->writeCursor;
+        Workload &workload = state->ext.workloadQueue->workloads[workloadCursor];
+        prepareVertexEmit();
+        auto &drawData = workload.drawData;
+        const uint32_t globalIndex = drawData.vertexCount();
+        const uint32_t newCount = globalIndex + n;
+        drawData.posFloats.resize(size_t(newCount) * 3);
+        drawData.velFloats.resize(size_t(newCount) * 3);
+        drawData.tcFloats.resize(size_t(newCount) * 2);
+        drawData.tcVelFloats.resize(size_t(newCount) * 2);
+        drawData.normColBytes.resize(size_t(newCount) * 4);
+        drawData.viewProjIndices.resize(newCount);
+        drawData.worldIndices.resize(newCount);
+        drawData.fogIndices.resize(newCount);
+        drawData.lightIndices.resize(newCount);
+        drawData.lightCounts.resize(newCount);
+        drawData.lookAtIndices.resize(newCount);
+        auto &posFloats = drawData.posFloats;
+        auto &velFloats = drawData.velFloats;
+        auto &tcFloats = drawData.tcFloats;
+        auto &tcVelFloats = drawData.tcVelFloats;
+        auto &normColBytes = drawData.normColBytes;
+        for (uint32_t k = 0; k < n; k++) {
+            const uint32_t gi = globalIndex + k;
+            const uint32_t i = dstIndex + k;
+            posFloats[gi * 3 + 0] = pos[k * 3 + 0];
+            posFloats[gi * 3 + 1] = pos[k * 3 + 1];
+            posFloats[gi * 3 + 2] = pos[k * 3 + 2];
+            velFloats[gi * 3 + 0] = 0.0f;
+            velFloats[gi * 3 + 1] = 0.0f;
+            velFloats[gi * 3 + 2] = 0.0f;
+            tcFloats[gi * 2 + 0] = tc[k * 2 + 0];
+            tcFloats[gi * 2 + 1] = tc[k * 2 + 1];
+            tcVelFloats[gi * 2 + 0] = 0.0f;
+            tcVelFloats[gi * 2 + 1] = 0.0f;
+            normColBytes[gi * 4 + 0] = col[k * 4 + 0];
+            normColBytes[gi * 4 + 1] = col[k * 4 + 1];
+            normColBytes[gi * 4 + 2] = col[k * 4 + 2];
+            normColBytes[gi * 4 + 3] = col[k * 4 + 3];
+            drawData.viewProjIndices[gi] = curViewProjIndex;
+            drawData.worldIndices[gi] = curTransformIndex;
+            drawData.fogIndices[gi] = curFogIndex;
+            drawData.lightIndices[gi] = curLightIndex;
+            drawData.lightCounts[gi] = curLightCount;
+            drawData.lookAtIndices[gi] = curLookAtIndex;
+            indices[i] = gi;
+            used[i] = false;
+        }
+    }
+
     // Loads vertices already in host memory (native F5 terrain grid): avoids the RDRAM scratch round trip.
     // Extended vertex segments are not used on this path, so no RDRAM address is needed.
     void RSP::setVertexData(const Vertex *dlVerts, uint32_t vtxCount, uint32_t dstIndex) {
@@ -528,8 +602,7 @@ namespace RT64 {
         }
     }
 
-    template<bool addEmptyVelocity, uint32_t vertexSize>
-    void RSP::setVertexCommon(uint32_t rdramAddress, uint32_t dstIndex, uint32_t dstMax) {
+    void RSP::prepareVertexEmit() {
         const int workloadCursor = state->ext.workloadQueue->writeCursor;
         Workload &workload = state->ext.workloadQueue->workloads[workloadCursor];
 
@@ -687,6 +760,17 @@ namespace RT64 {
         else {
             curLookAtIndex = 0;
         }
+
+    }
+
+    template<bool addEmptyVelocity, uint32_t vertexSize>
+    void RSP::setVertexCommon(uint32_t rdramAddress, uint32_t dstIndex, uint32_t dstMax) {
+        const int workloadCursor = state->ext.workloadQueue->writeCursor;
+        Workload &workload = state->ext.workloadQueue->workloads[workloadCursor];
+        prepareVertexEmit();
+        const uint32_t geometryMode = geometryModeStack[geometryModeStackSize - 1];
+        const uint32_t textureGenMask = G_LIGHTING | G_TEXTURE_GEN;
+        const bool usesTextureGen = (geometryMode & textureGenMask) == textureGenMask;
 
         auto &posFloats = workload.drawData.posFloats;
         auto &velFloats = workload.drawData.velFloats;
@@ -1990,6 +2074,104 @@ namespace RT64 {
             s_tp.n++; s_tp.fall++;
             s_tp.begin += tpNs(tp0, tp1); s_tp.clip += tpNs(tp1, tp2); s_tp.chk += tpNs(tp2, tp3); s_tp.fallNs += tpNs(tp3, tpE);
             tpReport();
+        }
+    }
+
+    // Switch F5 fast path draw: no CPU clip or cull per triangle. The vertex shader transforms and clips
+    // (near/far/sides); the state culling flag culls. Only the wrap guard, texcoord bounds, matrix range,
+    // triangle count and a conservative scissor dirty rect are kept.
+    void RSP::drawIndexedFaceNoClip(uint32_t a0, uint32_t b0, uint32_t c0, int32_t a1, int32_t b1, int32_t c1) {
+        const bool two = (a1 >= 0);
+        TriBatch batch = beginTriBatch();
+        Workload &workload = *batch.workload;
+        FramebufferPair &fbPair = *batch.fbPair;
+        auto &drawCall = state->drawCall;
+        const bool swapIndices = batch.swapIndices;
+        auto &faceIndices = workload.drawData.faceIndices;
+        auto &tcFloats = workload.drawData.tcFloats;
+        auto &posFloats = workload.drawData.posFloats;
+        auto &worldIndices = workload.drawData.worldIndices;
+        const uint32_t tileBase = drawCall.tileIndex;
+        const uint32_t tileCount = drawCall.tileCount;
+        int32_t tileMinX[8], tileMinY[8], tileMaxX[8], tileMaxY[8];
+        bool tileUsed = false;
+        for (uint32_t t = 0; (t < tileCount) && (t < 8); t++) {
+            tileMinX[t] = INT32_MAX;
+            tileMinY[t] = INT32_MAX;
+            tileMaxX[t] = INT32_MIN;
+            tileMaxY[t] = INT32_MIN;
+        }
+        bool emitted = false;
+        uint16_t &minMatrix = drawCall.minWorldMatrix;
+        uint16_t &maxMatrix = drawCall.maxWorldMatrix;
+        uint32_t &triangleCount = drawCall.triangleCount;
+        auto emit = [&](uint32_t a, uint32_t b, uint32_t c) {
+            if (swapIndices) {
+                const uint32_t sw = a;
+                a = c;
+                c = sw;
+            }
+            const uint32_t ga = indices[a], gb = indices[b], gc = indices[c];
+            used[a] = used[b] = used[c] = true;
+            static const bool s_wrapDrop = rs64env::on("ROGUESQ_F5_WRAP_DROP", true);
+            if (s_wrapDrop) {
+                const float x0 = posFloats[ga * 3 + 0], y0 = posFloats[ga * 3 + 1], z0 = posFloats[ga * 3 + 2];
+                const float x1 = posFloats[gb * 3 + 0], y1 = posFloats[gb * 3 + 1], z1 = posFloats[gb * 3 + 2];
+                const float x2 = posFloats[gc * 3 + 0], y2 = posFloats[gc * 3 + 1], z2 = posFloats[gc * 3 + 2];
+                const float mnx = std::min(x0, std::min(x1, x2)), mxx = std::max(x0, std::max(x1, x2));
+                const float mny = std::min(y0, std::min(y1, y2)), mxy = std::max(y0, std::max(y1, y2));
+                const float mnz = std::min(z0, std::min(z1, z2)), mxz = std::max(z0, std::max(z1, z2));
+                if (((mxx - mnx) > 49152.0f) || ((mxy - mny) > 49152.0f) || ((mxz - mnz) > 49152.0f)) {
+                    return;
+                }
+            }
+            if (tileCount > 0) {
+                tileUsed = true;
+                const float ua = tcFloats[ga * 2 + 0], va = tcFloats[ga * 2 + 1];
+                const float ub = tcFloats[gb * 2 + 0], vb = tcFloats[gb * 2 + 1];
+                const float uc = tcFloats[gc * 2 + 0], vc = tcFloats[gc * 2 + 1];
+                const int32_t mnx = int32_t(std::min(ua, std::min(ub, uc)));
+                const int32_t mny = int32_t(std::min(va, std::min(vb, vc)));
+                const int32_t mxx = riCeilToInt(std::max(ua, std::max(ub, uc)));
+                const int32_t mxy = riCeilToInt(std::max(va, std::max(vb, vc)));
+                for (uint32_t t = 0; (t < tileCount) && (t < 8); t++) {
+                    if (mnx < tileMinX[t]) tileMinX[t] = mnx;
+                    if (mny < tileMinY[t]) tileMinY[t] = mny;
+                    if (mxx > tileMaxX[t]) tileMaxX[t] = mxx;
+                    if (mxy > tileMaxY[t]) tileMaxY[t] = mxy;
+                }
+            }
+            faceIndices.push_back(ga);
+            faceIndices.push_back(gb);
+            faceIndices.push_back(gc);
+            const uint16_t world = worldIndices[ga];
+            if (world < minMatrix) minMatrix = world;
+            if (world > maxMatrix) maxMatrix = world;
+            triangleCount++;
+            emitted = true;
+        };
+        emit(a0, b0, c0);
+        if (two) {
+            emit(uint32_t(a1), uint32_t(b1), uint32_t(c1));
+        }
+        if (tileUsed) {
+            for (uint32_t t = 0; (t < tileCount) && (t < 8); t++) {
+                DrawCallTile &callTile = workload.drawData.callTiles[tileBase + t];
+                callTile.minTexcoord.x = std::min(callTile.minTexcoord.x, tileMinX[t]);
+                callTile.minTexcoord.y = std::min(callTile.minTexcoord.y, tileMinY[t]);
+                callTile.maxTexcoord.x = std::max(callTile.maxTexcoord.x, tileMaxX[t]);
+                callTile.maxTexcoord.y = std::max(callTile.maxTexcoord.y, tileMaxY[t]);
+            }
+        }
+        if (emitted) {
+            const FixedRect &scissorRect = state->rdp->scissorRectStack[state->rdp->scissorStackSize - 1];
+            if (!scissorRect.isNull()) {
+                fbPair.scissorRect.merge(scissorRect);
+                fbPair.drawColorRect.merge(scissorRect);
+                if (batch.zUpd) {
+                    fbPair.drawDepthRect.merge(scissorRect);
+                }
+            }
         }
     }
 

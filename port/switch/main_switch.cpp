@@ -200,7 +200,7 @@ namespace {
         setvbuf(stdout, out_buf, _IOFBF, sizeof out_buf);
         setvbuf(stderr, err_buf, _IOFBF, sizeof err_buf);
 #ifdef RS64_RAM_LOG
-        // Diagnostic build: keep the app logs in RAM. Write them to the card at 120 s and on exit.
+        // Keep the app logs in RAM. Write them to the card at 120 s and on exit.
         rs64::ramlog::begin();
 #endif
     }
@@ -429,10 +429,22 @@ static bool env_switch_allowed(const char* name) {
         "ROGUESQ_F5_STATIC_TERRAIN",
         "ROGUESQ_F5_STATIC_TERRAIN_SUB",
         "ROGUESQ_F5_STATIC_TERRAIN_LOD_NEAR",
+        "ROGUESQ_F5_STATIC_TERRAIN_LOD_MAX",
         "ROGUESQ_F5_STATIC_TERRAIN_SMOOTH",
         "ROGUESQ_THREE_POINT",
         "ROGUESQ_TEX_CACHE_ENTRIES",
-        "ROGUESQ_VIDEO_CONFIG"
+        "ROGUESQ_FACE_FAST",
+        "ROGUESQ_VIDEO_CONFIG",
+        // Opt-in profiling for release builds (all off unless set in roguesq_env.txt).
+        "ROGUESQ_LOG_FRAME_PROFILE",
+        "ROGUESQ_LOG_WALK_PROFILE",
+        "ROGUESQ_LOG_FACE_PROF",
+        "ROGUESQ_LOG_FULLSYNC_PROFILE",
+        "ROGUESQ_LOG_GPU_WAIT",
+        "ROGUESQ_LOG_GPU_PASS",
+        "ROGUESQ_LOG_RT_TIMING",
+        "ROGUESQ_LOG_F5_PROFILE",
+        "ROGUESQ_LOG_FACE_FAST"
     };
     for (const char* allowed : kAllowed) {
         if (std::strcmp(name, allowed) == 0) return true;

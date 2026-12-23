@@ -59,6 +59,17 @@ namespace RT64 {
             return s;
         }
 
+        // Run 202: face fast path. Emits model-space vertices (GPU transform/clip) and caches faces by raw inputs.
+        static bool f5_face_fast_enabled() {
+            static const bool s_on = rs64env::on("ROGUESQ_FACE_FAST", false);
+            return s_on;
+        }
+
+        static bool f5_face_fast_lights_off() {
+            const auto &cfg = rs64lights::config();
+            return !cfg.enabled && !rs64lights::sceneCaptureEnabled(cfg);
+        }
+
         // ROGUESQ_LOG_FACE_UV=1: log every textured F5 face (texture addr, tile
         // fmt/size, raw + decoded UVs, object-space vertex positions) and every
         // matrix load. Diagnostic for the rotated/zoomed 3D glyph strip on the
@@ -3641,7 +3652,12 @@ namespace RT64 {
             }
             f5_mesh_vertex_dump(state, out, n);
             if (!s_cull_skip) {
-                state->rsp->setVertex(0x80000000u | F5_VTX_SCRATCH, n, 0);
+                if (f5_face_fast_enabled() && f5_face_fast_lights_off() && !state->rsp->extendedVertexSegmentsActive()) {
+                    state->rsp->setVertexCacheOnly(0x80000000u | F5_VTX_SCRATCH, n, 0);
+                }
+                else {
+                    state->rsp->setVertex(0x80000000u | F5_VTX_SCRATCH, n, 0);
+                }
                 if (s_pending_mesh_task == state->displayListCounter) {
                     f5_report_drawn(state, s_pending_mesh.empty() ? s_pending_mesh : (s_pending_mesh + " (" + s_pending_mesh_src + ")"), 0, n);
                 }
@@ -4550,6 +4566,187 @@ namespace RT64 {
             return false;
         }
 
+        // Run 202 face geometry cache: keyed on the raw model-space inputs (positions, colors, UVs, tc state).
+        // A hit skips face prep and vertex expansion; the cached model-space arrays are appended directly.
+        struct F5FaceCacheEntry {
+            uint64_t key;
+            uint32_t stamp;
+            uint16_t n;
+            uint16_t pad;
+            float pos[4][3];
+            float tc[4][2];
+            uint8_t col[4][4];
+        };
+        static constexpr uint32_t kFaceCacheSets = 4096;
+        static constexpr uint32_t kFaceCacheWays = 4;
+        static F5FaceCacheEntry s_face_cache[kFaceCacheSets][kFaceCacheWays];
+        static uint32_t s_face_cache_seq = 1;
+
+        struct F5FaceFastStats {
+            uint64_t hit = 0, miss = 0, old = 0, copy = 0;
+            uint64_t oldCull = 0, oldLights = 0, oldPrim = 0, oldShape = 0, oldSprite = 0, oldShield = 0,
+                oldBaked = 0, oldWiden = 0, oldBackdrop = 0, oldExt = 0, oldVR = 0;
+        };
+        static F5FaceFastStats s_face_fast_stats;
+
+        static void f5_face_fast_report() {
+            static const bool s_log = rs64env::on("ROGUESQ_LOG_FACE_FAST", false);
+            if (!s_log) {
+                return;
+            }
+            const F5FaceFastStats &st = s_face_fast_stats;
+            const uint64_t total = st.hit + st.miss;
+            if (total < 2000) {
+                return;
+            }
+            std::fprintf(stderr, "[facefast] hit=%llu miss=%llu (%.1f%%) old=%llu copy=%llu | cull=%llu lights=%llu prim=%llu shape=%llu sprite=%llu shield=%llu baked=%llu widen=%llu backdrop=%llu ext=%llu vr=%llu\n",
+                (unsigned long long)st.hit, (unsigned long long)st.miss, 100.0 * double(st.hit) / double(total),
+                (unsigned long long)st.old, (unsigned long long)st.copy,
+                (unsigned long long)st.oldCull, (unsigned long long)st.oldLights, (unsigned long long)st.oldPrim,
+                (unsigned long long)st.oldShape, (unsigned long long)st.oldSprite, (unsigned long long)st.oldShield,
+                (unsigned long long)st.oldBaked, (unsigned long long)st.oldWiden, (unsigned long long)st.oldBackdrop,
+                (unsigned long long)st.oldExt, (unsigned long long)st.oldVR);
+            std::fflush(stderr);
+            s_face_fast_stats = F5FaceFastStats{};
+        }
+
+        // Returns true when the face is fully handled (drawn or deliberately dropped).
+        static bool f5_try_emit_face_fast(State* state, const uint32_t* idx, int n, const uint32_t* st, uint32_t colorWord) {
+            auto &S = s_face_fast_stats;
+            if (s_cull_skip) { ++S.oldCull; ++S.old; return false; }
+            if (!f5_face_fast_lights_off()) { ++S.oldLights; ++S.old; return false; }
+            if (rs64_vr_active() != 0) { ++S.oldVR; ++S.old; return false; }
+            if (state->rdp->otherMode.cycleType() == G_CYC_COPY) { ++s_task_faces; ++S.copy; return true; }
+            if ((state->rdp->otherMode.L & 0x04u) != 0) { ++S.oldPrim; ++S.old; return false; }
+            if ((n != 3) && (n != 4)) { ++S.oldShape; ++S.old; return false; }
+            if (f5_lookup_sprite_face(s_face_cmd_dl) != 0) { ++S.oldSprite; ++S.old; return false; }
+            if (state->rsp->extendedVertexSegmentsActive()) { ++S.oldExt; ++S.old; return false; }
+            const interop::ColorCombiner &cc = state->rdp->colorCombinerStack[state->rdp->colorCombinerStackSize - 1];
+            if (rs64lights::shieldDraw(cc.L, cc.H, state->rdp->otherMode.L)) { ++S.oldShield; ++S.old; return false; }
+            {
+                const uint32_t mvOff = s_mv_last_w1 & 0x00FFFFFFu;
+                const bool inRing = f5_ring_buffer(mvOff) >= 0;
+                const auto &curGrp = state->rsp->extended.modelMatrixIdStack[state->rsp->extended.modelMatrixIdStackSize - 1];
+                if ((s_mv_candidate_id == 0) && !inRing && (s_mv_last_w1 != 0) && (curGrp.matrixId == G_EX_ID_AUTO)) {
+                    ++S.oldBaked; ++S.old; return false;
+                }
+            }
+            if ((n == 4) && (st == nullptr)) {
+                static const bool s_widen_overlay = rs64env::on("ROGUESQ_F5_OVERLAY_WIDEN", true);
+                if (s_widen_overlay) { ++S.oldWiden; ++S.old; return false; }
+            }
+            if (st != nullptr) {
+                const uint32_t texAddr = f5_unmoved_address(state->rdp->texture.address & 0x00FFFFFFu);
+                if (((texAddr & 0xFFFu) == 0xA10u) && (texAddr >= 0x620000u) && (texAddr < 0x720000u)) {
+                    const uint8_t rtile = state->rsp->textureState.tile & 7;
+                    const LoadTile &savedTile = state->rdp->tiles[rtile];
+                    if ((savedTile.siz == G_IM_SIZ_16b) && ((((savedTile.lrs - savedTile.uls) >> 2) + 1) == 64) && ((((savedTile.lrt - savedTile.ult) >> 2) + 1) == 32)) {
+                        ++S.oldBackdrop; ++S.old; return false;
+                    }
+                }
+            }
+            for (int k = 0; k < n; ++k) {
+                if (idx[k] >= F5_FACE_SLOT || idx[k] >= s_cache_count) {
+                    return true; // stale index: the old path drops it silently
+                }
+            }
+
+            const uint32_t cbuf = s_last_op02_colorbuf;
+            const bool haveColors = cbuf >= 0x80000000u && ((cbuf & 0x00FFFFFFu) + 0x100u) <= F5_CHUNK_RAM_END;
+            const uint32_t cofs[4] = { (colorWord >> 16) & 0xFF, (colorWord >> 8) & 0xFF, colorWord & 0xFF, colorWord >> 24 };
+            const uint32_t geometryMode = state->rsp->geometryModeStack[state->rsp->geometryModeStackSize - 1];
+            const bool usesTextureGen = (geometryMode & (G_LIGHTING | G_TEXTURE_GEN)) == (G_LIGHTING | G_TEXTURE_GEN);
+            const auto &rspVerts = state->rsp->vertices;
+
+            uint64_t h = 0x9E3779B97F4A7C15ull;
+            auto mix = [&h](uint64_t v) { h ^= v; h *= 0xBF58476D1CE4E5B9ull; };
+            for (int k = 0; k < n; ++k) {
+                const RSP::Vertex &v = rspVerts[idx[k]];
+                mix(uint64_t(uint16_t(v.x)) | (uint64_t(uint16_t(v.y)) << 16) | (uint64_t(uint16_t(v.z)) << 32) | (uint64_t(v.color.r) << 48));
+                mix(uint64_t(v.color.g) | (uint64_t(v.color.b) << 8) | (uint64_t(v.color.a) << 16) | (uint64_t(uint16_t(v.s)) << 32) | (uint64_t(uint16_t(v.t)) << 48));
+                if (haveColors) mix(rd_be_u32(state->RDRAM, cbuf + cofs[k]));
+                if (st != nullptr) mix(st[k]);
+            }
+            const uint64_t sh = uint64_t(uint32_t(n)) | (uint64_t(usesTextureGen ? 1u : 0u) << 8)
+                | (uint64_t(state->rsp->textureState.sc) << 16) | (uint64_t(state->rsp->textureState.tc) << 32)
+                | (uint64_t(uint32_t(s_tc_scale[0])) << 48);
+            mix(sh);
+            mix(uint64_t(uint32_t(s_tc_scale[1])) | (uint64_t((st != nullptr) ? 1u : 0u) << 32));
+            if (h == 0) h = 1;
+
+            const uint32_t set = uint32_t(h ^ (h >> 32)) & (kFaceCacheSets - 1);
+            F5FaceCacheEntry *ways = s_face_cache[set];
+            F5FaceCacheEntry *entry = nullptr;
+            for (uint32_t w = 0; w < kFaceCacheWays; ++w) {
+                if (ways[w].key == h) { entry = &ways[w]; break; }
+            }
+            if (entry != nullptr) {
+                entry->stamp = s_face_cache_seq++;
+                state->rsp->appendFaceModelSpace(&entry->pos[0][0], &entry->tc[0][0], &entry->col[0][0], uint32_t(n), F5_FACE_SLOT);
+                ++S.hit;
+            }
+            else {
+                RSP::Vertex tmp[4];
+                for (int k = 0; k < n; ++k) {
+                    tmp[k] = rspVerts[idx[k]];
+                    if (haveColors) {
+                        const uint32_t c = rd_be_u32(state->RDRAM, cbuf + cofs[k]);
+                        tmp[k].color.r = (uint8_t)(c >> 24); tmp[k].color.g = (uint8_t)(c >> 16);
+                        tmp[k].color.b = (uint8_t)(c >> 8);  tmp[k].color.a = (uint8_t)c;
+                    }
+                    if (st != nullptr) {
+                        const int16_t rs = (int16_t)(st[k] >> 16), rt = (int16_t)(st[k] & 0xFFFF);
+                        tmp[k].s = f5_tc_apply(rs, s_tc_scale[0]);
+                        tmp[k].t = f5_tc_apply(rt, s_tc_scale[1]);
+                    }
+                }
+                F5FaceCacheEntry *victim = nullptr;
+                uint32_t oldest = UINT32_MAX;
+                for (uint32_t w = 0; w < kFaceCacheWays; ++w) {
+                    if (ways[w].key == 0) { victim = &ways[w]; break; }
+                    if (ways[w].stamp < oldest) { oldest = ways[w].stamp; victim = &ways[w]; }
+                }
+                entry = victim;
+                entry->key = h;
+                entry->stamp = s_face_cache_seq++;
+                entry->n = uint16_t(n);
+                entry->pad = 0;
+                const float TextureSc = static_cast<float>(state->rsp->textureState.sc);
+                const float TextureTc = static_cast<float>(state->rsp->textureState.tc);
+                const int32_t TextureScI = (int32_t)(state->rsp->textureState.sc);
+                const int32_t TextureTcI = (int32_t)(state->rsp->textureState.tc);
+                const double Divisor = 65536.0f * 32.0f;
+                for (int k = 0; k < n; ++k) {
+                    entry->pos[k][0] = float(tmp[k].x);
+                    entry->pos[k][1] = float(tmp[k].y);
+                    entry->pos[k][2] = float(tmp[k].z);
+                    if (usesTextureGen) {
+                        entry->tc[k][0] = TextureSc;
+                        entry->tc[k][1] = TextureTc;
+                    }
+                    else {
+                        entry->tc[k][0] = (float)((double)((tmp[k].s) * TextureScI) / Divisor);
+                        entry->tc[k][1] = (float)((double)((tmp[k].t) * TextureTcI) / Divisor);
+                    }
+                    entry->col[k][0] = tmp[k].color.r;
+                    entry->col[k][1] = tmp[k].color.g;
+                    entry->col[k][2] = tmp[k].color.b;
+                    entry->col[k][3] = tmp[k].color.a;
+                }
+                state->rsp->appendFaceModelSpace(&entry->pos[0][0], &entry->tc[0][0], &entry->col[0][0], uint32_t(n), F5_FACE_SLOT);
+                ++S.miss;
+            }
+            if (n == 4) {
+                state->rsp->drawIndexedFaceNoClip(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2, F5_FACE_SLOT, F5_FACE_SLOT + 2, F5_FACE_SLOT + 3);
+            }
+            else {
+                state->rsp->drawIndexedFaceNoClip(F5_FACE_SLOT, F5_FACE_SLOT + 1, F5_FACE_SLOT + 2, -1, -1, -1);
+            }
+            ++s_task_faces;
+            f5_face_fast_report();
+            return true;
+        }
+
         // Emit one face from cache indices. Texcoords are per-face, so the referenced vertices are
         // re-emitted into temp slots with their UVs scaled by the current 03 82 texcoord scale.
         static void f5_emit_face(State* state, const uint32_t* idx, int n, const uint32_t* st, uint32_t colorWord) {
@@ -4565,6 +4762,9 @@ namespace RT64 {
             const bool dropShadow = ((cc.L & 0x00FFFFFFu) == 0x001217FFu) && (cc.H == 0xFFFFFE38u) && (state->rdp->texture.fmt == G_IM_FMT_I) && ((float)prim.x == 0.0f) &&
                 ((float)prim.y == 0.0f) && ((float)prim.z == 0.0f) && ((float)prim.w > 0.0f) && ((float)prim.w < 1.0f);
             if (rs64lights::config().shadows && dropShadow && !f5_is_ground_mark(f5_lookup_node_id(s_mv_last_w1))) {
+                return;
+            }
+            if (f5_face_fast_enabled() && f5_try_emit_face_fast(state, idx, n, st, colorWord)) {
                 return;
             }
 
