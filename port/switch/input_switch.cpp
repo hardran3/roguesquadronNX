@@ -5,16 +5,20 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
+#include <cstdio>
 #include <mutex>
 #include <string>
 
 #include <SDL.h>
+#include <switch.h>
 
 #include "librecomp/mods.hpp"
 #include "game/game_state.h"
 #include "game/upstream_compat.h"
 #include "input/input_bindings.h"
 #include "input/input_host.h"
+#include "input/touch_config.h"
+#include "input/touch_input.h"
 #include "input/touch_menu.h"
 #include "nx_pad.h"
 #include "nx_settings.h"
@@ -164,6 +168,151 @@ namespace {
     }
 }
 
+// GYRO STEERING: the six-axis sensor (handheld console, Pro Controller, or right Joy-Con of a pair) drives the flight stick.
+// The sensor frame is x screen-right, y screen-up, z out of the face; acceleration is gravity's direction in g, angular
+// velocity is turns a second (right-hand rule). The shared tilt and steering math expects the phone's frame (x up, -y right)
+// and "up" acceleration, so the axes are mapped here before they go to rs64::touch::gyro_steer.
+namespace {
+    struct SwitchGyro {
+        HidSixAxisSensorHandle handles[4] = {};
+        bool handle_ok[4] = {};
+        bool handles_ready = false;
+        bool inited = false;
+        bool enabled = false;
+        bool started = false;
+        const HidSixAxisSensorHandle* active = nullptr;
+        uint64_t last_sample = 0;
+        uint64_t last_ms = 0;
+        float roll = 0.0f;
+        bool roll_valid = false;
+        float roll_rate = 0.0f;
+        float pitch_rate = 0.0f;
+        bool no_sensor_logged = false;
+    };
+    SwitchGyro s_gyro;
+
+    void gyro_stop() {
+        if (!s_gyro.started) return;
+        for (int i = 0; i < 4; ++i) {
+            if (s_gyro.handle_ok[i]) hidStopSixAxisSensor(s_gyro.handles[i]);
+        }
+        s_gyro.started = false;
+        s_gyro.active = nullptr;
+        s_gyro.last_sample = 0;
+        s_gyro.roll_valid = false;
+        s_gyro.roll_rate = 0.0f;
+        s_gyro.pitch_rate = 0.0f;
+    }
+
+    void gyro_start() {
+        if (s_gyro.started) return;
+        if (!s_gyro.inited) {
+            s_gyro.inited = R_SUCCEEDED(hidInitialize());
+        }
+        if (!s_gyro.handles_ready) {
+            s_gyro.handle_ok[0] = R_SUCCEEDED(hidGetSixAxisSensorHandles(&s_gyro.handles[0], 1, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld));
+            s_gyro.handle_ok[1] = R_SUCCEEDED(hidGetSixAxisSensorHandles(&s_gyro.handles[1], 1, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey));
+            const bool dual = R_SUCCEEDED(hidGetSixAxisSensorHandles(&s_gyro.handles[2], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual));
+            s_gyro.handle_ok[2] = dual;
+            s_gyro.handle_ok[3] = dual;
+            s_gyro.handles_ready = true;
+        }
+        bool any = false;
+        for (int i = 0; i < 4; ++i) {
+            if (!s_gyro.handle_ok[i]) continue;
+            if (R_SUCCEEDED(hidStartSixAxisSensor(s_gyro.handles[i]))) any = true;
+        }
+        s_gyro.started = any;
+        s_gyro.active = nullptr;
+        s_gyro.last_sample = 0;
+        s_gyro.no_sensor_logged = false;
+        fprintf(stderr, "[gyro] sensor on (handheld=%d pro=%d joycon=%d)\n", s_gyro.handle_ok[0], s_gyro.handle_ok[1], s_gyro.handle_ok[2]);
+    }
+
+    const HidSixAxisSensorHandle* gyro_current_handle() {
+        if (hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld) return &s_gyro.handles[0];
+        const u32 style = hidGetNpadStyleSet(HidNpadIdType_No1);
+        if (style & HidNpadStyleTag_NpadFullKey) return &s_gyro.handles[1];
+        if (style & HidNpadStyleTag_NpadJoyDual) return &s_gyro.handles[3];
+        return nullptr;
+    }
+
+    // Runs on the game thread. Opens and reads the sensor only while the GYRO STEERING toggle is on.
+    void gyro_sync() {
+        const bool want = rs64::touch::gyro_enabled();
+        if (!want) {
+            if (s_gyro.enabled) {
+                gyro_stop();
+                s_gyro.enabled = false;
+                fprintf(stderr, "[gyro] sensor off\n");
+            }
+            return;
+        }
+        if (!s_gyro.enabled) {
+            s_gyro.enabled = true;
+            gyro_start();
+        }
+        if (!s_gyro.started) return;
+        const HidSixAxisSensorHandle* handle = gyro_current_handle();
+        if (handle == nullptr) {
+            s_gyro.active = nullptr;
+            s_gyro.roll_valid = false;
+            s_gyro.roll_rate = 0.0f;
+            s_gyro.pitch_rate = 0.0f;
+            if (!s_gyro.no_sensor_logged) {
+                s_gyro.no_sensor_logged = true;
+                fprintf(stderr, "[gyro] no controller sensor\n");
+            }
+            return;
+        }
+        if (handle != s_gyro.active) {
+            s_gyro.active = handle;
+            s_gyro.last_sample = 0;
+            s_gyro.roll = 0.0f;
+            s_gyro.roll_valid = false;
+        }
+        HidSixAxisSensorState states[16];
+        const size_t n = hidGetSixAxisSensorStates(*handle, states, 16);
+        if (n == 0) return;
+        const HidSixAxisSensorState* latest = &states[0];
+        for (size_t i = 1; i < n; ++i) {
+            if (states[i].sampling_number > latest->sampling_number) latest = &states[i];
+        }
+        if (latest->sampling_number == s_gyro.last_sample) return;
+        const uint64_t now_ms = SDL_GetTicks64();
+        float dt = s_gyro.last_sample == 0 ? 0.016f : (float)(now_ms - s_gyro.last_ms) / 1000.0f;
+        dt = std::clamp(dt, 0.001f, 0.1f);
+        s_gyro.last_sample = latest->sampling_number;
+        s_gyro.last_ms = now_ms;
+        float roll = 0.0f;
+        const bool valid = rs64::touch::tilt_angles(-latest->acceleration.y, latest->acceleration.x, -latest->acceleration.z, false, &roll);
+        if (s_gyro.roll_valid) {
+            const float alpha = 1.0f - std::exp(-dt / 0.035f);
+            s_gyro.roll += (roll - s_gyro.roll) * alpha;
+        } else {
+            s_gyro.roll = roll;
+        }
+        s_gyro.roll_valid = valid;
+        constexpr float kTurnsToRad = 6.2831853f;
+        const float wx = latest->angular_velocity.x * kTurnsToRad;
+        const float wz = latest->angular_velocity.z * kTurnsToRad;
+        s_gyro.roll_rate = -wz;
+        s_gyro.pitch_rate = -wx;
+    }
+
+    // Flight gyro steering; keeps the pad stick when it deflects more.
+    void gyro_steer_stick(float* x, float* y) {
+        if (!s_gyro.enabled || s_gyro.active == nullptr) return;
+        if (!s_gyro.roll_valid && s_gyro.roll_rate == 0.0f && s_gyro.pitch_rate == 0.0f) return;
+        float gx = 0.0f, gy = 0.0f;
+        rs64::touch::gyro_steer(s_gyro.roll, s_gyro.roll_valid, s_gyro.roll_rate, s_gyro.pitch_rate, rs64::touch::shared_config(), &gx, &gy);
+        if ((gx * gx + gy * gy) > (*x * *x + *y * *y)) {
+            *x = gx;
+            *y = gy;
+        }
+    }
+}
+
 #ifdef CVNX_REMOTE
 bool cvnx_remote_apply(NxPad* pad);
 #endif
@@ -231,6 +380,8 @@ bool cvnx_get_input(int controller_num, uint16_t* buttons, float* x, float* y) {
     const bool connected = read_game_pad(&pad);
     SDL_GameController* controller = current_controller.load();
 
+    gyro_sync();
+
     if (cvnx_menu_owns_pad()) {
         *buttons = 0;
         *x = 0.0f;
@@ -246,6 +397,7 @@ bool cvnx_get_input(int controller_num, uint16_t* buttons, float* x, float* y) {
         const uint32_t filtered = start_filter.apply(raw_buttons, SDL_GetTicks64());
         uint16_t btn = 0;
         float px = 0.0f, py = 0.0f;
+        bool inv_x = false, inv_y = false;
         {
             std::lock_guard<std::mutex> lk(rs64::app::g_bindings_mtx);
             rs64::input::RawState st;
@@ -253,9 +405,12 @@ bool cvnx_get_input(int controller_num, uint16_t* buttons, float* x, float* y) {
             const std::string& device = rs64::app::g_bindings.input_device;
             if (!device.empty()) rs64::input::lock_device(st, device, controller);
             rs64::input::resolve(rs64::app::g_bindings, st, &btn, &px, &py);
-            if (rs64::app::g_bindings.flight_invert_x) px = -px;
-            if (rs64::app::g_bindings.flight_invert_y) py = -py;
+            inv_x = rs64::app::g_bindings.flight_invert_x;
+            inv_y = rs64::app::g_bindings.flight_invert_y;
         }
+        if (!in_menu && menu_ctx == rs64::touch::Context::Flight) gyro_steer_stick(&px, &py);
+        if (inv_x) px = -px;
+        if (inv_y) py = -py;
         // Menus keep Pad A = confirm, Pad B = back like the PC Gamepad layout.
         if (in_menu) {
             rs64::input::RawState mst;
@@ -281,6 +436,7 @@ bool cvnx_get_input(int controller_num, uint16_t* buttons, float* x, float* y) {
     *buttons = btn;
     *x = pad.lx;
     *y = pad.ly;
+    if (!in_menu && menu_ctx == rs64::touch::Context::Flight) gyro_steer_stick(x, y);
     return connected;
 }
 

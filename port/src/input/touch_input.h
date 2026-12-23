@@ -178,6 +178,10 @@ namespace rs64::touch {
     // Mouse-like gyro axis: stick follows the turn rate (rad/s) past the noise floor, starting at pitch_min, and centers when motion stops.
     float gyro_stick(float rate, const Config& c);
 
+    // Gyro steering stick: tilt roll (rad, + = clockwise = right) sets X, roll motion (rad/s) adds a quick nudge, pitch motion (rad/s) drives Y mouse-like.
+    // The phone tilt, the PC pad gyro and the Switch six-axis sensor all feed this.
+    void gyro_steer(float roll, bool roll_valid, float roll_rate, float pitch_rate, const Config& c, float* x, float* y);
+
     // Merges touch into a physical result: buttons OR, stick = larger magnitude.
     void merge(const Pad& touch, uint16_t* buttons, float* x, float* y);
 

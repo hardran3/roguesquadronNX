@@ -479,6 +479,25 @@ namespace rs64::touch {
         return (rate < 0.0f) ? -out : out;
     }
 
+    void gyro_steer(float roll, bool roll_valid, float roll_rate, float pitch_rate, const Config& c, float* x, float* y) {
+
+        float gx = 0.0f;
+
+        if (roll_valid) {
+            const float deg = std::fabs(roll) * 180.0f / 3.14159265f;
+            const float span = std::max(c.steer_full_deg - c.steer_dead_deg, 1.0f);
+            const float t = std::pow(std::clamp((deg - c.steer_dead_deg) / span, 0.0f, 1.0f), std::max(c.steer_curve, 0.1f));
+            gx = (roll < 0.0f) ? -t : t;
+        }
+
+        if (std::fabs(roll_rate) >= kRateFloor) {
+            gx += roll_rate * c.rate_assist;
+        }
+
+        *x = std::clamp(gx, -1.0f, 1.0f);
+        *y = gyro_stick(pitch_rate, c);
+    }
+
     void Engine::set_menu_tap(MenuTapFn fn) {
         menu_tap_ = std::move(fn);
     }
@@ -580,24 +599,8 @@ namespace rs64::touch {
         if (ctx == Context::Flight && cfg_.gyro)
         {
             // Steering: held roll sets the stick (dead zone, curve), and roll motion adds an immediate nudge.
-            float gx = 0.0f;
-
-            if (roll_valid_)
-            {
-                const float deg = std::fabs(roll_) * 180.0f / 3.14159265f;
-                const float span = std::max(cfg_.steer_full_deg - cfg_.steer_dead_deg, 1.0f);
-                const float t = std::pow(std::clamp((deg - cfg_.steer_dead_deg) / span, 0.0f, 1.0f), std::max(cfg_.steer_curve, 0.1f));
-                gx = (roll_ < 0.0f) ? -t : t;
-            }
-
-            if (std::fabs(roll_rate_) >= kRateFloor) {
-                gx += roll_rate_ * cfg_.rate_assist;
-            }
-
-            // Up/down is mouse-like so a held angle never overshoots.
-            const float gy = gyro_stick(pitch_rate_, cfg_);
-
-            gx = std::clamp(gx, -1.0f, 1.0f);
+            float gx = 0.0f, gy = 0.0f;
+            gyro_steer(roll_, roll_valid_, roll_rate_, pitch_rate_, cfg_, &gx, &gy);
 
             if ((gx * gx + gy * gy) > (p.x * p.x + p.y * p.y)) {
                 p.x = gx;
