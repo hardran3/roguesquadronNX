@@ -2,6 +2,7 @@
 # needed to build from source. Local notes, plans, logs and build output stay untracked.
 /*
 !/.gitignore
+!/LICENSE
 !/README.md
 !/port/
 !/repo/

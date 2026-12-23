@@ -19,9 +19,11 @@ This repository holds the full source needed to build the Switch port:
 The Switch changes to upstream trees are also recorded as patches in
 `port/switch/patches/`. The sources in this repository already include those patches.
 
-The Nintendo Switch port and its `port/switch/` code are under the GNU GPL v3
-(`port/switch/LICENSE`). Each bundled project keeps its own license file. No game ROM,
-Nintendo code or LSFG `Lossless.dll` is included.
+The code in this repository is under the GNU GPL v3 (`LICENSE`). This includes the
+upstream game code (`port/`, `repo/`) and the Switch layer (`port/switch/`). Bundled
+projects and libraries keep their own licenses. See `port/licenses/`, `repo/licenses/`,
+`port/switch/thirdparty/lsfg-deko3d/LICENSE.md` and the license files in each project
+folder. No game ROM, Nintendo code or LSFG `Lossless.dll` is included.
 
 ## Requirements
 
@@ -187,10 +189,41 @@ known issues.
   `patches.bin` and `state_table.inl` are generated from your own ROM as shown above.
 - Development helpers for FTP test runs, log analysis and PGO are kept out of the
   repository.
-- Credits: Rogue Squadron 64 Recompiled (MikeSemicolonD and contributors), the
-  rogue_squadron64 decomp, N64Recomp and N64ModernRuntime (Wiseguy and contributors),
-  RT64 and plume (Dario and contributors), the DK64Recomp-NX Switch layer
-  (Trinalord777), SPIRV-Cross (Khronos Group), devkitPro, libnx and SDL.
+
+## Credits
+
+- [Rogue Squadron 64 Recompiled](https://github.com/MikeSemicolonD/RogueSquadron64Recomp)
+  (MikeSemicolonD and contributors): the PC port that this port builds on.
+- rogue_squadron64 decomp (Tmcg2 and contributors): function symbols and notes.
+- [N64Recomp](https://github.com/N64Recomp/N64Recomp) and
+  [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime) (Wiseguy and
+  contributors): the recompiler and runtime.
+- RT64 (DarioSamo and contributors) and [plume](https://github.com/renderbag/plume)
+  (renderbag and contributors): the renderer and its graphics back ends.
+- [DK64Recomp-NX](https://github.com/Trinalord777/DK64Recomp-NX) (Trinalord777): the base
+  of the Switch layer.
+- [renut](https://github.com/masterspike52/reNut) (masterspike52 and contributors) and the
+  [renut Switch ports](https://github.com/ChanseyIsTheBest/renut_nx_ultimate_base)
+  (ChanseyIsTheBest and contributors): adapted FSR1, MAKO, SMAA and FXAA shader code and
+  settings, the SaltyNX FPS block, the PGO method and many deko3d fixes.
+- LegacyOfDockness (PalindromicBreadLoaf): the Castlevania Switch layer shared with this
+  port.
+- lsfg-deko3d (PalindromicBreadLoaf; parts from the Dolphin Emulator Project and PPSSPP
+  Project): LSFG frame generation on deko3d. Vista (aks796) and blacklight_reswitch
+  (lemasterxar5): LSFG preparation references. Lossless Scaling (THS): the user must own
+  it; its DLL and shader cache are not included.
+- [MAKO](https://github.com/eugeniosegala/MAKO) (Eugenio Segala, GPL-3.0-or-later): the
+  sharp upscaler. SMAA (Jorge Jimenez, Jose I. Echevarria, Belen Masia, Fernando Navarro
+  and Diego Gutierrez, MIT): subpixel anti-aliasing. AMD FidelityFX FSR1 (AMD, MIT): FSR1
+  shader code. FXAA (Timothy Lottes, NVIDIA): the FXAA method.
+- [SPIRV-Cross](https://github.com/KhronosGroup/SPIRV-Cross) (Khronos Group).
+- deko3d and uam (fincs and devkitPro), [libnx](https://github.com/switchbrew/libnx)
+  (switchbrew), [SDL](https://github.com/libsdl-org/SDL) (Sam Lantinga and contributors),
+  devkitPro.
+- SaltyNX, Status Monitor Overlay and ReverseNX-RT (masagrator), and nfsmw-nx (StevensND):
+  the overlay shared block format.
+- Other bundled libraries keep their own credits and licenses in `port/licenses/`,
+  `repo/licenses/` and the license files in each project folder.
 
 This project is not associated with, sponsored or endorsed by Nintendo, Disney,
 Lucasfilm Games or Factor 5. It contains no ROM data and requires a legally obtained

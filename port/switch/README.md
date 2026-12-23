@@ -105,12 +105,17 @@ python3 port/switch/tools/upload.py --nro port/switch/build-release/rs64recomp.n
 
 ## Credits and license
 
-Rogue Squadron 64 Recompiled (MikeSemicolonD and contributors), the rogue_squadron64 decomp, N64Recomp and
-N64ModernRuntime (Wiseguy and contributors), RT64 and plume (Dario and contributors), the DK64Recomp-NX Switch
-layer (Trinalord777), devkitPro, libnx and SDL.
+Rogue Squadron 64 Recompiled (MikeSemicolonD and contributors), the rogue_squadron64 decomp (Tmcg2 and
+contributors), N64Recomp and N64ModernRuntime (Wiseguy and contributors), RT64 (DarioSamo and contributors),
+plume (renderbag and contributors), the DK64Recomp-NX Switch layer (Trinalord777), renut (masterspike52) and the
+renut Switch ports (ChanseyIsTheBest and contributors), LegacyOfDockness (PalindromicBreadLoaf), lsfg-deko3d
+(PalindromicBreadLoaf; Dolphin Emulator Project and PPSSPP Project), Vista (aks796), blacklight_reswitch
+(lemasterxar5), MAKO (Eugenio Segala), SMAA (Jorge Jimenez and others), AMD FSR1 (AMD), FXAA (Timothy Lottes),
+SPIRV-Cross (Khronos Group), deko3d and uam (fincs and devkitPro), libnx (switchbrew), SDL (Sam Lantinga and
+contributors), devkitPro. The full list is in the repository root README.
 
-The files in this folder are under the GNU GPL v3 like DK64Recomp-NX, which they are adapted from (`switch/LICENSE`).
-The upstream PC project does not state a license.
+The files in this folder are under the GNU GPL v3 like DK64Recomp-NX, which they are adapted from (`LICENSE`).
+The upstream PC project is also under the GNU GPL v3.
 
 This project is in no way associated with, sponsored or endorsed by Nintendo, Disney, Lucasfilm Games or Factor 5. It
 contains no ROM data and requires a legally obtained copy of the game.
