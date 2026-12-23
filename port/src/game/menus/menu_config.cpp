@@ -800,6 +800,14 @@ void input_set(const std::function<void(rs64::input::Bindings&)>& set)
     rs64::input::save_bindings(rs64::app::g_bindings, rs64::input::default_config_path());
 }
 
+// A rumble option toggle: saved to roguesq_input.json like the other input settings, read by the rumble thread each tick.
+ToggleImpl rumble_toggle(bool rs64::input::RumbleConfig::*field)
+{
+
+    return { [field] { return input_get([field](const rs64::input::Bindings& b) { return (b.rumble.*field ? 1 : 0); }) != 0; },
+             [field] { input_set([field](rs64::input::Bindings& b) { b.rumble.*field = !(b.rumble.*field); }); } };
+}
+
 std::unordered_map<std::string, ToggleImpl>& toggles() {
 
     static std::unordered_map<std::string, ToggleImpl> r = {
@@ -856,6 +864,16 @@ std::unordered_map<std::string, ToggleImpl>& toggles() {
 
                           if (input_get([](const rs64::input::Bindings& b) { return b.rumble.enabled ? 1 : 0; })) rs64::app::g_report_rumble_pak.store(true);
                       } } },
+        // Enhanced rumble options (also used by the Switch RUMBLE SETTINGS folder).
+        { "rumble_damage_scaling", rumble_toggle(&rs64::input::RumbleConfig::scale_hits_by_damage) },
+        { "rumble_death_spiral_pulse", rumble_toggle(&rs64::input::RumbleConfig::sustain_death_spiral) },
+        { "rumble_hit", rumble_toggle(&rs64::input::RumbleConfig::hit) },
+        { "rumble_collision", rumble_toggle(&rs64::input::RumbleConfig::collision) },
+        { "rumble_object_collision", rumble_toggle(&rs64::input::RumbleConfig::object_collision) },
+        { "rumble_terrain_scrape", rumble_toggle(&rs64::input::RumbleConfig::terrain_scrape) },
+        { "rumble_weapons", rumble_toggle(&rs64::input::RumbleConfig::weapons) },
+        { "rumble_death_spiral", rumble_toggle(&rs64::input::RumbleConfig::death_spiral) },
+        { "rumble_crash", rumble_toggle(&rs64::input::RumbleConfig::crash) },
     };
 
     return r;
@@ -895,6 +913,9 @@ std::unordered_map<std::string, SliderImpl>& sliders() {
                                 for (auto& d : b.joy_devices) d.deadzone = (float)v / 100.0f;
                             });
                         } } },
+        // Rumble strength in percent (0..200); 100 = PC default, 200 = PC maximum.
+        { "rumble_strength", { [] { return input_get([](const rs64::input::Bindings& b) { return (int)std::lround(b.rumble.strength * 100.0f); }); },
+                               [](int v) { input_set([v](rs64::input::Bindings& b) { b.rumble.strength = (float)v / 100.0f; }); } } },
     };
 
     return r;
@@ -2189,6 +2210,7 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
     if (c == "upscale_mako") return rs64::video::display_value(rs64::video::Display::UpscaleFilter) == 5;
     if (c == "lsfg_on") return rs64::video::lsfg_mode() != 0 && rs64::video::frame_limit() == 30;
 #endif
+    if (c == "rumble_on") return input_get([](const rs64::input::Bindings& b) { return b.rumble.enabled ? 1 : 0; }) != 0;
     if (c == "legacy_terrain") return rs64::video::legacy_terrain();
     if (c == "widescreen") return rs64::video::display_value(rs64::video::Display::Widescreen) == 1;
     if (c == "restart_required") return rs64::video::restart_required();
@@ -2215,6 +2237,7 @@ std::string condition_setting_key(const std::string& c)
     if (s == "upscale_fsr_full" || s == "upscale_mako") return "upscale_filter";
     if (s == "lsfg_on") return "lsfg_mode";
 #endif
+    if (s == "rumble_on") return "rumble";
 
     return s;
 }

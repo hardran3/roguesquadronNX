@@ -15,6 +15,9 @@
 #include "lockstep/lockstep_core.h"
 
 extern "C" int rs64_ls_replaying(void);
+#ifdef __SWITCH__
+extern "C" void rs64_switch_rumble(float lo, float hi, bool on);
+#endif
 
 #if defined(RS64_OPENXR)
 #include "video/vr_openxr.h"
@@ -554,6 +557,10 @@ void rumble_thread_main() {
         if (haptic_due) rs64::vr::rumble(out.lo, out.hi);
 #endif
 
+#ifdef __SWITCH__
+        // The Switch pad motor is driven directly through libnx HID in input_switch.cpp.
+        rs64_switch_rumble(out.lo, out.hi, any);
+#else
         std::lock_guard<std::mutex> lk(g_bindings_mtx);
 
         if (controller) SDL_GameControllerRumble(controller, lo, hi, ms);
@@ -571,6 +578,7 @@ void rumble_thread_main() {
             if (any) SDL_HapticRumblePlay(oj.haptic, mag, 150);
             else SDL_HapticRumbleStop(oj.haptic);
         }
+#endif
 
         if (haptic_due) {
             haptic_last = any ? mag : 0.0f;

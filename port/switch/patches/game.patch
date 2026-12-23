@@ -1,5 +1,5 @@
 diff --git a/src/game/menus/menu_config.cpp b/src/game/menus/menu_config.cpp
-index c313da1..ad5d3b0 100644
+index c313da1..2b6e8ce 100644
 --- a/src/game/menus/menu_config.cpp
 +++ b/src/game/menus/menu_config.cpp
 @@ -1,5 +1,6 @@
@@ -65,7 +65,39 @@ index c313da1..ad5d3b0 100644
  
      std::string url = "file://";
      const std::string dir = recomp::mods::get_mods_directory().generic_string();
-@@ -847,6 +874,12 @@ std::unordered_map<std::string, SliderImpl>& sliders() {
+@@ -773,6 +800,14 @@ void input_set(const std::function<void(rs64::input::Bindings&)>& set)
+     rs64::input::save_bindings(rs64::app::g_bindings, rs64::input::default_config_path());
+ }
+ 
++// A rumble option toggle: saved to roguesq_input.json like the other input settings, read by the rumble thread each tick.
++ToggleImpl rumble_toggle(bool rs64::input::RumbleConfig::*field)
++{
++
++    return { [field] { return input_get([field](const rs64::input::Bindings& b) { return (b.rumble.*field ? 1 : 0); }) != 0; },
++             [field] { input_set([field](rs64::input::Bindings& b) { b.rumble.*field = !(b.rumble.*field); }); } };
++}
++
+ std::unordered_map<std::string, ToggleImpl>& toggles() {
+ 
+     static std::unordered_map<std::string, ToggleImpl> r = {
+@@ -829,6 +864,16 @@ std::unordered_map<std::string, ToggleImpl>& toggles() {
+ 
+                           if (input_get([](const rs64::input::Bindings& b) { return b.rumble.enabled ? 1 : 0; })) rs64::app::g_report_rumble_pak.store(true);
+                       } } },
++        // Enhanced rumble options (also used by the Switch RUMBLE SETTINGS folder).
++        { "rumble_damage_scaling", rumble_toggle(&rs64::input::RumbleConfig::scale_hits_by_damage) },
++        { "rumble_death_spiral_pulse", rumble_toggle(&rs64::input::RumbleConfig::sustain_death_spiral) },
++        { "rumble_hit", rumble_toggle(&rs64::input::RumbleConfig::hit) },
++        { "rumble_collision", rumble_toggle(&rs64::input::RumbleConfig::collision) },
++        { "rumble_object_collision", rumble_toggle(&rs64::input::RumbleConfig::object_collision) },
++        { "rumble_terrain_scrape", rumble_toggle(&rs64::input::RumbleConfig::terrain_scrape) },
++        { "rumble_weapons", rumble_toggle(&rs64::input::RumbleConfig::weapons) },
++        { "rumble_death_spiral", rumble_toggle(&rs64::input::RumbleConfig::death_spiral) },
++        { "rumble_crash", rumble_toggle(&rs64::input::RumbleConfig::crash) },
+     };
+ 
+     return r;
+@@ -847,6 +892,12 @@ std::unordered_map<std::string, SliderImpl>& sliders() {
          { "hdr_boost", { [] { return (int)std::lround(rs64::video::hdr_boost()); },
                           [](int v) { rs64::video::set_hdr_boost((float)v); } } },
  
@@ -78,7 +110,17 @@ index c313da1..ad5d3b0 100644
          // Mouse sensitivity in thousandths, smoothing and dead zone in percent; the dead zone is the gamepad's and every joystick's.
          { "mouse_sensitivity", { [] { return input_get([](const rs64::input::Bindings& b) { return (int)std::lround(b.mouse_sensitivity * 1000.0f); }); },
                                   [](int v) { input_set([v](rs64::input::Bindings& b) { b.mouse_sensitivity = (float)v / 1000.0f; }); } } },
-@@ -1017,6 +1050,26 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
+@@ -862,6 +913,9 @@ std::unordered_map<std::string, SliderImpl>& sliders() {
+                                 for (auto& d : b.joy_devices) d.deadzone = (float)v / 100.0f;
+                             });
+                         } } },
++        // Rumble strength in percent (0..200); 100 = PC default, 200 = PC maximum.
++        { "rumble_strength", { [] { return input_get([](const rs64::input::Bindings& b) { return (int)std::lround(b.rumble.strength * 100.0f); }); },
++                               [](int v) { input_set([v](rs64::input::Bindings& b) { b.rumble.strength = (float)v / 100.0f; }); } } },
+     };
+ 
+     return r;
+@@ -1017,6 +1071,26 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
                                      [] { rs64::video::set_terrain_tessellation(kTessellationSteps[(tessellation_step() + 1) % kTessellationStepCount]); },
                                      [](int i) { return tessellation_step_text(i); } } },
          { "resolution", display_cycle(rs64::video::Display::Resolution) },
@@ -105,7 +147,7 @@ index c313da1..ad5d3b0 100644
          { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
          { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
          { "texture_filter", display_cycle(rs64::video::Display::TextureFilter) },
-@@ -1569,6 +1622,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
+@@ -1569,6 +1643,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
  
      rdram[(off + (uint32_t)n) ^ 3] = 0;
      uint32_t vaddr = off + 0x80000000u;
@@ -113,7 +155,7 @@ index c313da1..ad5d3b0 100644
      cache.emplace(s, vaddr);
  
      return vaddr;
-@@ -1681,6 +1735,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
+@@ -1681,6 +1756,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
      for (size_t i = 0; i < n; ++i) rdram[(off + (uint32_t)i) ^ 3] = (uint8_t)s[i];
  
      rdram[(off + (uint32_t)n) ^ 3] = 0;
@@ -121,7 +163,7 @@ index c313da1..ad5d3b0 100644
  }
  
  // Custom mod pages get their own menu ids from 13 (setupMenuData skips its per-menu builders for them; the build hook supplies the entry count).
-@@ -2088,12 +2143,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+@@ -2088,12 +2164,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
          return false;
      }
  
@@ -141,7 +183,7 @@ index c313da1..ad5d3b0 100644
  #ifdef _WIN32
      if (c == "windows") return true;
  #else
-@@ -2121,6 +2182,13 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+@@ -2121,6 +2203,14 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
      if (c == "ray_query") return rs64::video::ray_query_supported();
      if (c == "expansion_pak") return rd_b(rdram, 0x130B63) != 0;
      if (c == "frame_interpolation") return rs64::video::frame_interpolation_on();
@@ -152,10 +194,11 @@ index c313da1..ad5d3b0 100644
 +    if (c == "upscale_mako") return rs64::video::display_value(rs64::video::Display::UpscaleFilter) == 5;
 +    if (c == "lsfg_on") return rs64::video::lsfg_mode() != 0 && rs64::video::frame_limit() == 30;
 +#endif
++    if (c == "rumble_on") return input_get([](const rs64::input::Bindings& b) { return b.rumble.enabled ? 1 : 0; }) != 0;
      if (c == "legacy_terrain") return rs64::video::legacy_terrain();
      if (c == "widescreen") return rs64::video::display_value(rs64::video::Display::Widescreen) == 1;
      if (c == "restart_required") return rs64::video::restart_required();
-@@ -2137,13 +2205,27 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+@@ -2137,13 +2227,28 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
      return rs64::host::condition(c.c_str()) > 0;
  }
  
@@ -169,6 +212,7 @@ index c313da1..ad5d3b0 100644
 +    if (s == "upscale_fsr_full" || s == "upscale_mako") return "upscale_filter";
 +    if (s == "lsfg_on") return "lsfg_mode";
 +#endif
++    if (s == "rumble_on") return "rumble";
 +
 +    return s;
 +}
@@ -184,7 +228,7 @@ index c313da1..ad5d3b0 100644
  
      return false;
  }
-@@ -3543,7 +3625,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
+@@ -3543,7 +3648,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
      ctx->r22 = 1;
      s_page_parent_of[page_id(s_pilot_page)] = MENU_MAIN;
  
@@ -194,7 +238,7 @@ index c313da1..ad5d3b0 100644
  }
  
  // A page with a shared row: the cursor moves by line (wrapping) and left/right within a line; the native list order would step through a row's entries one by one.
-@@ -3728,7 +3812,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
+@@ -3728,7 +3835,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
      wr_b(rdram, sp + 0x9F, 1);
      wr_w(rdram, sp + 0x118, rd_w(rdram, 0x000A6760u));
  
@@ -554,6 +598,39 @@ index be6de2c..654d115 100644
  
      // CONTROLS' INPUT DEVICE choices: AUTO, keyboard and mouse, each connected pad, the flight sticks if any, and the saved one if it is unplugged.
      struct DeviceChoice { std::string id; std::string name; };
+diff --git a/src/input/rumble.cpp b/src/input/rumble.cpp
+index 5371f08..cde5cab 100644
+--- a/src/input/rumble.cpp
++++ b/src/input/rumble.cpp
+@@ -15,6 +15,9 @@
+ #include "lockstep/lockstep_core.h"
+ 
+ extern "C" int rs64_ls_replaying(void);
++#ifdef __SWITCH__
++extern "C" void rs64_switch_rumble(float lo, float hi, bool on);
++#endif
+ 
+ #if defined(RS64_OPENXR)
+ #include "video/vr_openxr.h"
+@@ -554,6 +557,10 @@ void rumble_thread_main() {
+         if (haptic_due) rs64::vr::rumble(out.lo, out.hi);
+ #endif
+ 
++#ifdef __SWITCH__
++        // The Switch pad motor is driven directly through libnx HID in input_switch.cpp.
++        rs64_switch_rumble(out.lo, out.hi, any);
++#else
+         std::lock_guard<std::mutex> lk(g_bindings_mtx);
+ 
+         if (controller) SDL_GameControllerRumble(controller, lo, hi, ms);
+@@ -571,6 +578,7 @@ void rumble_thread_main() {
+             if (any) SDL_HapticRumblePlay(oj.haptic, mag, 150);
+             else SDL_HapticRumbleStop(oj.haptic);
+         }
++#endif
+ 
+         if (haptic_due) {
+             haptic_last = any ? mag : 0.0f;
 diff --git a/src/util/settings_file.h b/src/util/settings_file.h
 index 032d007..f163b72 100644
 --- a/src/util/settings_file.h

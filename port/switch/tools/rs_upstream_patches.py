@@ -44,6 +44,7 @@ GAME_PATHS = [
     "src/input/input_bindings.cpp",
     "src/input/input_host.cpp",
     "src/input/input_host.h",
+    "src/input/rumble.cpp",
     "src/util/settings_file.h",
     "src/video/render_diag.cpp",
     "src/video/rt64_render_context.cpp",

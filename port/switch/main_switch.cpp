@@ -62,6 +62,7 @@ extern "C" u32 __nx_nv_transfermem_size;
 u32 __nx_nv_transfermem_size = 32 * 1024 * 1024;
 
 void cvnx_input_handle_event(const SDL_Event& event);
+extern "C" void rs64_switch_rumble(float lo, float hi, bool on);
 void cvnx_perf_start();
 void cvnx_perf_update();
 void cvnx_perf_stop();
@@ -604,7 +605,6 @@ int main(int argc, char** argv) {
         .events_callbacks = {
             .vi_callback = [] {
                 vi_callback();
-                recompinput::update_rumble();
             },
             .gfx_init_callback = [] {
                 if (recomp::is_rom_valid(GAME_ID)) {
@@ -623,8 +623,7 @@ int main(int argc, char** argv) {
     });
     step("recomp::start returned");
     // Stop the pad motor before the process goes away.
-    recompinput::set_rumble(0, false);
-    recompinput::update_rumble();
+    rs64_switch_rumble(0.0f, 0.0f, false);
     stop_heartbeat();
 #ifdef CVNX_REMOTE
     cvnx_remote_stop();

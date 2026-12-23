@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <mutex>
 #include <string>
+#include <thread>
 
 #include <SDL.h>
 #include <switch.h>
@@ -17,6 +18,7 @@
 #include "game/upstream_compat.h"
 #include "input/input_bindings.h"
 #include "input/input_host.h"
+#include "input/rumble.h"
 #include "input/touch_config.h"
 #include "input/touch_input.h"
 #include "input/touch_menu.h"
@@ -51,7 +53,6 @@ namespace {
     constexpr const char* kControlsMod = "controls-menu";
 
     std::atomic<SDL_GameController*> current_controller{nullptr};
-    std::atomic_bool rumble_on{false};
     std::atomic_bool right_analog_suppressed{false};
     NxStartFilter start_filter;  // game thread only
 
@@ -310,8 +311,8 @@ namespace {
     }
 }
 
-// RUMBLE: drive the pad motor through libnx HID directly (handheld Joy-Con, Pro Controller or Joy-Con pair).
-// SDL2's Switch rumble was not felt on hardware, so the pad is vibrated here on the VI callback.
+// RUMBLE: the shared rumble thread works out the low (heavy) and high (light) strengths; drive the pad motor
+// through libnx HID directly (handheld Joy-Con, Pro Controller or Joy-Con pair). SDL2's Switch rumble was not felt.
 namespace {
     struct SwitchRumble {
         // 0 = handheld, 1 = Pro Controller, 2 = Joy-Con pair.
@@ -320,8 +321,11 @@ namespace {
         bool ok[3] = {false, false, false};
         bool ready = false;
         int active_device = -1;
-        bool active = false;
+        bool sent_on = false;
         bool logged = false;
+        float last_lo = -1.0f;
+        float last_hi = -1.0f;
+        std::mutex mtx;
     };
     SwitchRumble s_rumble;
 
@@ -349,43 +353,57 @@ namespace {
         return -1;
     }
 
-    void rumble_send(int device, bool on) {
+    void rumble_send(int device, float lo, float hi, bool on) {
         HidVibrationValue value{};
         value.freq_low = 160.0f;
         value.freq_high = 320.0f;
         if (on) {
-            value.amp_low = 0.65f;
-            value.amp_high = 0.65f;
+            value.amp_low = std::clamp(lo, 0.0f, 1.0f);
+            value.amp_high = std::clamp(hi, 0.0f, 1.0f);
         }
         HidVibrationValue values[2] = {value, value};
         hidSendVibrationValues(s_rumble.handles[device], values, s_rumble.handle_count[device]);
     }
+}
 
-    // Called on every VI. Sends the motor value while on and a stop once when it turns off.
-    void rumble_update(bool on) {
-        if (!on) {
-            if (s_rumble.active && s_rumble.active_device >= 0) rumble_send(s_rumble.active_device, false);
-            s_rumble.active = false;
-            s_rumble.active_device = -1;
-            return;
-        }
-        if (!rumble_init()) return;
-        const int device = rumble_device();
-        if (device < 0) {
-            if (s_rumble.active && s_rumble.active_device >= 0) rumble_send(s_rumble.active_device, false);
-            s_rumble.active = false;
-            s_rumble.active_device = -1;
-            return;
-        }
-        if (s_rumble.active && s_rumble.active_device != device) rumble_send(s_rumble.active_device, false);
-        s_rumble.active = true;
-        s_rumble.active_device = device;
-        if (!s_rumble.logged) {
-            s_rumble.logged = true;
-            fprintf(stderr, "[rumble] motor on (device %d)\n", device);
-        }
-        rumble_send(device, true);
+// Called by the shared rumble thread on each 16 ms tick (lo = heavy motor, hi = light motor).
+extern "C" void rs64_switch_rumble(float lo, float hi, bool on) {
+    std::lock_guard<std::mutex> lk(s_rumble.mtx);
+    if (!on) {
+        if (s_rumble.sent_on && s_rumble.active_device >= 0) rumble_send(s_rumble.active_device, 0.0f, 0.0f, false);
+        s_rumble.sent_on = false;
+        s_rumble.active_device = -1;
+        s_rumble.last_lo = -1.0f;
+        s_rumble.last_hi = -1.0f;
+        return;
     }
+    if (!rumble_init()) return;
+    const int device = rumble_device();
+    if (device < 0) {
+        if (s_rumble.sent_on && s_rumble.active_device >= 0) rumble_send(s_rumble.active_device, 0.0f, 0.0f, false);
+        s_rumble.sent_on = false;
+        s_rumble.active_device = -1;
+        s_rumble.last_lo = -1.0f;
+        s_rumble.last_hi = -1.0f;
+        return;
+    }
+    if (s_rumble.active_device != device) {
+        if (s_rumble.sent_on && s_rumble.active_device >= 0) rumble_send(s_rumble.active_device, 0.0f, 0.0f, false);
+        s_rumble.active_device = device;
+        s_rumble.last_lo = -1.0f;
+        s_rumble.last_hi = -1.0f;
+    }
+    if (!s_rumble.logged) {
+        s_rumble.logged = true;
+        fprintf(stderr, "[rumble] motor on (device %d)\n", device);
+    }
+    // Send on the first tick and when the strength moves; hold the last value in between.
+    if (!s_rumble.sent_on || std::fabs(lo - s_rumble.last_lo) > 0.01f || std::fabs(hi - s_rumble.last_hi) > 0.01f) {
+        rumble_send(device, lo, hi, true);
+        s_rumble.last_lo = lo;
+        s_rumble.last_hi = hi;
+    }
+    s_rumble.sent_on = true;
 }
 
 #ifdef CVNX_REMOTE
@@ -412,11 +430,18 @@ extern "C" void cvnx_switch_input_init() {
         rs64::input::Bindings b = rs64::input::default_bindings();
         rs64::input::load_bindings(b, rs64::input::default_config_path());
         rs64::app::g_bindings = b;
+        rs64::app::g_report_rumble_pak.store(b.rumble.enabled);
     }
     SDL_GameController* controller = current_controller.load();
     if (controller != nullptr) {
         publish_controller(controller);
         rs64::app::set_last_device(rs64::input::Device::Gamepad);
+    }
+    // One rumble thread for the session: turns the game's Rumble Pak pulses and craft state into pad vibration.
+    static bool s_rumble_thread = false;
+    if (!s_rumble_thread) {
+        s_rumble_thread = true;
+        std::thread(rs64::app::rumble_thread_main).detach();
     }
 }
 
@@ -437,7 +462,6 @@ void cvnx_input_handle_event(const SDL_Event& event) {
             // ponytail: the handle is dropped, not closed, because the game thread may be reading it.
             current_controller.store(nullptr);
             publish_controller(nullptr);
-            recompinput::update_rumble();
         }
     }
     else if (event.type == SDL_CONTROLLERBUTTONDOWN) {
@@ -518,8 +542,9 @@ bool cvnx_get_input(int controller_num, uint16_t* buttons, float* x, float* y) {
 
 ultramodern::input::connected_device_info_t cvnx_get_connected_device_info(int controller_num) {
     if (controller_num == 0) {
-        // Rogue Squadron saves to the cartridge EEPROM; the Rumble Pak gives rumble.
-        return {ultramodern::input::Device::Controller, ultramodern::input::Pak::RumblePak};
+        // Rogue Squadron saves to the cartridge EEPROM; the Rumble Pak gives rumble when RUMBLE is on.
+        const auto pak = rs64::app::g_report_rumble_pak.load() ? ultramodern::input::Pak::RumblePak : ultramodern::input::Pak::None;
+        return {ultramodern::input::Device::Controller, pak};
     }
     return {ultramodern::input::Device::None, ultramodern::input::Pak::None};
 }
@@ -528,24 +553,7 @@ ultramodern::input::connected_device_info_t cvnx_get_connected_device_info(int c
 void recompinput::poll_inputs() {}
 
 void recompinput::set_rumble(int controller_num, bool on) {
-    if (controller_num == 0) {
-        rumble_on.store(on);
-    }
-}
-
-void recompinput::update_rumble() {
-    if (current_controller.load() == nullptr || !rumble_on.load()) {
-        rumble_update(false);
-        return;
-    }
-    if (controls_bindings_on()) {
-        std::lock_guard<std::mutex> lk(rs64::app::g_bindings_mtx);
-        if (!rs64::app::g_bindings.rumble.enabled) {
-            rumble_update(false);
-            return;
-        }
-    }
-    rumble_update(true);
+    rs64::rumble::motor(controller_num, on);
 }
 
 void recompinput::get_gyro_deltas(int, float* x, float* y) {
