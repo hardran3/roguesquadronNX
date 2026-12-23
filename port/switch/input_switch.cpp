@@ -47,9 +47,6 @@ namespace {
     // Right-stick deflection that counts as a C-button press.
     constexpr float C_BUTTON_THRESHOLD = 0.5f;
     constexpr float STICK_DEADZONE = 0.1f;
-    constexpr uint16_t RUMBLE_STRENGTH = 0x6000;
-    // Re-armed on every VI while the game keeps rumble on, so a short duration stops it promptly.
-    constexpr uint32_t RUMBLE_PULSE_MS = 100;
 
     constexpr const char* kControlsMod = "controls-menu";
 
@@ -313,6 +310,84 @@ namespace {
     }
 }
 
+// RUMBLE: drive the pad motor through libnx HID directly (handheld Joy-Con, Pro Controller or Joy-Con pair).
+// SDL2's Switch rumble was not felt on hardware, so the pad is vibrated here on the VI callback.
+namespace {
+    struct SwitchRumble {
+        // 0 = handheld, 1 = Pro Controller, 2 = Joy-Con pair.
+        HidVibrationDeviceHandle handles[3][2] = {};
+        int handle_count[3] = {0, 0, 0};
+        bool ok[3] = {false, false, false};
+        bool ready = false;
+        int active_device = -1;
+        bool active = false;
+        bool logged = false;
+    };
+    SwitchRumble s_rumble;
+
+    bool rumble_init() {
+        if (s_rumble.ready) return s_rumble.ok[0] || s_rumble.ok[1] || s_rumble.ok[2];
+        hidInitialize();
+        s_rumble.handle_count[0] = 2;
+        s_rumble.ok[0] = R_SUCCEEDED(hidInitializeVibrationDevices(s_rumble.handles[0], 2, HidNpadIdType_Handheld, HidNpadStyleTag_NpadHandheld));
+        s_rumble.handle_count[1] = 2;
+        s_rumble.ok[1] = R_SUCCEEDED(hidInitializeVibrationDevices(s_rumble.handles[1], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadFullKey));
+        s_rumble.handle_count[2] = 2;
+        s_rumble.ok[2] = R_SUCCEEDED(hidInitializeVibrationDevices(s_rumble.handles[2], 2, HidNpadIdType_No1, HidNpadStyleTag_NpadJoyDual));
+        s_rumble.ready = true;
+        if (!s_rumble.ok[0] && !s_rumble.ok[1] && !s_rumble.ok[2]) {
+            fprintf(stderr, "[rumble] no vibration device\n");
+        }
+        return s_rumble.ok[0] || s_rumble.ok[1] || s_rumble.ok[2];
+    }
+
+    int rumble_device() {
+        if (s_rumble.ok[0] && (hidGetNpadStyleSet(HidNpadIdType_Handheld) & HidNpadStyleTag_NpadHandheld)) return 0;
+        const u32 style = hidGetNpadStyleSet(HidNpadIdType_No1);
+        if (s_rumble.ok[1] && (style & HidNpadStyleTag_NpadFullKey)) return 1;
+        if (s_rumble.ok[2] && (style & HidNpadStyleTag_NpadJoyDual)) return 2;
+        return -1;
+    }
+
+    void rumble_send(int device, bool on) {
+        HidVibrationValue value{};
+        value.freq_low = 160.0f;
+        value.freq_high = 320.0f;
+        if (on) {
+            value.amp_low = 0.65f;
+            value.amp_high = 0.65f;
+        }
+        HidVibrationValue values[2] = {value, value};
+        hidSendVibrationValues(s_rumble.handles[device], values, s_rumble.handle_count[device]);
+    }
+
+    // Called on every VI. Sends the motor value while on and a stop once when it turns off.
+    void rumble_update(bool on) {
+        if (!on) {
+            if (s_rumble.active && s_rumble.active_device >= 0) rumble_send(s_rumble.active_device, false);
+            s_rumble.active = false;
+            s_rumble.active_device = -1;
+            return;
+        }
+        if (!rumble_init()) return;
+        const int device = rumble_device();
+        if (device < 0) {
+            if (s_rumble.active && s_rumble.active_device >= 0) rumble_send(s_rumble.active_device, false);
+            s_rumble.active = false;
+            s_rumble.active_device = -1;
+            return;
+        }
+        if (s_rumble.active && s_rumble.active_device != device) rumble_send(s_rumble.active_device, false);
+        s_rumble.active = true;
+        s_rumble.active_device = device;
+        if (!s_rumble.logged) {
+            s_rumble.logged = true;
+            fprintf(stderr, "[rumble] motor on (device %d)\n", device);
+        }
+        rumble_send(device, true);
+    }
+}
+
 #ifdef CVNX_REMOTE
 bool cvnx_remote_apply(NxPad* pad);
 #endif
@@ -362,6 +437,7 @@ void cvnx_input_handle_event(const SDL_Event& event) {
             // ponytail: the handle is dropped, not closed, because the game thread may be reading it.
             current_controller.store(nullptr);
             publish_controller(nullptr);
+            recompinput::update_rumble();
         }
     }
     else if (event.type == SDL_CONTROLLERBUTTONDOWN) {
@@ -458,13 +534,18 @@ void recompinput::set_rumble(int controller_num, bool on) {
 }
 
 void recompinput::update_rumble() {
-    SDL_GameController* controller = current_controller.load();
-    if (controller == nullptr || !rumble_on.load()) return;
+    if (current_controller.load() == nullptr || !rumble_on.load()) {
+        rumble_update(false);
+        return;
+    }
     if (controls_bindings_on()) {
         std::lock_guard<std::mutex> lk(rs64::app::g_bindings_mtx);
-        if (!rs64::app::g_bindings.rumble.enabled) return;
+        if (!rs64::app::g_bindings.rumble.enabled) {
+            rumble_update(false);
+            return;
+        }
     }
-    SDL_GameControllerRumble(controller, RUMBLE_STRENGTH, RUMBLE_STRENGTH, RUMBLE_PULSE_MS);
+    rumble_update(true);
 }
 
 void recompinput::get_gyro_deltas(int, float* x, float* y) {

@@ -622,6 +622,9 @@ int main(int argc, char** argv) {
         .message_queue_control = {},
     });
     step("recomp::start returned");
+    // Stop the pad motor before the process goes away.
+    recompinput::set_rumble(0, false);
+    recompinput::update_rumble();
     stop_heartbeat();
 #ifdef CVNX_REMOTE
     cvnx_remote_stop();
