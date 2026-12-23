@@ -68,6 +68,17 @@ constexpr double kSwitchResolutionMultipliers[kSwitchResolutionCount] = { 1.0, 1
 void normalize_switch_resolution(RT64::UserConfiguration& uc);
 // Keeps a loaded Switch config on the AA modes that run on Switch: OFF or FXAA. MSAA and SSAA are off.
 void normalize_switch_aa(RT64::UserConfiguration& uc);
+// Switch LSFG frame generation ("lsfgMode" 0 = Off, 1 = 30x2; "lsfgQuality" 0 = Performance, 1 = Quality;
+// "lsfgMotionDetail" 0 = Full, 1 = Half, 2 = Quarter). Defaults: Off, Performance, Quarter.
+int lsfg_mode();
+void set_lsfg_mode(int mode);
+void step_lsfg_mode();
+int lsfg_quality();
+void set_lsfg_quality(int quality);
+void step_lsfg_quality();
+int lsfg_motion_detail();
+void set_lsfg_motion_detail(int detail);
+void step_lsfg_motion_detail();
 #endif
 
 // Cutscenes keep the view distance the game sets per shot ("keepCutsceneDrawDistance", default on); ROGUESQ_CINE_DRAW_DIST overrides.

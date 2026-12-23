@@ -2571,7 +2571,6 @@ namespace plume {
 
     }  // namespace plume
     extern "C" void RexSwitchPerfPresentQuiesce(NWindow *nw);  // sdk/src/ui/switch_perf.cpp (port 145)
-    extern "C" void CvnxSaltyNxPresent(uint32_t width, uint32_t height);  // port/switch/switch_saltynx.cpp
     namespace plume {
 
     void Deko3DSwapChain::destroy() {
@@ -2623,6 +2622,9 @@ namespace plume {
         DkImageFormat format = toDkFormat(desc.format);
         if (format == DkImageFormat_None)
             format = DkImageFormat_RGBA8_Unorm;
+        // Switch Frame Tap rule 1: the images are RGBA8 or BGRA8, not compressed.
+        if (format != DkImageFormat_RGBA8_Unorm && format != DkImageFormat_BGRA8_Unorm)
+            format = DkImageFormat_RGBA8_Unorm;
         const uint32_t count = std::max<uint32_t>(desc.textureCount, 2);
         std::vector<const DkImage *> images;
         for (uint32_t i = 0; i < count; i++) {
@@ -2633,19 +2635,38 @@ namespace plume {
             t->ownsMemory = false;
             DkImageLayoutMaker m;
             dkImageLayoutMakerDefaults(&m, device->dk);
-            m.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_HwCompression | DkImageFlags_Usage2DEngine;
+            // Usage2DEngine: LSFG copies the presented picture to/from its generator images with the blitter.
+            m.flags = DkImageFlags_UsageRender | DkImageFlags_UsagePresent | DkImageFlags_Usage2DEngine;
             m.format = format;
             m.dimensions[0] = w;
             m.dimensions[1] = h;
             dkImageLayoutInitialize(&t->layout, &m);
-            const uint32_t size = uint32_t(dkImageLayoutGetSize(&t->layout));
-            const uint32_t align = dkImageLayoutGetAlignment(&t->layout);
-            DkMemBlock block = device->makeBlock(alignUp(size, std::max<uint32_t>(align, DK_MEMBLOCK_ALIGNMENT)), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain image");
-            blocks.push_back(block);
-            dkImageInitialize(&t->image, &t->layout, block, 0);
-            t->valid = true;
-            images.push_back(&t->image);
             textures.push_back(std::move(t));
+        }
+        const uint32_t size = uint32_t(dkImageLayoutGetSize(&textures[0]->layout));
+        const uint32_t align = std::max<uint32_t>(dkImageLayoutGetAlignment(&textures[0]->layout), DK_MEMBLOCK_ALIGNMENT);
+        const uint32_t step = alignUp(size, align);
+        const uint64_t total = uint64_t(step) * (count - 1) + size;
+        // Switch Frame Tap rule 1: all images in one isolated uncompressed block, last image not padded.
+        DkMemBlock single = nullptr;
+        if (total % DK_MEMBLOCK_ALIGNMENT == 0 && total <= UINT32_MAX)
+            single = device->makeIsolatedBlock(uint32_t(total), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain images", 0x10000);
+        if (single) {
+            blocks.push_back(single);
+            for (uint32_t i = 0; i < count; i++) {
+                dkImageInitialize(&textures[i]->image, &textures[i]->layout, single, i * step);
+                textures[i]->valid = true;
+                images.push_back(&textures[i]->image);
+            }
+        } else {
+            // Fallback: one block per image (Frame Tap may still find it by its fallback).
+            for (uint32_t i = 0; i < count; i++) {
+                DkMemBlock block = device->makeBlock(alignUp(size, align), DkMemBlockFlags_GpuCached | DkMemBlockFlags_Image, "swapchain image");
+                blocks.push_back(block);
+                dkImageInitialize(&textures[i]->image, &textures[i]->layout, block, 0);
+                textures[i]->valid = true;
+                images.push_back(&textures[i]->image);
+            }
         }
         DkSwapchainMaker sm;
         dkSwapchainMakerDefaults(&sm, device->dk, window, images.data(), count);
@@ -2679,7 +2700,7 @@ namespace plume {
         return textureIndex < textures.size() ? textures[textureIndex].get() : nullptr;
     }
 
-    bool Deko3DSwapChain::acquireTexture(RenderCommandSemaphore *, uint32_t *textureIndex) {
+    bool Deko3DSwapChain::acquireTexture(RenderCommandSemaphore *semaphore, uint32_t *textureIndex) {
         if (!swapchain)
             return false;
         std::lock_guard<std::mutex> qlock(device->queueMutex);
@@ -2705,11 +2726,7 @@ namespace plume {
             return false;
         dkQueuePresentImage(device->queue, swapchain, int(textureIndex));
         checkQueue(device, "after presenting a swapchain image");
-        const bool presented = !dkQueueIsInErrorState(device->queue);
-        if (presented) {
-            CvnxSaltyNxPresent(width, height);  // NX-FPS shared block: once per presented frame
-        }
-        return presented;
+        return !dkQueueIsInErrorState(device->queue);
     }
 
     void Deko3DSwapChain::wait() {}

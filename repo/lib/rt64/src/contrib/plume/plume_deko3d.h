@@ -951,6 +951,9 @@ namespace plume {
 
         // internal
         DkMemBlock makeBlock(uint32_t size, uint32_t flags, const char *what);
+        // Switch Frame Tap rule 1: a block with storage of our own and ordinary (never GPU-mapped) memory on each side.
+        // Its storage is freed by destroyBlock.
+        DkMemBlock makeIsolatedBlock(uint32_t size, uint32_t flags, const char *what, uint32_t guardBytes);
         DkMemBlock makeBlockUntimed(uint32_t size, uint32_t flags, const char *what);  // blur-nx (2026-11-18): makeBlock's body
         void destroyBlock(DkMemBlock block);
         // PLUME_DEKO3D_GUARDS (debug builds): every block's storage has guard bytes after it, checked here.
@@ -963,6 +966,9 @@ namespace plume {
         };
         std::mutex guardMutex;
         std::vector<GuardedBlock> guarded;
+        // makeIsolatedBlock: storage pointers to free when the block is destroyed.
+        std::mutex isolatedMutex;
+        std::unordered_map<DkMemBlock, void *> isolatedStorage;
         // banjo-nx (2026-10-28, the console's OOM).
         // Frees the image heap's empty chunks (heapMutex held); the bytes given back.
         uint64_t releaseEmptyChunksLocked();

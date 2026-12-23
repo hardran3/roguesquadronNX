@@ -23,19 +23,31 @@ pipeline_stage to_pipeline_stage(Stage s) {
     return pipeline_stage_fragment;
 }
 
+std::recursive_mutex g_compilerMutex;
+bool g_initialized = false;
 bool g_resident = false;
 
 }  // namespace
 
+std::recursive_mutex &compilerMutex() {
+    return g_compilerMutex;
+}
+
 void init(bool resident_frontend) {
-    glsl_frontend_init();
+    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
+    if (!g_initialized) {
+        glsl_frontend_init();
+        g_initialized = true;
+    }
     g_resident = resident_frontend;
     DekoCompiler::SetFrontendResident(resident_frontend);
 }
 
 void shutdown() {
+    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
     if (g_resident) glsl_frontend_exit();
     g_resident = false;
+    g_initialized = false;
     DekoCompiler::SetFrontendResident(false);
 }
 
@@ -43,10 +55,12 @@ extern "C" void nv50_ir_set_banjo_flags(unsigned flags);
 extern "C" unsigned nv50_ir_get_banjo_flags();
 
 void setBanjoFlags(unsigned flags) {
+    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
     nv50_ir_set_banjo_flags(flags);
 }
 
 Result compile(Stage stage, const char* glsl) {
+    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
     Result r;
     uam_set_log_callback(append_log, &r.log);
     {
@@ -61,6 +75,7 @@ Result compile(Stage stage, const char* glsl) {
 
 // mk9-nx (2026-10-24; port 56): see uam_api.h. The passes' flags are the uam thread's (one compile at a time).
 Result compileFast(Stage stage, const char* glsl) {
+    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
     const unsigned flags = nv50_ir_get_banjo_flags();
     nv50_ir_set_banjo_flags(flags & ~16u);
     Result r = compile(stage, glsl);

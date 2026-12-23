@@ -23,7 +23,7 @@ namespace {
 
     // Order follows nx::Setting.
     const nx::SettingInfo SETTINGS[COUNT] = {
-        {"Overlays", "show_fps", "Show FPS", "Frames shown per second, in the top left corner.", 0, OFF_ON},
+        {"Overlays", "show_fps", "Show FPS", "Real frames per second, in the top left corner.", 0, OFF_ON},
         {"Display", "aspect_ratio", "Aspect Ratio",
          "4:3 shows the original framing with black bars on the sides. 16:9 fills the screen, with glitches at the "
          "edges of the terrain.",
@@ -38,7 +38,7 @@ namespace {
          "GLideN64's level of detail emulation. Off draws distant textures sharp.",
          0, OFF_ON, 0, 0, 0, true},
         {"Performance", "frame_rate_fps", "Frame Rate",
-         "Frames shown per second. The game runs at its own 30; above that, an in-between image is drawn between two "
+         "Real frames per second. The game runs at its own 30; above that, an in-between image is drawn between two "
          "of its frames, as on PC: every other one at 45, all at 60. Costs one frame of latency. Experimental.",
          30, {}, 30, 60, 5, false, " fps"},
         {"Performance", "clock_profile", "Clock Profile",
@@ -98,7 +98,7 @@ namespace {
          "What the right stick does in the game: the four C buttons, the D-pad, or nothing (default).",
          2, {"C Buttons", "D-Pad", "Nothing"}},
         {"Overlays", "performance_overlay", "Performance Overlay",
-         "Top left: frames shown per second, the time of each pass of a frame and the screen refreshes that showed "
+         "Top left: real frames per second, the time of each pass of a frame and the screen refreshes that showed "
          "nothing new.",
          0, OFF_ON},
         {"Menu", "menu_theme", "Menu Theme", "Colors of this menu.", 1, {"Orange", "Gray"}},

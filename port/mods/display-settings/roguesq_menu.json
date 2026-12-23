@@ -120,6 +120,21 @@
       "min": 0, "max": 200, "step": 5 },
     { "id": "ds_mako_sharpness", "menu": "advanced", "type": "slider", "slider": "mako_sharpness", "requires": "switch",
       "label": { "en": "MAKO SHARPNESS", "de": "MAKO-SCHAERFE", "fr": "NETTETE MAKO" },
-      "min": 0, "max": 100, "step": 5, "gap_after": 16 }
+      "min": 0, "max": 100, "step": 5 },
+    { "id": "ds_lsfg_mode", "menu": "advanced", "type": "cycle", "cycle": "lsfg_mode", "requires": "switch",
+      "label": { "en": "FRAME GENERATION (LSFG)", "de": "BILDERZEUGUNG (LSFG)", "fr": "GENERATION D IMAGES (LSFG)" },
+      "labels": [ { "en": "OFF", "de": "AUS", "fr": "NON" },
+                  { "en": "30X2", "de": "30X2", "fr": "30X2" } ],
+      "label_other": { "en": "OFF", "de": "AUS", "fr": "NON" } },
+    { "id": "ds_lsfg_quality", "menu": "advanced", "type": "cycle", "cycle": "lsfg_quality", "requires": "switch",
+      "label": { "en": "LSFG QUALITY", "de": "LSFG-QUALITAET", "fr": "QUALITE LSFG" },
+      "labels": [ { "en": "PERFORMANCE", "de": "LEISTUNG", "fr": "PERFORMANCE" },
+                  { "en": "QUALITY", "de": "QUALITAET", "fr": "QUALITE" } ] },
+    { "id": "ds_lsfg_motion_detail", "menu": "advanced", "type": "cycle", "cycle": "lsfg_motion_detail", "requires": "switch",
+      "label": { "en": "LSFG MOTION DETAIL", "de": "LSFG-BEWEGUNGSDETAIL", "fr": "DETAIL MOUVEMENT LSFG" },
+      "labels": [ { "en": "FULL", "de": "VOLL", "fr": "COMPLET" },
+                  { "en": "HALF", "de": "HALB", "fr": "MOITIE" },
+                  { "en": "QUARTER", "de": "VIERTEL", "fr": "QUART" } ],
+      "gap_after": 16 }
   ]
 }

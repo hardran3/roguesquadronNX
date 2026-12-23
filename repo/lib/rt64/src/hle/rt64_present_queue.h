@@ -49,6 +49,12 @@ namespace RT64 {
         FramebufferChangePool screenFbChangePool;
         std::atomic<bool> viewRDRAM = false;
         std::vector<std::unique_ptr<RenderFramebuffer>> swapChainFramebuffers;
+#ifdef __SWITCH__
+        // LSFG: offscreen targets for the real frame, so the LSFG display thread owns the swapchain.
+        std::vector<std::unique_ptr<RenderTexture>> lsfgRealTextures;
+        std::vector<std::unique_ptr<RenderFramebuffer>> lsfgRealFramebuffers;
+        uint32_t lsfgRealWidth = 0, lsfgRealHeight = 0, lsfgSlotCursor = 0;
+#endif
 
         // FXAA: the VI pass draws into this window-sized texture, then FXAA writes the swap chain.
         std::unique_ptr<RenderTexture> fxaaTexture;

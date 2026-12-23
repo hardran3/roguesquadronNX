@@ -74,6 +74,56 @@ find_package(SDL2 REQUIRED)
 # defines the rt64 target; the EXCLUDE_FROM_ALL keeps RT64's host tools out of the build.
 add_subdirectory(${ROOT}/lib/rt64 ${CMAKE_BINARY_DIR}/rt64)
 
+# LSFG 2x: Vista's lsfg-deko3d (on-device Lossless.dll conversion + frame generator). Needs
+# spirv-cross (GLSL backend, static) and uamlib, which RT64's build already makes.
+set(LSFG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/lsfg-deko3d")
+set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_MSL OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_ENABLE_UTIL OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_WERROR OFF CACHE BOOL "" FORCE)
+set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+add_subdirectory(${ROOT}/../tools/shader-tools/spirv-cross-src ${CMAKE_BINARY_DIR}/spirv-cross EXCLUDE_FROM_ALL)
+set(LSFG_SPIRV_CROSS_COMMIT "rs64-switch-spirv-cross-1")
+set(LSFG_UAM_COMMIT "rs64-switch-uam-1")
+configure_file(${LSFG_DIR}/version.hpp.in ${CMAKE_BINARY_DIR}/lsfg/include/lsfg/common/version.hpp @ONLY)
+add_library(lsfg-deko3d STATIC
+    ${LSFG_DIR}/src/binding.cpp
+    ${LSFG_DIR}/src/cache_format.cpp
+    ${LSFG_DIR}/src/cache_load.cpp
+    ${LSFG_DIR}/src/cache_store.cpp
+    ${LSFG_DIR}/src/compile_uam.cpp
+    ${LSFG_DIR}/src/dksh.cpp
+    ${LSFG_DIR}/src/error.cpp
+    ${LSFG_DIR}/src/image_graph.cpp
+    ${LSFG_DIR}/src/layout.cpp
+    ${LSFG_DIR}/src/pe_resources.cpp
+    ${LSFG_DIR}/src/prepare.cpp
+    ${LSFG_DIR}/src/schedule.cpp
+    ${LSFG_DIR}/src/sha256.cpp
+    ${LSFG_DIR}/src/shader_set.cpp
+    ${LSFG_DIR}/src/spirv_module.cpp
+    ${LSFG_DIR}/src/translate.cpp
+    ${LSFG_DIR}/bridge/LSFGFrameGenerator.cpp
+    ${LSFG_DIR}/bridge/LSFGShaders.cpp
+    ${LSFG_DIR}/bridge/uam_bridge.cpp
+)
+target_include_directories(lsfg-deko3d
+    PUBLIC ${LSFG_DIR}/bridge $ENV{DEVKITPRO}/libnx/include
+    PRIVATE ${LSFG_DIR}/include ${CMAKE_BINARY_DIR}/lsfg/include
+            ${ROOT}/../repo/lib/uam/source ${ROOT}/../repo/lib/uam/mesa-imported
+            ${ROOT}/../repo/lib/uam/generated ${ROOT}/../repo/lib/uam/generated/glsl
+            ${ROOT}/../repo/lib/uam/generated/glsl/glcpp)
+target_compile_features(lsfg-deko3d PRIVATE cxx_std_20)
+target_compile_options(lsfg-deko3d PRIVATE -fexceptions -w)
+target_link_libraries(lsfg-deko3d PUBLIC deko3d PRIVATE spirv-cross-glsl spirv-cross-core uamlib)
+
 set(RECOMP_INCLUDES
     ${ROOT}/include
     ${ROOT}/lib/N64ModernRuntime/ultramodern/include
@@ -182,6 +232,7 @@ add_executable(rs64recomp
     jit_switch.c
     perf_switch.cpp
     switch_saltynx.cpp
+    lsfg_switch.cpp
 )
 target_include_directories(rs64recomp PRIVATE
     ${CMAKE_CURRENT_SOURCE_DIR}
@@ -192,6 +243,7 @@ target_include_directories(rs64recomp PRIVATE
     ${ROOT}/lib/rt64/src/contrib/plume
     ${ROOT}/lib/rt64/src/contrib/imgui
     ${ROOT}/lib/rt64/src/contrib/hlslpp/include
+    ${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/lsfg-deko3d/bridge
     ${ROOT}/lib/N64ModernRuntime/thirdparty/sse2neon
     ${ROOT}/lib/N64ModernRuntime/thirdparty
     ${ROOT}/src
@@ -288,6 +340,7 @@ set(CMAKE_CXX_LINK_GROUP_USING_RESCAN_SUPPORTED TRUE)
 target_link_libraries(rs64recomp PRIVATE
     "$<LINK_GROUP:RESCAN,RecompiledFuncs,librecomp,ultramodern>"
     rt64
+    lsfg-deko3d
     SDL2::SDL2
     nx
 )

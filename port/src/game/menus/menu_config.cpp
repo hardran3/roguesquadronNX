@@ -1060,6 +1060,15 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
         { "frame_limit", { [] { return rs64::video::frame_limit() == 30 ? 0 : 1; },
                            [] { rs64::video::step_frame_limit(); },
                            [](int i) { return std::string(i == 0 ? "30 FPS" : "60 FPS"); } } },
+        { "lsfg_mode", { [] { return rs64::video::lsfg_mode(); },
+                         [] { rs64::video::step_lsfg_mode(); },
+                         [](int i) { return std::string(i == 0 ? "OFF" : "30X2"); } } },
+        { "lsfg_quality", { [] { return rs64::video::lsfg_quality(); },
+                            [] { rs64::video::step_lsfg_quality(); },
+                            [](int i) { return std::string(i == 0 ? "PERFORMANCE" : "QUALITY"); } } },
+        { "lsfg_motion_detail", { [] { return rs64::video::lsfg_motion_detail(); },
+                                  [] { rs64::video::step_lsfg_motion_detail(); },
+                                  [](int i) { return std::string(i == 0 ? "FULL" : i == 1 ? "HALF" : "QUARTER"); } } },
 #endif
         { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
         { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
@@ -2173,6 +2182,13 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
     if (c == "ray_query") return rs64::video::ray_query_supported();
     if (c == "expansion_pak") return rd_b(rdram, 0x130B63) != 0;
     if (c == "frame_interpolation") return rs64::video::frame_interpolation_on();
+#ifdef __SWITCH__
+    // Value conditions: FRAME LIMIT is 30 FPS, the upscale filter uses FSR sharpness (FSR FULL) or Mako, and LSFG is on.
+    if (c == "frame_limit_30") return rs64::video::frame_limit() == 30;
+    if (c == "upscale_fsr_full") return rs64::video::display_value(rs64::video::Display::UpscaleFilter) == 3;
+    if (c == "upscale_mako") return rs64::video::display_value(rs64::video::Display::UpscaleFilter) == 5;
+    if (c == "lsfg_on") return rs64::video::lsfg_mode() != 0 && rs64::video::frame_limit() == 30;
+#endif
     if (c == "legacy_terrain") return rs64::video::legacy_terrain();
     if (c == "widescreen") return rs64::video::display_value(rs64::video::Display::Widescreen) == 1;
     if (c == "restart_required") return rs64::video::restart_required();
@@ -2189,13 +2205,27 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
     return rs64::host::condition(c.c_str()) > 0;
 }
 
+// A value condition reads one setting: the cycle whose key must change the lines a menu shows.
+std::string condition_setting_key(const std::string& c)
+{
+    const std::string s = (!c.empty() && c[0] == '!') ? c.substr(1) : c;
+
+#ifdef __SWITCH__
+    if (s == "frame_limit_30") return "frame_limit";
+    if (s == "upscale_fsr_full" || s == "upscale_mako") return "upscale_filter";
+    if (s == "lsfg_on") return "lsfg_mode";
+#endif
+
+    return s;
+}
+
 // A behavior key some button names in `requires` (frame_interpolation): flipping it changes which lines a menu shows.
 bool used_as_condition(const std::string& key)
 {
 
     for (const auto& b : config().buttons)
         for (const auto& c : b.requires_conds)
-            if (c == key || (c.size() == key.size() + 1 && c[0] == '!' && c.compare(1, std::string::npos, key) == 0)) return true;
+            if (condition_setting_key(c) == key) return true;
 
     return false;
 }

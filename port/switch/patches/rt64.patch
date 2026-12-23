@@ -1848,10 +1848,10 @@ index 55d4fc9..891ddbe 100644
          }
  
 diff --git a/src/hle/rt64_present_queue.cpp b/src/hle/rt64_present_queue.cpp
-index 0b33350..2de6890 100644
+index 0b33350..eb058aa 100644
 --- a/src/hle/rt64_present_queue.cpp
 +++ b/src/hle/rt64_present_queue.cpp
-@@ -4,8 +4,15 @@
+@@ -4,8 +4,16 @@
  
  #include "rt64_present_queue.h"
  #include "common/rt64_rs64_env.h"
@@ -1860,6 +1860,7 @@ index 0b33350..2de6890 100644
 +#include "shaders/RS64SmaaArea.h"
 +#include "shaders/RS64SmaaSearch.h"
 +extern "C" void CvnxSaltyNxRendered(uint32_t width, uint32_t height);  // port/switch/switch_saltynx.cpp
++extern "C" void CvnxSaltyNxPresent(uint32_t width, uint32_t height);  // port/switch/switch_saltynx.cpp
 +#endif
  #include "rt64_rs64_config.h"
  #include "shared/rt64_rs64_hdr.h"
@@ -1867,7 +1868,7 @@ index 0b33350..2de6890 100644
  
  #include <algorithm>
  #include <atomic>
-@@ -61,6 +68,12 @@ namespace RT64 {
+@@ -61,6 +69,12 @@ namespace RT64 {
          bool requested = false;
          int taken = 0;
          std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
@@ -1880,7 +1881,7 @@ index 0b33350..2de6890 100644
      };
  
      static RS64Screenshot rs64Screenshot;
-@@ -86,7 +99,8 @@ namespace RT64 {
+@@ -86,7 +100,8 @@ namespace RT64 {
          return std::move(rs64CaptureLast);
      }
  
@@ -1890,7 +1891,7 @@ index 0b33350..2de6890 100644
          static const double every = rs64env::number("ROGUESQ_SCREENSHOT_EVERY");
          static const int maxShots = std::max(rs64env::integer("ROGUESQ_SCREENSHOT_MAX", 20), 1);
          RS64Screenshot &s = rs64Screenshot;
-@@ -136,6 +150,22 @@ namespace RT64 {
+@@ -136,6 +151,22 @@ namespace RT64 {
          commandList->barriers(RenderBarrierStage::COPY, RenderTextureBarrier(params.texture, RenderTextureLayout::COPY_SOURCE));
          commandList->copyTextureRegion(RenderTextureCopyLocation::PlacedFootprint(s.buffer.get(), params.textureFormat, s.width, s.height, 1, s.rowWidth), RenderTextureCopyLocation::Subresource(params.texture));
          commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(params.texture, RenderTextureLayout::SHADER_READ));
@@ -1913,7 +1914,7 @@ index 0b33350..2de6890 100644
          return true;
      }
  
-@@ -611,6 +641,33 @@ namespace RT64 {
+@@ -611,6 +642,33 @@ namespace RT64 {
  
          s.buffer->unmap();
  
@@ -1947,7 +1948,7 @@ index 0b33350..2de6890 100644
          if (s.requested) {
              std::unordered_set<uint32_t> colours;
              for (size_t i = 0; (i < rgba.size()) && (colours.size() < 65536); i += 4 * 7) {
-@@ -639,6 +696,7 @@ namespace RT64 {
+@@ -639,6 +697,7 @@ namespace RT64 {
              return;
          }
  
@@ -1955,7 +1956,7 @@ index 0b33350..2de6890 100644
          std::error_code ec;
          std::filesystem::create_directories("screenshots", ec);
          char path[64];
-@@ -646,6 +704,7 @@ namespace RT64 {
+@@ -646,6 +705,7 @@ namespace RT64 {
          stbi_write_png(path, int(ow), int(oh), 4, rgba.data(), int(ow) * 4);
          s.taken++;
          std::fprintf(stderr, "[screenshot] %s (%ux%u)\n", path, ow, oh);
@@ -1963,7 +1964,7 @@ index 0b33350..2de6890 100644
      }
  
      // PresentQueue
-@@ -715,12 +774,49 @@ namespace RT64 {
+@@ -715,12 +775,49 @@ namespace RT64 {
      }
  
      void PresentQueue::waitForPresentId(uint64_t waitId) {
@@ -2013,7 +2014,7 @@ index 0b33350..2de6890 100644
      void PresentQueue::setup(const External &ext) {
          this->ext = ext;
  
-@@ -982,6 +1078,9 @@ namespace RT64 {
+@@ -982,6 +1079,9 @@ namespace RT64 {
          UserConfiguration::RefreshRate refreshRate;
          UserConfiguration::Filtering filtering;
          bool fxaa;
@@ -2023,7 +2024,7 @@ index 0b33350..2de6890 100644
          uint32_t viOriginalRate;
          uint32_t targetRate;
          {
-@@ -992,6 +1091,9 @@ namespace RT64 {
+@@ -992,6 +1092,9 @@ namespace RT64 {
              refreshRate = ext.sharedResources->userConfig.refreshRate;
              filtering = ext.sharedResources->userConfig.filtering;
              fxaa = ext.sharedResources->userConfig.fxaa;
@@ -2033,7 +2034,70 @@ index 0b33350..2de6890 100644
              viOriginalRate = ext.sharedResources->viOriginalRate;
              targetRate = ext.sharedResources->targetRate;
          }
-@@ -1272,6 +1374,9 @@ namespace RT64 {
+@@ -1217,6 +1320,10 @@ namespace RT64 {
+                 frameCountersNextPresented = frameCounters.count;
+             }
+ 
++#ifdef __SWITCH__
++            bool lsfgPresented = false;
++#endif
++
+             // VR: xrWaitFrame paces this loop. A frame with no new eyes shows the last ones again (the layer keeps each swapchain's last
+             // released image); ending a frame with no layers would clear the display.
+             const bool vrSession = (rs64_vr_session() != 0);
+@@ -1231,15 +1338,51 @@ namespace RT64 {
+             uint32_t swapChainIndex = 0;
+             const bool presentFrame = (i < framesToPresent) && swapChainValid && vrWindowDue;
+             const Timestamp windowStart = Timer::current();
++#ifdef __SWITCH__
++            // LSFG owns the swapchain when its display thread is active: draw the real frame into an
++            // offscreen texture and hand it over; no swapchain acquire, present or wait on this thread.
++            bool lsfgUse = false;
++            uint32_t lsfgSlot = 0;
++            if (presentFrame && rs64_lsfg_swapchain_override(ext.device, ext.swapChain) != 0) {
++                const uint32_t w = ext.swapChain->getWidth();
++                const uint32_t h = ext.swapChain->getHeight();
++                if (w > 0 && h > 0) {
++                    if (lsfgRealTextures.empty() || lsfgRealWidth != w || lsfgRealHeight != h) {
++                        lsfgRealFramebuffers.clear();
++                        lsfgRealTextures.clear();
++                        for (int s = 0; s < 4; s++) {
++                            auto texture = ext.device->createTexture(RenderTextureDesc::ColorTarget(w, h, SwapChainFormat));
++                            const RenderTexture *texPtr = texture.get();
++                            lsfgRealFramebuffers.push_back(ext.device->createFramebuffer(RenderFramebufferDesc(&texPtr, 1)));
++                            lsfgRealTextures.push_back(std::move(texture));
++                        }
++                        lsfgRealWidth = w;
++                        lsfgRealHeight = h;
++                        lsfgSlotCursor = 0;
++                    }
++                    lsfgSlot = lsfgSlotCursor;
++                    lsfgSlotCursor = (lsfgSlotCursor + 1) % 4;
++                    lsfgUse = true;
++                }
++            }
++#endif
+             if (presentFrame) {
++#ifdef __SWITCH__
++                if (!lsfgUse)
++#endif
+                 swapChainValid = ext.swapChain->acquireTexture(acquiredSemaphore.get(), &swapChainIndex);
+                 vrWindowTimestamp = Timer::current();
+             }
+ 
+             if (presentFrame && swapChainValid) {
+                 // Draw the framebuffer with the VI renderer.
++#ifdef __SWITCH__
++                RenderTexture *swapChainTexture = lsfgUse ? lsfgRealTextures[lsfgSlot].get() : ext.swapChain->getTexture(swapChainIndex);
++                RenderFramebuffer *swapChainFramebuffer = lsfgUse ? lsfgRealFramebuffers[lsfgSlot].get() : swapChainFramebuffers[swapChainIndex].get();
++#else
+                 RenderTexture *swapChainTexture = ext.swapChain->getTexture(swapChainIndex);
+                 RenderFramebuffer *swapChainFramebuffer = swapChainFramebuffers[swapChainIndex].get();
++#endif
+                 RenderCommandList *commandList = ext.presentGraphicsWorker->commandList.get();
+                 commandList->begin();
+                 commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::COLOR_WRITE));
+@@ -1272,6 +1415,9 @@ namespace RT64 {
                          renderParams.textureWidth = colorTarget->width;
                          renderParams.textureHeight = colorTarget->height;
                      }
@@ -2043,7 +2107,7 @@ index 0b33350..2de6890 100644
                  }
                  
                  // HDR output or an HDR debug view: the SDR picture and ImGui go to layers the encode pass reads; otherwise straight to the swap chain.
-@@ -1308,6 +1413,244 @@ namespace RT64 {
+@@ -1308,6 +1454,249 @@ namespace RT64 {
                      overlayFramebuffer = hdrOverlayFramebuffer.get();
                  }
  
@@ -2112,8 +2176,13 @@ index 0b33350..2de6890 100644
 +                if (useUpscale) {
 +                    const uint32_t ds = std::max(1u, renderParams.downsamplingScale);
 +                    const hlslpp::uint2 nativeSize = present.screenVI.fbSize();
-+                    const uint32_t sourceWidth = std::max(1u, uint32_t(std::lround(double(nativeSize.x) * double(renderParams.resolutionScale.x) / double(ds))));
-+                    const uint32_t sourceHeight = std::max(1u, uint32_t(std::lround(double(nativeSize.y) * double(renderParams.resolutionScale.y) / double(ds))));
++                    // The source must have the same aspect as the picture viewport (including the
++                    // non-square pixel widening), so the picture fills it with no margins.
++                    const hlslpp::float2 sdSize = removeBlackBorders ? hlslpp::float2(nativeSize) : hlslpp::float2(320.0f, 240.0f);
++                    const hlslpp::float2 hdSize = (sdSize * renderParams.resolutionScale) / float(ds);
++                    const float sourceAspect = removeBlackBorders ? present.screenVI.pixelAspect() : 1.0f;
++                    const uint32_t sourceWidth = std::max(1u, uint32_t(std::lround(double(hdSize.x) * double(sourceAspect))));
++                    const uint32_t sourceHeight = std::max(1u, uint32_t(std::lround(double(hdSize.y))));
 +                    ensureColorTarget(rs64Post.sourceTexture, rs64Post.sourceFramebuffer, rs64Post.sourceWidth, rs64Post.sourceHeight, sourceWidth, sourceHeight, "Post Source");
 +                    commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(rs64Post.sourceTexture.get(), RenderTextureLayout::COLOR_WRITE));
 +                    commandList->setFramebuffer(rs64Post.sourceFramebuffer.get());
@@ -2288,7 +2357,7 @@ index 0b33350..2de6890 100644
                  const bool useFxaa = fxaa && (renderParams.texture != nullptr);
                  if (useFxaa) {
                      const uint32_t width = ext.swapChain->getWidth();
-@@ -1331,7 +1674,6 @@ namespace RT64 {
+@@ -1331,7 +1720,6 @@ namespace RT64 {
  
                  commandList->clearColor();
  
@@ -2296,7 +2365,7 @@ index 0b33350..2de6890 100644
                  if (renderParams.texture != nullptr) {
                      commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(renderParams.texture, RenderTextureLayout::SHADER_READ));
                      viRenderer->render(renderParams);
-@@ -1357,6 +1699,8 @@ namespace RT64 {
+@@ -1357,6 +1745,8 @@ namespace RT64 {
                      commandList->drawInstanced(3, 1, 0, 0);
                  }
  
@@ -2305,7 +2374,7 @@ index 0b33350..2de6890 100644
                  bool sunLit = false;
                  if (hdrPath) {
                      commandList->barriers(RenderBarrierStage::GRAPHICS, RenderTextureBarrier(hdrEmissiveTexture.get(), RenderTextureLayout::COLOR_WRITE));
-@@ -1423,7 +1767,8 @@ namespace RT64 {
+@@ -1423,7 +1813,8 @@ namespace RT64 {
  
                      // After every draw: the copy ends the render pass, and ImGui records into it directly.
                      if (renderParams.texture != nullptr) {
@@ -2315,11 +2384,128 @@ index 0b33350..2de6890 100644
                      }
  
                      commandList->barriers(RenderBarrierStage::NONE, RenderTextureBarrier(swapChainTexture, RenderTextureLayout::PRESENT));
+@@ -1431,10 +1822,25 @@ namespace RT64 {
+                     const RenderCommandList *commandList = ext.presentGraphicsWorker->commandList.get();
+                     RenderCommandSemaphore *waitSemaphore = acquiredSemaphore.get();
+                     RenderCommandSemaphore *signalSemaphore = drawSemaphores[swapChainIndex].get();
++#ifdef __SWITCH__
++                    if (lsfgUse) {
++                        // Offscreen target: no swapchain semaphores to wait on or signal.
++                        ext.presentGraphicsWorker->commandQueue->executeCommandLists(&commandList, 1, nullptr, 0, nullptr, 0, ext.presentGraphicsWorker->commandFence.get());
++                    } else
++#endif
+                     ext.presentGraphicsWorker->commandQueue->executeCommandLists(&commandList, 1, &waitSemaphore, 1, &signalSemaphore, 1, ext.presentGraphicsWorker->commandFence.get());
+                     ext.presentGraphicsWorker->wait();
+                 }
+ 
++#ifdef __SWITCH__
++                // LSFG: the real frame is complete on the GPU in the offscreen texture. Hand it to
++                // the display thread; lsfgPresented stops the normal swapchain present below.
++                if (lsfgUse) {
++                    rs64_lsfg_submit_real(ext.device, ext.swapChain, swapChainTexture, int(lsfgSlot));
++                    lsfgPresented = true;
++                }
++#endif
++
+                 if (screenshotQueued) {
+                     rs64WriteScreenshot();
+                 }
+@@ -1461,6 +1867,21 @@ namespace RT64 {
+             }
+ 
+             if (presentFrame && swapChainValid) {
++#ifdef __SWITCH__
++                if (lsfgPresented) {
++                    // The LSFG present already showed the generated frame and the real one.
++                    const Timestamp previousPresent = presentTimestamp;
++                    presentTimestamp = Timer::current();
++                    if (previousPresent != Timestamp()) {
++                        const std::unique_lock<std::mutex> lock(frameTimesMutex);
++                        if (frameTimesMs.size() < 20000) {
++                            frameTimesMs.push_back(Timer::deltaMicroseconds(previousPresent, presentTimestamp) / 1000.0f);
++                        }
++                    }
++                    presentProfiler.logAndRestart();
++                }
++                else {
++#endif
+                 // Wait until the approximate time the next present should be at the current intended rate.
+                 if (!vrSession && (presentTimestamp != Timestamp()) && (targetRate > 0) && (targetRate > viOriginalRate)) {
+                     Timer::preciseSleepUntil(presentTimestamp + std::chrono::nanoseconds(1'000'000'000 / targetRate));
+@@ -1488,7 +1909,16 @@ namespace RT64 {
+                 }
+ 
+                 swapChainValid = ext.swapChain->present(swapChainIndex, &waitSemaphore, 1);
++#ifdef __SWITCH__
++                // NX-FPS shared block: one heartbeat per real frame, never per generated frame.
++                if (swapChainValid) {
++                    CvnxSaltyNxPresent(ext.swapChain->getWidth(), ext.swapChain->getHeight());
++                }
++#endif
+                 presentProfiler.logAndRestart();
++#ifdef __SWITCH__
++                }
++#endif
+             }
+ 
+             if (vrSession && presentFrame) {
+@@ -1523,6 +1953,12 @@ namespace RT64 {
+         ext.presentGraphicsWorker->execute();
+         ext.presentGraphicsWorker->wait();
+         swapChainFramebuffers.clear();
++#ifdef __SWITCH__
++        lsfgRealFramebuffers.clear();
++        lsfgRealTextures.clear();
++        lsfgRealWidth = 0;
++        lsfgRealHeight = 0;
++#endif
+         ext.swapChain->setWindow({});
+     }
+ 
+@@ -1536,6 +1972,12 @@ namespace RT64 {
+         }
+         ext.swapChain->setWindow(renderWindow);
+         swapChainFramebuffers.clear();
++#ifdef __SWITCH__
++        lsfgRealFramebuffers.clear();
++        lsfgRealTextures.clear();
++        lsfgRealWidth = 0;
++        lsfgRealHeight = 0;
++#endif
+         surfaceRestored = true;
+         surfaceSuspended = false;
+     }
+@@ -1672,6 +2114,12 @@ namespace RT64 {
+ 
+                     // D3D11 render target views keep the back buffers alive, so they must go before the resize.
+                     swapChainFramebuffers.clear();
++#ifdef __SWITCH__
++        lsfgRealFramebuffers.clear();
++        lsfgRealTextures.clear();
++        lsfgRealWidth = 0;
++        lsfgRealHeight = 0;
++#endif
+                     swapChainValid = ext.swapChain->resize();
+ 
+                     if (swapChainValid) {
 diff --git a/src/hle/rt64_present_queue.h b/src/hle/rt64_present_queue.h
-index 897a53b..e3c48d4 100644
+index 897a53b..1bd8d01 100644
 --- a/src/hle/rt64_present_queue.h
 +++ b/src/hle/rt64_present_queue.h
-@@ -56,6 +56,39 @@ namespace RT64 {
+@@ -49,6 +49,12 @@ namespace RT64 {
+         FramebufferChangePool screenFbChangePool;
+         std::atomic<bool> viewRDRAM = false;
+         std::vector<std::unique_ptr<RenderFramebuffer>> swapChainFramebuffers;
++#ifdef __SWITCH__
++        // LSFG: offscreen targets for the real frame, so the LSFG display thread owns the swapchain.
++        std::vector<std::unique_ptr<RenderTexture>> lsfgRealTextures;
++        std::vector<std::unique_ptr<RenderFramebuffer>> lsfgRealFramebuffers;
++        uint32_t lsfgRealWidth = 0, lsfgRealHeight = 0, lsfgSlotCursor = 0;
++#endif
+ 
+         // FXAA: the VI pass draws into this window-sized texture, then FXAA writes the swap chain.
+         std::unique_ptr<RenderTexture> fxaaTexture;
+@@ -56,6 +62,39 @@ namespace RT64 {
          std::unique_ptr<VideoInterfaceDescriptorSet> fxaaDescriptorSet;
          uint32_t fxaaWidth = 0;
          uint32_t fxaaHeight = 0;
@@ -2868,6 +3054,27 @@ index 3708220..503a65c 100644
          std::set<uint64_t> dumpedSet;
  
          void uploadEmpty(State *state, TextureCache *textureCache, uint64_t creationFrame, uint16_t width, uint16_t height, uint64_t replacementHash);
+diff --git a/src/hle/rt64_rs64_host.h b/src/hle/rt64_rs64_host.h
+index c798ac0..44add18 100644
+--- a/src/hle/rt64_rs64_host.h
++++ b/src/hle/rt64_rs64_host.h
+@@ -28,6 +28,16 @@ extern "C" {
+     // 1 while an attract demo is interpolated up to TARGET FPS.
+     int rs64_demo_interpolating(void);
+ 
++#ifdef __SWITCH__
++    // Switch LSFG frame generation (port/switch/lsfg_switch.cpp).
++    // swapchain_override returns 1 when the LSFG display thread owns the swapchain: RT64 then draws
++    // the real frame into an offscreen texture and calls submit_real with it instead of acquiring
++    // or presenting a swapchain image. It returns 0 for the normal swapchain path.
++    int rs64_lsfg_swapchain_override(void* device, void* swapChain);
++    int rs64_lsfg_submit_real(void* device, void* swapChain, void* realTexture, int slot);
++    void rs64_lsfg_shutdown(void);
++#endif
++
+     // ultramodern: tell the game this graphics task is done before its GPU work finishes.
+     void rs64_gfx_complete_early(void);
+     // ultramodern: display vsyncs so far while they drive the VI (0 while the timer does), and a bounded wait until that count reaches `count`.
 diff --git a/src/hle/rt64_rs64_shadows.h b/src/hle/rt64_rs64_shadows.h
 index 20d80a9..b40e9b8 100644
 --- a/src/hle/rt64_rs64_shadows.h

@@ -6,6 +6,7 @@
 // global tables, so init() and every compile() must run on ONE thread (the renderer's compile worker).
 // That thread needs a large stack (Mesa's parser and nv50_ir recurse deeply: 8 MB on the Switch).
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -19,9 +20,13 @@ struct Result {
     std::string log;            // everything uam reported for this shader (errors, warnings); may be set when ok
 };
 
+// Serialises everything that drives uam's single static GLSL frontend: plume's compile worker and
+// the Switch LSFG on-device shader preparation (port/switch/thirdparty/lsfg-deko3d).
+std::recursive_mutex &compilerMutex();
+
 // once, before the first compile(). resident_frontend keeps Mesa's built-in GLSL function library and
 // type tables alive between compiles (built on the first compile, a few MB); false rebuilds and frees
-// them around every compile, as the uam tool does.
+// them around every compile, as the uam tool does. Repeated calls with true are harmless.
 void init(bool resident_frontend = true);
 // frees what init() and the compiles kept; compile() works again after another init()
 void shutdown();

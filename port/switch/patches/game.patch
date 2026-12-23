@@ -1,5 +1,5 @@
 diff --git a/src/game/menus/menu_config.cpp b/src/game/menus/menu_config.cpp
-index c313da1..7a7b2ce 100644
+index c313da1..ad5d3b0 100644
 --- a/src/game/menus/menu_config.cpp
 +++ b/src/game/menus/menu_config.cpp
 @@ -1,5 +1,6 @@
@@ -78,7 +78,7 @@ index c313da1..7a7b2ce 100644
          // Mouse sensitivity in thousandths, smoothing and dead zone in percent; the dead zone is the gamepad's and every joystick's.
          { "mouse_sensitivity", { [] { return input_get([](const rs64::input::Bindings& b) { return (int)std::lround(b.mouse_sensitivity * 1000.0f); }); },
                                   [](int v) { input_set([v](rs64::input::Bindings& b) { b.mouse_sensitivity = (float)v / 1000.0f; }); } } },
-@@ -1017,6 +1050,17 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
+@@ -1017,6 +1050,26 @@ std::unordered_map<std::string, CycleImpl>& cycles() {
                                      [] { rs64::video::set_terrain_tessellation(kTessellationSteps[(tessellation_step() + 1) % kTessellationStepCount]); },
                                      [](int i) { return tessellation_step_text(i); } } },
          { "resolution", display_cycle(rs64::video::Display::Resolution) },
@@ -92,11 +92,20 @@ index c313da1..7a7b2ce 100644
 +        { "frame_limit", { [] { return rs64::video::frame_limit() == 30 ? 0 : 1; },
 +                           [] { rs64::video::step_frame_limit(); },
 +                           [](int i) { return std::string(i == 0 ? "30 FPS" : "60 FPS"); } } },
++        { "lsfg_mode", { [] { return rs64::video::lsfg_mode(); },
++                         [] { rs64::video::step_lsfg_mode(); },
++                         [](int i) { return std::string(i == 0 ? "OFF" : "30X2"); } } },
++        { "lsfg_quality", { [] { return rs64::video::lsfg_quality(); },
++                            [] { rs64::video::step_lsfg_quality(); },
++                            [](int i) { return std::string(i == 0 ? "PERFORMANCE" : "QUALITY"); } } },
++        { "lsfg_motion_detail", { [] { return rs64::video::lsfg_motion_detail(); },
++                                  [] { rs64::video::step_lsfg_motion_detail(); },
++                                  [](int i) { return std::string(i == 0 ? "FULL" : i == 1 ? "HALF" : "QUARTER"); } } },
 +#endif
          { "antialiasing", display_cycle(rs64::video::Display::AntiAliasing) },
          { "target_fps", display_cycle(rs64::video::Display::TargetFps) },
          { "texture_filter", display_cycle(rs64::video::Display::TextureFilter) },
-@@ -1569,6 +1613,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
+@@ -1569,6 +1622,7 @@ uint32_t alloc_str(uint8_t* rdram, const std::string& s)
  
      rdram[(off + (uint32_t)n) ^ 3] = 0;
      uint32_t vaddr = off + 0x80000000u;
@@ -104,7 +113,7 @@ index c313da1..7a7b2ce 100644
      cache.emplace(s, vaddr);
  
      return vaddr;
-@@ -1681,6 +1726,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
+@@ -1681,6 +1735,7 @@ void write_live(uint8_t* rdram, uint32_t vaddr, const std::string& s)
      for (size_t i = 0; i < n; ++i) rdram[(off + (uint32_t)i) ^ 3] = (uint8_t)s[i];
  
      rdram[(off + (uint32_t)n) ^ 3] = 0;
@@ -112,7 +121,7 @@ index c313da1..7a7b2ce 100644
  }
  
  // Custom mod pages get their own menu ids from 13 (setupMenuData skips its per-menu builders for them; the build hook supplies the entry count).
-@@ -2088,12 +2134,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+@@ -2088,12 +2143,18 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
          return false;
      }
  
@@ -132,7 +141,50 @@ index c313da1..7a7b2ce 100644
  #ifdef _WIN32
      if (c == "windows") return true;
  #else
-@@ -3543,7 +3595,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
+@@ -2121,6 +2182,13 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+     if (c == "ray_query") return rs64::video::ray_query_supported();
+     if (c == "expansion_pak") return rd_b(rdram, 0x130B63) != 0;
+     if (c == "frame_interpolation") return rs64::video::frame_interpolation_on();
++#ifdef __SWITCH__
++    // Value conditions: FRAME LIMIT is 30 FPS, the upscale filter uses FSR sharpness (FSR FULL) or Mako, and LSFG is on.
++    if (c == "frame_limit_30") return rs64::video::frame_limit() == 30;
++    if (c == "upscale_fsr_full") return rs64::video::display_value(rs64::video::Display::UpscaleFilter) == 3;
++    if (c == "upscale_mako") return rs64::video::display_value(rs64::video::Display::UpscaleFilter) == 5;
++    if (c == "lsfg_on") return rs64::video::lsfg_mode() != 0 && rs64::video::frame_limit() == 30;
++#endif
+     if (c == "legacy_terrain") return rs64::video::legacy_terrain();
+     if (c == "widescreen") return rs64::video::display_value(rs64::video::Display::Widescreen) == 1;
+     if (c == "restart_required") return rs64::video::restart_required();
+@@ -2137,13 +2205,27 @@ bool condition_holds(uint8_t* rdram, const std::string& c, bool pause)
+     return rs64::host::condition(c.c_str()) > 0;
+ }
+ 
++// A value condition reads one setting: the cycle whose key must change the lines a menu shows.
++std::string condition_setting_key(const std::string& c)
++{
++    const std::string s = (!c.empty() && c[0] == '!') ? c.substr(1) : c;
++
++#ifdef __SWITCH__
++    if (s == "frame_limit_30") return "frame_limit";
++    if (s == "upscale_fsr_full" || s == "upscale_mako") return "upscale_filter";
++    if (s == "lsfg_on") return "lsfg_mode";
++#endif
++
++    return s;
++}
++
+ // A behavior key some button names in `requires` (frame_interpolation): flipping it changes which lines a menu shows.
+ bool used_as_condition(const std::string& key)
+ {
+ 
+     for (const auto& b : config().buttons)
+         for (const auto& c : b.requires_conds)
+-            if (c == key || (c.size() == key.size() + 1 && c[0] == '!' && c.compare(1, std::string::npos, key) == 0)) return true;
++            if (condition_setting_key(c) == key) return true;
+ 
+     return false;
+ }
+@@ -3543,7 +3625,9 @@ extern "C" void rs64_menu_pilot_chosen(uint8_t* rdram, recomp_context* ctx)
      ctx->r22 = 1;
      s_page_parent_of[page_id(s_pilot_page)] = MENU_MAIN;
  
@@ -142,7 +194,7 @@ index c313da1..7a7b2ce 100644
  }
  
  // A page with a shared row: the cursor moves by line (wrapping) and left/right within a line; the native list order would step through a row's entries one by one.
-@@ -3728,7 +3782,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
+@@ -3728,7 +3812,9 @@ extern "C" void rs64_menu_pass(uint8_t* rdram, recomp_context* ctx)
      wr_b(rdram, sp + 0x9F, 1);
      wr_w(rdram, sp + 0x118, rd_w(rdram, 0x000A6760u));
  
@@ -948,7 +1000,7 @@ index 4a8ed05..bc373cd 100644
  
          diag().log_gamestate();
 diff --git a/src/video/video_config.cpp b/src/video/video_config.cpp
-index eb974ab..cdc0ba4 100644
+index eb974ab..6d6131e 100644
 --- a/src/video/video_config.cpp
 +++ b/src/video/video_config.cpp
 @@ -90,9 +90,13 @@ std::atomic<float> g_vr_scale[3]{ 8.0f, 4.0f, 2.0f };
@@ -1230,7 +1282,7 @@ index eb974ab..cdc0ba4 100644
          case Display::TextureFilter: return kTextureNames[choice ? 1 : 0];
          case Display::GraphicsApi:   return kApiNames[std::min(choice, kApiCount - 1)];
          case Display::TargetFps:     break;
-@@ -800,6 +908,94 @@ bool frame_interpolation_on()
+@@ -800,6 +908,135 @@ bool frame_interpolation_on()
      return g_desired.refreshRate != UC::RefreshRate::Original;
  }
  
@@ -1253,6 +1305,47 @@ index eb974ab..cdc0ba4 100644
 +    g_desired.refreshRate = UC::RefreshRate::Original;
 +    g_target_display.store(false, std::memory_order_relaxed);
 +    g_pending = true;
++}
++
++// Switch LSFG frame generation: Off/30x2, Performance/Quality, Full/Half/Quarter motion detail.
++static std::atomic<int> g_lsfg_mode{0};
++static std::atomic<int> g_lsfg_quality{0};
++static std::atomic<int> g_lsfg_motion_detail{2};
++
++int lsfg_mode() {
++    return g_lsfg_mode.load(std::memory_order_relaxed);
++}
++
++void set_lsfg_mode(int mode) {
++    g_lsfg_mode.store(mode ? 1 : 0, std::memory_order_relaxed);
++}
++
++void step_lsfg_mode() {
++    g_lsfg_mode.store(lsfg_mode() == 0 ? 1 : 0, std::memory_order_relaxed);
++}
++
++int lsfg_quality() {
++    return g_lsfg_quality.load(std::memory_order_relaxed);
++}
++
++void set_lsfg_quality(int quality) {
++    g_lsfg_quality.store(quality ? 1 : 0, std::memory_order_relaxed);
++}
++
++void step_lsfg_quality() {
++    g_lsfg_quality.store(lsfg_quality() == 0 ? 1 : 0, std::memory_order_relaxed);
++}
++
++int lsfg_motion_detail() {
++    return g_lsfg_motion_detail.load(std::memory_order_relaxed);
++}
++
++void set_lsfg_motion_detail(int detail) {
++    g_lsfg_motion_detail.store(std::clamp(detail, 0, 2), std::memory_order_relaxed);
++}
++
++void step_lsfg_motion_detail() {
++    g_lsfg_motion_detail.store((lsfg_motion_detail() + 1) % 3, std::memory_order_relaxed);
 +}
 +
 +void clamp_switch_frame_limit(UC& uc)
@@ -1325,7 +1418,7 @@ index eb974ab..cdc0ba4 100644
  RestartSettings restart_snapshot(const UC& uc)
  {
      return { uc.graphicsAPI, d3d10(), vr_mode() };
-@@ -846,6 +1042,9 @@ ApplyResult apply_pending(UC& uc, bool demo)
+@@ -846,6 +1083,9 @@ ApplyResult apply_pending(UC& uc, bool demo)
      uc.antialiasing = d.antialiasing;
      uc.downsampleMultiplier = d.downsampleMultiplier;
      uc.fxaa = d.fxaa;
@@ -1335,7 +1428,20 @@ index eb974ab..cdc0ba4 100644
      uc.refreshRate = d.refreshRate;
      uc.refreshRateTarget = d.refreshRateTarget;
      uc.threePointFiltering = d.threePointFiltering;
-@@ -1096,6 +1295,7 @@ void apply_friendly(UC& uc, const json& j)
+@@ -1023,6 +1263,12 @@ static void scalar_fields(F&& f)
+     f("terrainTessellation", terrain_tessellation, set_terrain_tessellation);
+     f("framebufferWriteback", framebuffer_writeback, set_framebuffer_writeback);
+ 
++#ifdef __SWITCH__
++    f("lsfgMode", lsfg_mode, set_lsfg_mode);
++    f("lsfgQuality", lsfg_quality, set_lsfg_quality);
++    f("lsfgMotionDetail", lsfg_motion_detail, set_lsfg_motion_detail);
++#endif
++
+     // The setting itself, not fullscreen() / set_fullscreen(), which follow and clear the ROGUESQ_FULLSCREEN pin.
+     f("fullscreen", [] { return g_fullscreen.load(std::memory_order_relaxed); }, [](bool on) { g_fullscreen.store(on, std::memory_order_relaxed); });
+ }
+@@ -1096,6 +1342,7 @@ void apply_friendly(UC& uc, const json& j)
      if (auto v = get<int>(j, "supersampling")) uc.downsampleMultiplier = *v;
      if (auto v = get<int>(j, "ssaa")) uc.downsampleMultiplier = *v;
      if (auto v = get<bool>(j, "fxaa")) uc.fxaa = *v;
@@ -1343,7 +1449,7 @@ index eb974ab..cdc0ba4 100644
      if (auto v = get<bool>(j, "vsync")) uc.vsync = *v;
  
      if (auto v = get<bool>(j, "smoothUpscale")) {
-@@ -1144,6 +1344,9 @@ void apply_friendly(UC& uc, const json& j)
+@@ -1144,6 +1391,9 @@ void apply_friendly(UC& uc, const json& j)
          adv_get(a, "displayBuffering", uc.displayBuffering);
          adv_get(a, "antialiasing", uc.antialiasing);
          adv_get(a, "filtering", uc.filtering);
@@ -1353,7 +1459,7 @@ index eb974ab..cdc0ba4 100644
          adv_get(a, "aspectRatio", uc.aspectRatio);
          adv_get(a, "extAspectRatio", uc.extAspectRatio);
          adv_get(a, "upscale2D", uc.upscale2D);
-@@ -1164,6 +1367,12 @@ void apply_friendly(UC& uc, const json& j)
+@@ -1164,6 +1414,12 @@ void apply_friendly(UC& uc, const json& j)
  
      single_aa(uc);
      uc.validate();
@@ -1366,7 +1472,7 @@ index eb974ab..cdc0ba4 100644
  }
  
  json to_friendly(const UC& uc)
-@@ -1245,6 +1454,7 @@ json to_friendly(const UC& uc)
+@@ -1245,6 +1501,7 @@ json to_friendly(const UC& uc)
  
      j["ssaa"] = uc.downsampleMultiplier;
      j["fxaa"] = uc.fxaa;
@@ -1374,7 +1480,7 @@ index eb974ab..cdc0ba4 100644
      j["vsync"] = uc.vsync;
  
      if (uc.filtering == UC::Filtering::AntiAliasedPixelScaling) {
-@@ -1284,6 +1494,8 @@ json to_friendly(const UC& uc)
+@@ -1284,6 +1541,8 @@ json to_friendly(const UC& uc)
  
      // Fields with no friendly key: always mirrored into advanced so a round-trip
      // against any baseline is exact and the raw knobs stay discoverable.
@@ -1384,7 +1490,7 @@ index eb974ab..cdc0ba4 100644
      adv["hardwareResolve"] = uc.hardwareResolve;
      adv["idleWorkActive"] = uc.idleWorkActive;
 diff --git a/src/video/video_config.h b/src/video/video_config.h
-index 34947a2..5c9610a 100644
+index 34947a2..ff59f16 100644
 --- a/src/video/video_config.h
 +++ b/src/video/video_config.h
 @@ -42,7 +42,7 @@ bool legacy_terrain();
@@ -1396,7 +1502,7 @@ index 34947a2..5c9610a 100644
  constexpr int kTerrainTessellationMin = 1;
  constexpr int kTerrainTessellationMax = 8;
  int terrain_tessellation();
-@@ -55,6 +55,21 @@ void set_hud_placement(float placement);
+@@ -55,6 +55,32 @@ void set_hud_placement(float placement);
  // The TARGET FPS setting in frames a second; display_hz when it is set to DISPLAY.
  int target_fps(int display_hz);
  
@@ -1413,12 +1519,23 @@ index 34947a2..5c9610a 100644
 +void normalize_switch_resolution(RT64::UserConfiguration& uc);
 +// Keeps a loaded Switch config on the AA modes that run on Switch: OFF or FXAA. MSAA and SSAA are off.
 +void normalize_switch_aa(RT64::UserConfiguration& uc);
++// Switch LSFG frame generation ("lsfgMode" 0 = Off, 1 = 30x2; "lsfgQuality" 0 = Performance, 1 = Quality;
++// "lsfgMotionDetail" 0 = Full, 1 = Half, 2 = Quarter). Defaults: Off, Performance, Quarter.
++int lsfg_mode();
++void set_lsfg_mode(int mode);
++void step_lsfg_mode();
++int lsfg_quality();
++void set_lsfg_quality(int quality);
++void step_lsfg_quality();
++int lsfg_motion_detail();
++void set_lsfg_motion_detail(int detail);
++void step_lsfg_motion_detail();
 +#endif
 +
  // Cutscenes keep the view distance the game sets per shot ("keepCutsceneDrawDistance", default on); ROGUESQ_CINE_DRAW_DIST overrides.
  bool keep_cutscene_draw_distance();
  void set_keep_cutscene_draw_distance(bool on);
-@@ -170,6 +185,11 @@ enum class Display { Resolution, Widescreen, AntiAliasing, FrameInterpolation, T
+@@ -170,6 +196,11 @@ enum class Display { Resolution, Widescreen, AntiAliasing, FrameInterpolation, T
  int display_value(Display d);
  void step_display(Display d);
  int display_choice_count(Display d);
@@ -1430,7 +1547,7 @@ index 34947a2..5c9610a 100644
  // English choice text ("AUTO", "MSAA 4X", "3-POINT", "DISPLAY", "144", ...); "CUSTOM" for -1.
  std::string display_label(Display d, int choice);
  bool frame_interpolation_on();
-@@ -177,7 +197,7 @@ bool frame_interpolation_on();
+@@ -177,7 +208,7 @@ bool frame_interpolation_on();
  // A setting read only at launch (renderer backend, VR mode) differs from the one running now.
  bool restart_required();
  

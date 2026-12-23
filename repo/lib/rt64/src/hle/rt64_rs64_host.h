@@ -28,6 +28,16 @@ extern "C" {
     // 1 while an attract demo is interpolated up to TARGET FPS.
     int rs64_demo_interpolating(void);
 
+#ifdef __SWITCH__
+    // Switch LSFG frame generation (port/switch/lsfg_switch.cpp).
+    // swapchain_override returns 1 when the LSFG display thread owns the swapchain: RT64 then draws
+    // the real frame into an offscreen texture and calls submit_real with it instead of acquiring
+    // or presenting a swapchain image. It returns 0 for the normal swapchain path.
+    int rs64_lsfg_swapchain_override(void* device, void* swapChain);
+    int rs64_lsfg_submit_real(void* device, void* swapChain, void* realTexture, int slot);
+    void rs64_lsfg_shutdown(void);
+#endif
+
     // ultramodern: tell the game this graphics task is done before its GPU work finishes.
     void rs64_gfx_complete_early(void);
     // ultramodern: display vsyncs so far while they drive the VI (0 while the timer does), and a bounded wait until that count reaches `count`.

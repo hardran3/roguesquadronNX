@@ -929,6 +929,47 @@ void step_frame_limit()
     g_pending = true;
 }
 
+// Switch LSFG frame generation: Off/30x2, Performance/Quality, Full/Half/Quarter motion detail.
+static std::atomic<int> g_lsfg_mode{0};
+static std::atomic<int> g_lsfg_quality{0};
+static std::atomic<int> g_lsfg_motion_detail{2};
+
+int lsfg_mode() {
+    return g_lsfg_mode.load(std::memory_order_relaxed);
+}
+
+void set_lsfg_mode(int mode) {
+    g_lsfg_mode.store(mode ? 1 : 0, std::memory_order_relaxed);
+}
+
+void step_lsfg_mode() {
+    g_lsfg_mode.store(lsfg_mode() == 0 ? 1 : 0, std::memory_order_relaxed);
+}
+
+int lsfg_quality() {
+    return g_lsfg_quality.load(std::memory_order_relaxed);
+}
+
+void set_lsfg_quality(int quality) {
+    g_lsfg_quality.store(quality ? 1 : 0, std::memory_order_relaxed);
+}
+
+void step_lsfg_quality() {
+    g_lsfg_quality.store(lsfg_quality() == 0 ? 1 : 0, std::memory_order_relaxed);
+}
+
+int lsfg_motion_detail() {
+    return g_lsfg_motion_detail.load(std::memory_order_relaxed);
+}
+
+void set_lsfg_motion_detail(int detail) {
+    g_lsfg_motion_detail.store(std::clamp(detail, 0, 2), std::memory_order_relaxed);
+}
+
+void step_lsfg_motion_detail() {
+    g_lsfg_motion_detail.store((lsfg_motion_detail() + 1) % 3, std::memory_order_relaxed);
+}
+
 void clamp_switch_frame_limit(UC& uc)
 {
 
@@ -1221,6 +1262,12 @@ static void scalar_fields(F&& f)
     f("legacyTerrain", legacy_terrain, set_legacy_terrain);
     f("terrainTessellation", terrain_tessellation, set_terrain_tessellation);
     f("framebufferWriteback", framebuffer_writeback, set_framebuffer_writeback);
+
+#ifdef __SWITCH__
+    f("lsfgMode", lsfg_mode, set_lsfg_mode);
+    f("lsfgQuality", lsfg_quality, set_lsfg_quality);
+    f("lsfgMotionDetail", lsfg_motion_detail, set_lsfg_motion_detail);
+#endif
 
     // The setting itself, not fullscreen() / set_fullscreen(), which follow and clear the ROGUESQ_FULLSCREEN pin.
     f("fullscreen", [] { return g_fullscreen.load(std::memory_order_relaxed); }, [](bool on) { g_fullscreen.store(on, std::memory_order_relaxed); });

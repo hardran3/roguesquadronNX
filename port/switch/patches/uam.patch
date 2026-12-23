@@ -3760,10 +3760,10 @@ index 0000000..6a4ff76
 +bison --version | head -1; flex --version
 diff --git a/uam_api.cpp b/uam_api.cpp
 new file mode 100644
-index 0000000..22e2d28
+index 0000000..921c486
 --- /dev/null
 +++ b/uam_api.cpp
-@@ -0,0 +1,71 @@
+@@ -0,0 +1,86 @@
 +// uam_api.h on top of uam's DekoCompiler (one thread only, see the header)
 +#include "uam_api.h"
 +
@@ -3789,19 +3789,31 @@ index 0000000..22e2d28
 +    return pipeline_stage_fragment;
 +}
 +
++std::recursive_mutex g_compilerMutex;
++bool g_initialized = false;
 +bool g_resident = false;
 +
 +}  // namespace
 +
++std::recursive_mutex &compilerMutex() {
++    return g_compilerMutex;
++}
++
 +void init(bool resident_frontend) {
-+    glsl_frontend_init();
++    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
++    if (!g_initialized) {
++        glsl_frontend_init();
++        g_initialized = true;
++    }
 +    g_resident = resident_frontend;
 +    DekoCompiler::SetFrontendResident(resident_frontend);
 +}
 +
 +void shutdown() {
++    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
 +    if (g_resident) glsl_frontend_exit();
 +    g_resident = false;
++    g_initialized = false;
 +    DekoCompiler::SetFrontendResident(false);
 +}
 +
@@ -3809,10 +3821,12 @@ index 0000000..22e2d28
 +extern "C" unsigned nv50_ir_get_banjo_flags();
 +
 +void setBanjoFlags(unsigned flags) {
++    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
 +    nv50_ir_set_banjo_flags(flags);
 +}
 +
 +Result compile(Stage stage, const char* glsl) {
++    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
 +    Result r;
 +    uam_set_log_callback(append_log, &r.log);
 +    {
@@ -3827,6 +3841,7 @@ index 0000000..22e2d28
 +
 +// mk9-nx (2026-10-24; port 56): see uam_api.h. The passes' flags are the uam thread's (one compile at a time).
 +Result compileFast(Stage stage, const char* glsl) {
++    std::lock_guard<std::recursive_mutex> lock(g_compilerMutex);
 +    const unsigned flags = nv50_ir_get_banjo_flags();
 +    nv50_ir_set_banjo_flags(flags & ~16u);
 +    Result r = compile(stage, glsl);
@@ -3837,10 +3852,10 @@ index 0000000..22e2d28
 +}  // namespace uam
 diff --git a/uam_api.h b/uam_api.h
 new file mode 100644
-index 0000000..8bd934f
+index 0000000..d287594
 --- /dev/null
 +++ b/uam_api.h
-@@ -0,0 +1,42 @@
+@@ -0,0 +1,47 @@
 +#pragma once
 +// The renderer's view of uam (devkitPro's deko3d shader compiler, vendored here with the patches in
 +// PATCHES.md): GLSL source in, DKSH bytes out (the same bytes the uam command line tool writes).
@@ -3849,6 +3864,7 @@ index 0000000..8bd934f
 +// global tables, so init() and every compile() must run on ONE thread (the renderer's compile worker).
 +// That thread needs a large stack (Mesa's parser and nv50_ir recurse deeply: 8 MB on the Switch).
 +#include <cstdint>
++#include <mutex>
 +#include <string>
 +#include <vector>
 +
@@ -3862,9 +3878,13 @@ index 0000000..8bd934f
 +    std::string log;            // everything uam reported for this shader (errors, warnings); may be set when ok
 +};
 +
++// Serialises everything that drives uam's single static GLSL frontend: plume's compile worker and
++// the Switch LSFG on-device shader preparation (port/switch/thirdparty/lsfg-deko3d).
++std::recursive_mutex &compilerMutex();
++
 +// once, before the first compile(). resident_frontend keeps Mesa's built-in GLSL function library and
 +// type tables alive between compiles (built on the first compile, a few MB); false rebuilds and frees
-+// them around every compile, as the uam tool does.
++// them around every compile, as the uam tool does. Repeated calls with true are harmless.
 +void init(bool resident_frontend = true);
 +// frees what init() and the compiles kept; compile() works again after another init()
 +void shutdown();

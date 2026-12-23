@@ -1721,6 +1721,34 @@ namespace plume {
 #endif
     }
 
+    DkMemBlock Deko3DDevice::makeIsolatedBlock(uint32_t size, uint32_t flags, const char *what, uint32_t guardBytes) {
+        if (!guardBytes)
+            return makeBlockUntimed(size, flags, what);
+        const uint32_t blockSize = alignUp(size, DK_MEMBLOCK_ALIGNMENT);
+        const size_t guard = size_t(guardBytes);
+        // The storage is aligned to the guard size, so the GPU part starts guardBytes after the base and is 4 KiB aligned.
+        void *raw = memalign(guard, size_t(blockSize) + 2 * guard);
+        if (!raw)
+            return nullptr;
+        uint8_t *storage = static_cast<uint8_t *>(raw) + guard;
+        memset(storage, 0, blockSize);
+        armDCacheFlush(storage, blockSize);
+        DkMemBlockMaker m;
+        dkMemBlockMakerDefaults(&m, dk, blockSize);
+        m.flags = flags;
+        m.storage = storage;
+        leaveBlockCrumb(m.size, m.flags, 2, what);
+        DkMemBlock block = dkMemBlockCreate(&m);
+        blockMade(block, what);
+        if (!block) {
+            free(raw);
+            return nullptr;
+        }
+        std::lock_guard<std::mutex> lock(isolatedMutex);
+        isolatedStorage[block] = raw;
+        return block;
+    }
+
     void Deko3DDevice::destroyBlock(DkMemBlock block) {
         if (!block)
             return;
@@ -1737,6 +1765,17 @@ namespace plume {
         const uint64_t bytes = dkMemBlockGetSize(block);  // blur-nx (2026-11-13): the live figures
         dbgRangeFree(dkMemBlockGetGpuAddr(block), bytes);
         dkMemBlockDestroy(block);
+        void *isolatedRaw = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(isolatedMutex);
+            auto it = isolatedStorage.find(block);
+            if (it != isolatedStorage.end()) {
+                isolatedRaw = it->second;
+                isolatedStorage.erase(it);
+            }
+        }
+        if (isolatedRaw)
+            free(isolatedRaw);
         g_blocksLive.fetch_sub(1, std::memory_order_relaxed);
         g_blocksLiveBytes.fetch_sub(bytes, std::memory_order_relaxed);
         if (range.second) {
