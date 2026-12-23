@@ -66,9 +66,9 @@ rt64.log
 saves/
 *.bak
 
-# Recompiler binaries
-N64Recomp
-RSPRecomp
+# Recompiler binaries at the port root (source trees under lib/ stay tracked)
+/N64Recomp
+/RSPRecomp
 
 # Misc
 *.lnk

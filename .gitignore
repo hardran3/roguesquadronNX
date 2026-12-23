@@ -1,13 +1,19 @@
-# Track only the Switch port and the modified RT64 sources. Everything else stays untracked.
+# Track the Switch port, the modified RT64/uam sources, the runtime library and the tools
+# needed to build from source. Local notes, plans, logs and build output stay untracked.
 /*
 !/.gitignore
-!/AGENTS.md
-!/PLAN.md
+!/README.md
 !/port/
 !/repo/
+!/tools/
 
-# Toolchains, build trees, logs and the decomp project (not part of this port)
-/tools/
+# Toolchains and build trees stay local; only the SPIRV-Cross source is needed from tools/
+/tools/*
+!/tools/shader-tools/
+/tools/shader-tools/*
+!/tools/shader-tools/spirv-cross-src/
+
+# Logs and the decomp project (not part of this port)
 /other-projects/
 /logs/
 /rogue_squadron64/
@@ -23,24 +29,23 @@
 !/repo/lib/rt64/
 !/repo/lib/uam/
 
-# RT64: skip third-party contrib except plume (deko3d backend) and implot (Switch time fix),
-# and the generated deko3d shader blobs
-/repo/lib/rt64/src/contrib/*
-!/repo/lib/rt64/src/contrib/plume/
-!/repo/lib/rt64/src/contrib/implot/
-/repo/lib/rt64/src/shaders/deko3d/
+# RT64 build trees (third-party contrib sources are needed to build)
 /repo/lib/rt64/build*/
 
-# uam: skip generated GLSL
-/repo/lib/uam/generated/
-
-# port/: skip docs, screenshots, tool recordings, submodule clones and build trees
+# port/: skip docs, screenshots, tool recordings and build trees
 /port/docs/
 /port/screenshots/
 /port/tools/recordings/
-/port/lib/N64ModernRuntime/
-/port/syms/
 /port/switch/build*/
 /port/build*/
 /port/.claude/
 /port/.vscode/
+
+# Local PGO profiles, experiment notes and the FTP test tools (not published)
+/port/pgo*/
+/port/switch/experiments/
+/port/switch/tools/upload.py
+/port/switch/tools/fetch_pgo.py
+/port/switch/tools/analyze_frames.py
+/port/switch/tools/pgo_merge.py
+/port/switch/tools/pgo_summary.py
