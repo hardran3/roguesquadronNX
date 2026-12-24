@@ -194,6 +194,8 @@ known issues.
 
 - [Rogue Squadron 64 Recompiled](https://github.com/MikeSemicolonD/RogueSquadron64Recomp)
   (MikeSemicolonD and contributors): the PC port that this port builds on.
+- [rs64-nx](https://github.com/FurryLilManChild/rs64-nx) (FurryLilManChild): the
+  first Switch port that this port started from.
 - rogue_squadron64 decomp (Tmcg2 and contributors): function symbols and notes.
 - [N64Recomp](https://github.com/N64Recomp/N64Recomp) and
   [N64ModernRuntime](https://github.com/N64Recomp/N64ModernRuntime) (Wiseguy and

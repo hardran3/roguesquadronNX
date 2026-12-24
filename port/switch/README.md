@@ -105,7 +105,7 @@ python3 port/switch/tools/upload.py --nro port/switch/build-release/rs64recomp.n
 
 ## Credits and license
 
-Rogue Squadron 64 Recompiled (MikeSemicolonD and contributors), the rogue_squadron64 decomp (Tmcg2 and
+Rogue Squadron 64 Recompiled (MikeSemicolonD and contributors), rs64-nx (FurryLilManChild), the rogue_squadron64 decomp (Tmcg2 and
 contributors), N64Recomp and N64ModernRuntime (Wiseguy and contributors), RT64 (DarioSamo and contributors),
 plume (renderbag and contributors), the DK64Recomp-NX Switch layer (Trinalord777), renut (masterspike52) and the
 renut Switch ports (ChanseyIsTheBest and contributors), LegacyOfDockness (PalindromicBreadLoaf), lsfg-deko3d
