@@ -4,6 +4,53 @@ Homebrew (.nro) port of
 [Rogue Squadron 64 Recompiled](https://github.com/MikeSemicolonD/RogueSquadron64Recomp)
 (Star Wars: Rogue Squadron, N64, USA v1.0) for Nintendo Switch.
 
+## Install on the Switch
+
+1. Download the release zip from the repository's Releases page and extract it at the
+   root of the SD card. This creates `sdmc:/switch/rs64recomp/rs64recomp.nro` and
+   `sdmc:/switch/rs64recomp/mods/`.
+   - If you build the port yourself: make the folder `sdmc:/switch/rs64recomp/` and copy
+     `port/switch/build-release/rs64recomp.nro` (or `port/switch/build/rs64recomp.nro`)
+     into it as `rs64recomp.nro`. Copy the staged `mods/` folder there too if you built
+     the mods.
+2. Copy the ROM into `sdmc:/switch/rs64recomp/`.
+   - The ROM can have any name, for example `rogue_squadron.z64`. The extension must be
+     `.z64`, `.n64` or `.v64`. A `.z64` file (big-endian) is the recommended format;
+     the port converts `.n64` and `.v64` files on the first start.
+   - The ROM must be Star Wars: Rogue Squadron, **USA, version 1.0**
+     (SHA-1 `ed42eed1ee2db646ff7ef94ba8c5421d164a4f0d`). USA Rev 1, European and
+     Japanese ROMs do not work.
+3. Start the Homebrew Menu through title takeover (hold R while opening a game), not
+   from the Album applet. Then start `rs64recomp`.
+
+On the first start the port checks the ROM and writes a valid copy named
+`rs64.n64.us.1.0.z64` in `sdmc:/switch/rs64recomp/`. The ROM is not included with the
+port.
+
+`port/switch/README.md` describes the SD card layout, menus, settings and current
+known issues.
+
+### Optional: LSFG frame generation
+
+LSFG frame generation is off by default. It makes 60 output frames from 30 real
+frames; the game's real frame rate stays 30. You need your own copy of Lossless
+Scaling and its `Lossless.dll`. The DLL is not included in the release zip.
+
+Put `Lossless.dll` in one of these two places:
+- `sdmc:/switch/rs64recomp/lsfg/Lossless.dll` (inside the port folder), or
+- `sdmc:/config/lsfg/Lossless.dll` (the shared config folder).
+
+The port checks the config folder first. On first use, it converts the DLL to a shader
+cache in `sdmc:/switch/rs64recomp/lsfg/Cache/Deko3D/`. The port creates this cache on
+the Switch from your DLL; the cache is not in the release zip.
+
+To use it, open GAME SETTINGS → DISPLAY SETTINGS, set FRAME LIMIT to 30 FPS, then
+open FRAME GENERATION and set FRAME GENERATION (LSFG) to 30X2. With FRAME LIMIT at
+60 FPS, LSFG stays off. LSFG QUALITY defaults to PERFORMANCE and LSFG MOTION DETAIL
+defaults to QUARTER.
+
+## Repository contents
+
 This repository holds the full source needed to build the Switch port:
 
 | Path | Contents |
@@ -151,32 +198,6 @@ python3 port/switch/tools/package_release.py
 If you use the n64-tools MIPS toolchain, add
 `-DMIPS_TOOLCHAIN_DIR=<toolchain-root>` to the first `cmake` command. The zip is written
 to `port/switch/build-release/rs64recomp-switch.zip`.
-
-## Install on the Switch
-
-1. Put the port in `sdmc:/switch/rs64recomp/` on the SD card:
-   - From a release zip: extract the zip at the root of the SD card. This creates
-     `sdmc:/switch/rs64recomp/rs64recomp.nro` and `sdmc:/switch/rs64recomp/mods/`.
-   - From your own build: make the folder `sdmc:/switch/rs64recomp/` and copy
-     `port/switch/build-release/rs64recomp.nro` (or `port/switch/build/rs64recomp.nro`)
-     into it as `rs64recomp.nro`. Copy the staged `mods/` folder there too if you
-     built the mods.
-2. Copy the ROM into the same folder, `sdmc:/switch/rs64recomp/`.
-   - The ROM can have any name, for example `rogue_squadron.z64`. The extension must be
-     `.z64`, `.n64` or `.v64`. A `.z64` file (big-endian) is the recommended format;
-     the port converts `.n64` and `.v64` files on the first start.
-   - The ROM must be Star Wars: Rogue Squadron, **USA, version 1.0**
-     (SHA-1 `ed42eed1ee2db646ff7ef94ba8c5421d164a4f0d`). USA Rev 1, European and
-     Japanese ROMs do not work.
-3. Start the Homebrew Menu through title takeover (hold R while opening a game), not
-   from the Album applet. Then start `rs64recomp`.
-
-On the first start the port checks the ROM and writes a valid copy named
-`rs64.n64.us.1.0.z64` in `sdmc:/switch/rs64recomp/`. The ROM is not included with the
-port.
-
-`port/switch/README.md` describes the SD card layout, menus, settings and current
-known issues.
 
 ## Notes
 
